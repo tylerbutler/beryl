@@ -155,7 +155,7 @@ Match `codec.MetadataTooLong(component, byte_size)`,
 the cause. `codec.format_encode_error` provides log text. Keep secrets out of
 custom rejection reasons. See
 [Return encoding results](/architecture/wire-and-transport/#return-encoding-results)
-for callback migration and binary-helper examples.
+for encoder and binary-helper examples.
 
 ## When `init` or `update` panics
 

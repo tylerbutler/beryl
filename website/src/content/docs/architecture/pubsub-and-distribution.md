@@ -2,77 +2,23 @@
 title: Broadcasts across Erlang nodes
 ---
 
-## How distribution works
+beryl's PubSub layer is built on Erlang
+[`pg`](https://www.erlang.org/doc/man/pg.html) process groups. Each topic is a
+`pg` group. A subscriber joins the group, and a broadcast sends the message to
+every member of the group. `pg` works across connected cluster nodes, so a
+process on one node receives broadcasts sent from another. You do not need a
+separate message bus.
 
-beryl's PubSub layer uses Erlang's
-[`pg`](https://www.erlang.org/doc/man/pg.html) process groups. A subscriber
-joins a named `pg` group in the PubSub scope. For each broadcast, beryl finds
-the group members and sends the message to them.
+## Key terms
 
-Erlang `pg` works across connected cluster nodes. A process on Node A can
-subscribe to `"room:lobby"` and receive broadcasts from Node B.
+- **Scope**: an Erlang atom that identifies and isolates one PubSub instance.
+  The default is `beryl_pubsub`. Create others with `config_with_scope/1`.
+  Every handle for one scope must use the same payload type. Different scopes
+  can safely deliver different payload types to the same process.
+- **Topic**: a `pg` group within a scope, such as `"room:lobby"`.
+- **Subscriber**: a typed subscription owned by the process that created it.
 
-Each PubSub instance is identified and isolated by a **scope** (an Erlang
-atom). The default scope is `beryl_pubsub`; use `config_with_scope/1` to create
-isolated namespaces. Different scopes can safely carry different payload types
-into one process mailbox; all handles for one scope must use the same payload
-type.
-
-Generic PubSub sends bypass local admission before receipt. They can grow a
-subscriber mailbox, including a beryl runtime or presence mailbox. Runtime
-fan-out from those messages still reserves each destination socket's capacity.
-See [overload boundaries](/guides/overload/#memory-boundaries).
-
-## How beryl manages Erlang `pg`
-
-The Gleam module `beryl/pubsub` uses a typed membership actor in
-`beryl/pubsub_memberships`. The actor owns local membership intent and restores
-live memberships after the scoped `pg` process restarts.
-
-`beryl/pubsub_native` contains typed wrappers for member queries and raw sends.
-A small Erlang boundary starts the node-owned supervision tree, adapts actor
-startup to OTP child specifications, and converts failing `pg` mutations into
-typed errors.
-
-| Function | Description |
-|---|---|
-| `start(config)` | Start a pg scope (idempotent, safe to call multiple times) |
-| `subscriber(ps)` | Create a typed subscriber owned by the calling process |
-| `join(subscriber, topic)` | Join the subscriber to a topic |
-| `leave(subscriber, topic)` | Leave a previously joined topic |
-| `selecting(selector, subscriber, transform)` | Match scope-tagged four-field messages and fold them into an actor selector |
-| `broadcast(ps, topic, event, payload)` | Deliver to all subscribers on all nodes |
-| `broadcast_from(ps, from, topic, event, payload)` | Deliver to all subscribers **except** `from` pid |
-| `broadcast_from_socket(ps, from, except_socket_id, topic, event, payload)` | Deliver to all subscribers except `from`, carrying a socket exclusion hint |
-| `local_broadcast(ps, topic, event, payload)` | Deliver to local-node subscribers only |
-| `subscribers(ps, topic)` | Return all subscriber pids (all nodes) |
-| `subscriber_count(ps, topic)` | Return subscriber count (all nodes) |
-
-`pg` sends each broadcast as the scope atom followed by the four
-`Message(payload)` fields (`topic`, `event`, `payload`, `from`). This
-five-element tuple is a fixed message format between nodes. Applications must
-version payload changes that cross nodes.
-
-The `PubSubFrom` type tags each message with its origin so downstream receivers can inspect whether a message came from the system, a specific process, or a process with an associated socket:
-
-```gleam
-pub type PubSubFrom {
-  System
-  FromPid(Pid)
-  FromSocket(Pid, String)
-}
-```
-
-## Exclude the sender
-
-`broadcast_from` and `broadcast_from_socket` exclude the sender. The source
-process does not receive its broadcast. This prevents an echo to the source
-socket.
-
-- `broadcast_from(ps, from, ...)` skips delivery to the process whose `Pid` matches `from`.
-- `broadcast_from_socket(ps, from, except_socket_id, ...)` also skips delivery to `from`, and includes `FromSocket(from, except_socket_id)` in the message so that any remote runtime receiving it can optionally suppress re-delivery to a matching socket ID on their node.
-
-## Cross-node example
+## How a broadcast reaches another node
 
 ```mermaid
 flowchart LR
@@ -87,45 +33,118 @@ flowchart LR
   PG -- deliver --> C2
 ```
 
-When socket A sends a message on Node 1, its runtime calls `broadcast_from`.
-The function iterates through the `pg` group members. Erlang distribution sends
-the message to members on Node 2. You do not need another message bus.
+1. The runtime on Node 2 subscribes to the topic's `pg` group.
+2. Socket A sends a message on Node 1. Its runtime calls `broadcast_from`.
+3. `broadcast_from` looks up the group's members and sends the message to
+   each one. Erlang distribution carries it to the members on Node 2.
+4. The runtime on Node 2 delivers it to its local subscribers, such as
+   socket B.
+
+## Message format
+
+`pg` delivers each broadcast as a five-element tuple: the scope atom, then the
+four `Message(payload)` fields `topic`, `event`, `payload`, and `from`. This
+tuple is a fixed format between nodes. If your payload type changes shape,
+version it yourself, because nodes exchange payloads as native terms.
+
+The `from` field records where the message came from:
+
+```gleam
+pub type PubSubFrom {
+  System
+  FromPid(Pid)
+  FromSocket(Pid, String)
+}
+```
+
+| Value | Meaning |
+|---|---|
+| `System` | No sending process |
+| `FromPid(pid)` | Sent by a process |
+| `FromSocket(pid, socket_id)` | Sent by a process on behalf of a socket that should not receive it |
+
+### Exclude the sender
+
+`broadcast_from` and `broadcast_from_socket` keep a broadcast from echoing back
+to its source.
+
+- `broadcast_from(ps, from, ...)` skips the process whose PID is `from`.
+- `broadcast_from_socket(ps, from, except_socket_id, ...)` also skips `from`,
+  and tags the message `FromSocket(from, except_socket_id)`. A runtime on
+  another node can use the tag to skip a socket with that ID.
+
+## Mailbox growth
+
+PubSub messages are not limited before they reach a subscriber. They can grow
+any subscriber's mailbox, including a beryl runtime or presence actor. When the
+runtime fans a received message out to sockets, it still reserves capacity in
+each destination socket. See
+[overload boundaries](/guides/overload/#memory-boundaries).
+
+## How beryl manages `pg`
+
+- `beryl/pubsub_memberships` is a typed actor that records which topics local
+  processes have joined. If the scope's `pg` process restarts, the actor
+  restores the memberships of processes that are still alive.
+- `beryl/pubsub_native` wraps `pg` member queries and raw sends in typed
+  functions.
+- A small Erlang layer starts the node-owned supervision tree, adapts actor
+  startup to OTP child specifications, and turns failed `pg` changes into
+  typed errors.
 
 ## Secure cluster connections
 
-Configure network isolation and mutually verified TLS before enabling Erlang
-distribution, even on a single node or in development. These requirements
-apply whether or not the node runs beryl.
+Before you enable Erlang distribution, configure network isolation and
+mutually verified TLS. Do this even on a single node or in development, and
+whether or not the node runs beryl.
 
-Treat all Erlang distribution traffic as **trusted cluster input**. A peer can
-run arbitrary code on connected nodes. The beryl capabilities below are only
-part of that access. Use network isolation and mutual TLS verification for the
-security boundary. Erlang cookies prevent accidental cluster connections, but
-they do not provide secure peer authentication.
+Treat all distribution traffic as **trusted cluster input**. A connected peer
+can run arbitrary code on your nodes. Erlang cookies prevent accidental
+connections, but they do not authenticate peers securely. Network isolation
+and mutual TLS are the security boundary.
 
-A process on any peer node can:
+Within beryl, a process on any peer node can:
 
-- Subscribe to any `pg` group (PubSub topic) and receive all broadcasts.
-- Inject messages that downstream runtimes will process as legitimate
-  internal traffic.
-- Inject reserved presence sync traffic, delivering false presence state to
-  subscribers on all nodes. Ordinary WebSocket clients cannot reach these
-  reserved internal topics; this vector is exclusive to trusted cluster peers.
+- subscribe to any PubSub topic and receive all of its broadcasts,
+- inject messages that runtimes process as trusted internal traffic, and
+- inject presence sync traffic, sending false presence state to subscribers on
+  every node.
 
-**App-level authorization** (the `Join` and `Message` arms of `update`)
-applies only to inbound WebSocket frames. It does not screen messages that
-arrive via distribution.
+WebSocket clients cannot reach these internal topics. Only cluster peers can.
 
-Refer to the [deployment hardening guide](/guides/production-hardening/#erlang-cluster-security-boundary)
-for the full cluster security requirements (network isolation, mutually
-verified TLS distribution, EPMD port restrictions, and cookie handling).
+App-level authorization, in the `Join` and `Message` arms of `update`, applies
+only to inbound WebSocket frames. It does not check messages that arrive over
+distribution.
+
+See the [deployment hardening guide](/guides/production-hardening/#erlang-cluster-security-boundary)
+for the full requirements: network isolation, mutually verified TLS
+distribution, EPMD port restrictions, and cookie handling.
+
+## API summary
+
+See the [`beryl/pubsub` reference](/reference/api/beryl-pubsub/) for full
+signatures.
+
+| Function | Description |
+|---|---|
+| `start(config)` | Start a `pg` scope; safe to call more than once |
+| `subscriber(ps)` | Create a typed subscriber owned by the calling process |
+| `join(subscriber, topic)` | Join a topic |
+| `leave(subscriber, topic)` | Leave a joined topic |
+| `selecting(selector, subscriber, transform)` | Add PubSub messages for this subscriber to an actor selector |
+| `broadcast(ps, topic, event, payload)` | Send to every subscriber on every node |
+| `broadcast_from(ps, from, topic, event, payload)` | Send to every subscriber except the `from` process |
+| `broadcast_from_socket(ps, from, except_socket_id, topic, event, payload)` | Send to every subscriber except `from`, tagged with a socket to skip |
+| `local_broadcast(ps, topic, event, payload)` | Send to subscribers on this node only |
+| `subscribers(ps, topic)` | Return subscriber PIDs on all nodes |
+| `subscriber_count(ps, topic)` | Return the subscriber count on all nodes |
 
 ## Source files
 
 | File | Role |
 |---|---|
-| `src/beryl/pubsub.gleam` | Public Gleam API: types, config, and all broadcast functions |
-| `src/beryl/pubsub_memberships.gleam` | Typed actor: local membership intent, owner monitors, and `pg` recovery |
+| `src/beryl/pubsub.gleam` | Public API: types, config, and broadcast functions |
+| `src/beryl/pubsub_memberships.gleam` | Membership actor: local joins, owner monitors, and `pg` recovery |
 | `src/beryl/pubsub_native.gleam` | Internal typed member-query and raw-send wrappers |
 | `src/beryl_pubsub_supervisor.erl` | Node-owned root and per-scope OTP supervision |
-| `src/beryl_pubsub_ffi.erl` | Small startup, subject, and failure-conversion adapters |
+| `src/beryl_pubsub_ffi.erl` | Startup, subject, and error-conversion adapters |
