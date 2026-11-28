@@ -18,26 +18,11 @@ no type.
 
 ## The five inputs
 
-`socket.Input(message)` has five variants:
+`socket.Input(message)` has five variants. Each doc comment says where its
+variant comes from:
 
-```gleam title="beryl/socket.gleam"
-pub type Input(message) {
-  Join(topic: String, payload: Dynamic, reference: JoinReference)
-  Message(topic: String, event: String, payload: Dynamic, reference: Option(ReplyReference))
-  Binary(topic: String, data: BitArray)
-  Closed(topic: String, reason: StopReason)
-  Info(message)
-}
+```gleam title="beryl/socket.gleam" file="packages/beryl/src/beryl/socket.gleam#input"
 ```
-
-Each variant comes from a different place:
-
-- `Join` asks your app to accept or reject one topic subscription.
-- `Message` delivers a client event on a topic the socket has joined.
-- `Binary` delivers binary data for a topic the socket has joined.
-- `Closed` tells you that a joined topic has ended.
-- `Info` wraps your own typed `message`. It arrives through this socket's
-  `Sender`.
 
 Raw dispatch has no channel object. Your `Model` and update function route
 topic strings themselves.
@@ -49,24 +34,10 @@ yourself, and you cannot read its contents. You can only pass it back. Return
 the same value in `socket.AcceptJoin` or `socket.RejectJoin`. The join branch
 returns one of these:
 
-```gleam title="raw.gleam"
-socket.Next(
-  // Remember the topic in this socket's model...
-  Model(..model, topics: set.insert(model.topics, topic)),
-  // ...and accept the join, passing back the reference from
-  // `Join`, with no reply payload.
-  [socket.AcceptJoin(reference, None)],
-)
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#accept-join"
 ```
 
-```gleam title="raw.gleam"
-socket.Next(model, [
-  socket.RejectJoin(
-    reference,
-    // The client receives this payload in the join's error reply.
-    json.object([#("reason", json.string("unknown_topic"))]),
-  ),
-])
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#reject-join"
 ```
 
 `poll.room_name` accepts a topic only when it has the form `poll:<room>` and the
@@ -106,13 +77,7 @@ A `ReplyReference` is not the same as a `JoinReference`:
 The example's `handle_command` uses `socket.reply_ok`. When the reference is
 `None`, this helper returns an empty effect list:
 
-```gleam title="raw.gleam"
-poll.GetState ->
-  socket.Next(
-    model,
-    // `reply_ok` returns an empty list when `reply` is None.
-    socket.reply_ok(reply, poll.to_json(store.get(polls, room))),
-  )
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#get-state"
 ```
 
 Error replies use
@@ -132,37 +97,7 @@ the payload, so Gleam cannot give it an app type before your code checks it.
 
 The example decodes the payload before it does anything else:
 
-```gleam title="poll.gleam"
-// The raw handler calls `command`, which turns any decoding failure into
-// `Unsupported`.
-pub fn command(event: String, payload: Dynamic) -> Command {
-  decode_command(event, payload) |> result.unwrap(Unsupported)
-}
-
-/// Decode client events for the typed channel; raw tutorial steps keep `command`.
-pub fn decode_command(
-  event: String,
-  payload: Dynamic,
-) -> Result(Command, CommandError) {
-  case event {
-    "get_state" -> Ok(GetState)
-    "close_poll" -> Ok(Close)
-    "vote" -> {
-      // Read the payload's "option" field as a string.
-      let option = {
-        use value <- decode.field("option", decode.string)
-        decode.success(value)
-      }
-      case decode.run(payload, option) {
-        Ok("gleam") -> Ok(Vote(Gleam))
-        Ok("erlang") -> Ok(Vote(Erlang))
-        // A missing field or an unknown choice is an error, not a vote.
-        Ok(_) | Error(_) -> Error(InvalidChoice)
-      }
-    }
-    _ -> Error(UnknownEvent(event))
-  }
-}
+```gleam file="examples/live_poll/src/live_poll/poll.gleam#command"
 ```
 
 Chapter 4's channel handler calls `decode_command` directly, so it can tell an
@@ -180,21 +115,7 @@ parameters. Only data from the wire is `Dynamic`.
 
 The vote branch shows why an update returns a list:
 
-```gleam title="raw.gleam"
-Ok(state) ->
-  socket.Next(
-    model,
-    // Reply to the voter first, then send the new state to every
-    // other socket on the topic.
-    socket.reply_ok(reply, poll.to_json(state))
-      |> list.append([
-        socket.BroadcastFrom(
-          topic,
-          "poll_state",
-          poll.to_json(state),
-        ),
-      ]),
-  )
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#vote-reply"
 ```
 
 When `reply` is present, beryl runs the list as:
@@ -227,19 +148,7 @@ The example does not use binary frames. Its update function still matches
 every variant. The `Closed` branch also releases the shared poll after the last
 socket leaves the room:
 
-```gleam title="raw.gleam"
-// Runs whenever a topic ends: leave, disconnect, kick, timeout, or
-// shutdown.
-socket.Closed(topic, _reason) -> {
-  case poll.room_name(topic) {
-    // The store deletes the room when its last member leaves.
-    Ok(room) -> store.leave(polls, room)
-    Error(_) -> Nil
-  }
-  socket.Next(Model(..model, topics: set.delete(model.topics, topic)), [])
-}
-// This poll does not use binary frames.
-socket.Binary(_, _) -> socket.Next(model, [])
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#closed-branch"
 ```
 
 `Closed` runs each time a topic ends, for any reason. The client can leave.
@@ -256,24 +165,7 @@ bytes for joined topics. The empty branch documents what this poll supports.
 
 The `Message` branch also checks that the model knows the topic:
 
-```gleam title="raw.gleam"
-case set.contains(model.topics, topic), poll.room_name(topic) {
-  // A poll topic this socket joined: handle the command.
-  True, Ok(room) ->
-    handle_command(
-      stage,
-      polls,
-      model,
-      topic,
-      room,
-      event,
-      payload,
-      reply,
-    )
-  // Anything else: release the reply reference without answering.
-  False, Ok(_) | False, Error(_) | True, Error(_) ->
-    socket.Next(model, socket.discard_reply(reply))
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#message-branch"
 ```
 
 The runtime already sends client messages only for joined topics. The model

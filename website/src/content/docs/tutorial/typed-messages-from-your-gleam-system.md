@@ -18,38 +18,7 @@ A Gleam OTP actor is a process with a mailbox. It receives typed messages
 through a `process.Subject`. The example's store keeps its subject inside an
 opaque type, so callers cannot use the subject directly:
 
-```gleam title="store.gleam"
-import gleam/erlang/process.{type Pid, type Subject}
-import gleam/erlang/reference.{type Reference} as erlang_reference
-
-pub opaque type Store {
-  Store(subject: Subject(Message))
-}
-
-type Message {
-  Join(room: String, owner: Pid, reply: Subject(Reference))
-  Leave(room: String, owner: Pid)
-  // Sent by the monitor that `Join` sets up, when a member process exits.
-  OwnerDown(process.Down)
-  Get(room: String, reply: Subject(poll.Poll))
-  Vote(
-    room: String,
-    choice: poll.Choice,
-    reply: Subject(Result(poll.Poll, poll.VoteError)),
-  )
-  Close(room: String, reply: Subject(CloseResult))
-  Expire(
-    room: String,
-    generation: Reference,
-    reply: Subject(Result(poll.Poll, Nil)),
-  )
-}
-
-type StoredPoll {
-  // A room gets a new generation each time it is created, so a timer from an
-  // earlier poll cannot close a newer one.
-  StoredPoll(generation: Reference, poll: poll.Poll)
-}
+```gleam file="examples/live_poll/src/live_poll/store.gleam#store-type,message,stored-poll"
 ```
 
 The `Subject(Message)` is the address of the actor's mailbox.
@@ -64,31 +33,7 @@ The `Subject(Message)` is the address of the actor's mailbox.
 The actor's handler receives its current state and one `Message`. It returns
 `actor.Next`:
 
-```gleam title="store.gleam"
-Vote(room, choice, reply) -> {
-  // `find` returns the room's poll, creating it if the room is new.
-  let #(current, polls) = find(state.polls, room)
-  case poll.vote(current.poll, choice) {
-    Ok(updated) -> {
-      // Answer the caller, then keep the updated poll.
-      process.send(reply, Ok(updated))
-      actor.continue(
-        State(
-          ..state,
-          polls: dict.insert(
-            polls,
-            room,
-            StoredPoll(..current, poll: updated),
-          ),
-        ),
-      )
-    }
-    Error(error) -> {
-      process.send(reply, Error(error))
-      actor.continue(State(..state, polls: polls))
-    }
-  }
-}
+```gleam file="examples/live_poll/src/live_poll/store.gleam#vote"
 ```
 
 A subject can carry any message type the actor accepts. It knows nothing about
@@ -99,29 +44,14 @@ beryl sockets or when they close.
 When a socket connects, beryl calls your raw `init` with a
 `socket.ConnectInfo(Message)`. Its `self` field is a `socket.Sender(Message)`:
 
-```gleam title="raw.gleam"
-pub type Model {
-  // This socket's own sender, and the poll topics it has joined.
-  Model(sender: socket.Sender(Message), topics: Set(String))
-}
-
-pub fn init(
-  info: socket.ConnectInfo(Message),
-) -> #(Model, List(socket.Effect)) {
-  // Start with no topics and no effects.
-  #(Model(sender: info.self, topics: set.new()), [])
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#model,init"
 ```
 
 You define `Message`. It is the set of server-side events your update function
 can receive. The poll defines one event. It tells a socket that the timer for
 one topic has expired:
 
-```gleam title="raw.gleam"
-pub type Message {
-  // `generation` identifies the poll that the timer was set for.
-  ClosePoll(topic: String, generation: Reference)
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#message"
 ```
 
 Do not confuse this `Message` with `socket.Message`. `socket.Message` is an
@@ -150,22 +80,7 @@ processes the event, the update function receives `Info(ClosePoll(topic, generat
 
 The update function handles it like this:
 
-```gleam title="raw.gleam"
-socket.Info(ClosePoll(topic, generation)) ->
-  case poll.room_name(topic) {
-    Ok(room) -> {
-      let effects = case store.expire(polls, room, generation) {
-        // Only the first timer for this poll's generation closes it.
-        Ok(state) -> [
-          socket.Broadcast(topic, "poll_closed", poll.to_json(state)),
-        ]
-        // A stale or duplicate timer: send nothing.
-        Error(Nil) -> []
-      }
-      socket.Next(model, effects)
-    }
-    Error(_) -> socket.Next(model, [])
-  }
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#info-branch"
 ```
 
 `ClosePoll` keeps its type from `socket.notify` to the `Info` match. It never
@@ -186,21 +101,7 @@ when another process must send a typed event into one socket.
 
 The example has a small timer actor:
 
-```gleam title="timer.gleam"
-pub opaque type Timer {
-  Timer(subject: Subject(Message))
-}
-
-type Message {
-  Run(fn() -> Nil)
-}
-
-pub fn after(timer: Timer, milliseconds: Int, action: fn() -> Nil) -> Nil {
-  // Deliver `Run(action)` to the timer actor after the delay. The actor's
-  // handler then calls `action`.
-  let _ = process.send_after(timer.subject, milliseconds, Run(action))
-  Nil
-}
+```gleam file="examples/live_poll/src/live_poll/timer.gleam#timer-type,message,after"
 ```
 
 The timer actor runs the callback after the delay. The socket actor does not
@@ -208,29 +109,7 @@ wait 60 seconds. It stays free to handle other work.
 
 When a timed socket accepts a poll topic, it schedules a callback:
 
-```gleam title="raw.gleam"
-import beryl/overload
-import gleam/io
-
-let generation = store.join(polls, room)
-case stage {
-  Timed ->
-    timer.after(clock, duration_ms, fn() {
-      // This runs in the timer actor, not the socket actor. The
-      // socket may have closed by now, so `notify` can fail.
-      case
-        socket.notify(model.sender, ClosePoll(topic, generation))
-      {
-        Ok(Nil) -> Nil
-        Error(error) ->
-          io.println_error(
-            "[live_poll] timer notification rejected: "
-            <> overload.describe(error),
-          )
-      }
-    })
-  ReadOnly | Voting -> Nil
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#join-timer"
 ```
 
 `step_03` sets `duration_ms` to `60_000`. After 60 seconds, the timer actor
@@ -267,19 +146,7 @@ failed writes.
 
 The close operation returns a result that says what happened:
 
-```gleam title="poll.gleam"
-// `ClosedNow` means this call closed the poll, so only that caller broadcasts.
-pub type CloseResult {
-  ClosedNow(Poll)
-  AlreadyClosed(Poll)
-}
-
-pub fn close(poll: Poll) -> CloseResult {
-  case poll.status {
-    Open -> ClosedNow(Poll(..poll, status: Closed))
-    Closed -> AlreadyClosed(poll)
-  }
-}
+```gleam file="examples/live_poll/src/live_poll/poll.gleam#close-result,close"
 ```
 
 `ClosedNow` tells the caller to broadcast `poll_closed`. `AlreadyClosed` tells
@@ -295,25 +162,7 @@ In the timed stage, a client can send `close_poll`. The raw handler calls the
 Both store operations use the same close transition. The client command
 returns effects in order:
 
-```gleam title="raw.gleam"
-Timed -> {
-  case store.close(polls, room) {
-    // This call closed the poll: reply, then tell everyone.
-    store.ClosedNow(state) ->
-      socket.Next(
-        model,
-        list.append(socket.reply_ok(reply, poll.to_json(state)), [
-          socket.Broadcast(topic, "poll_closed", poll.to_json(state)),
-        ]),
-      )
-    // The poll was already closed: reply without broadcasting again.
-    store.AlreadyClosed(state) ->
-      socket.Next(model, socket.reply_ok(reply, poll.to_json(state)))
-    // The room no longer exists: release the reply reference.
-    store.RoomNotFound ->
-      socket.Next(model, socket.discard_reply(reply))
-  }
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#timed-close"
 ```
 
 The reply comes before the broadcast in the list. beryl runs effects in list

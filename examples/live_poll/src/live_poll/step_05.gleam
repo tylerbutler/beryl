@@ -9,6 +9,7 @@ import live_poll/timer
 pub fn main() -> Nil {
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
+  // #region config
   let config =
     beryl.config(wire.phoenix_codec())
     // Close a socket that sends no heartbeat for 45 seconds.
@@ -26,7 +27,9 @@ pub fn main() -> Nil {
     |> beryl.with_join_rate(per_second: 4, burst: 8)
     // A separate message rate for topics that match `poll:*`.
     |> beryl.with_topic_rate(pattern: "poll:*", per_second: 5, burst: 10)
+  // #endregion config
 
+  // #region child-spec
   // Checks the config and handlers. Nothing starts until a supervisor starts
   // the child specification.
   let assert Ok(#(sockets, child_specification)) =
@@ -34,6 +37,7 @@ pub fn main() -> Nil {
       config,
       handlers: channel_handler.handlers(polls, clock, 60_000),
     )
+  // #endregion child-spec
   server.run(
     sockets,
     child_specification,

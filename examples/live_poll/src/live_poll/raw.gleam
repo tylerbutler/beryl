@@ -11,28 +11,40 @@ import live_poll/poll
 import live_poll/store
 import live_poll/timer
 
+// #region stage
 pub type Stage {
   ReadOnly
   Voting
   Timed
 }
 
+// #endregion stage
+
+// #region message
 pub type Message {
   // `generation` identifies the poll that the timer was set for.
   ClosePoll(topic: String, generation: Reference)
 }
 
+// #endregion message
+
+// #region model
 pub type Model {
   // This socket's own sender, and the poll topics it has joined.
   Model(sender: socket.Sender(Message), topics: Set(String))
 }
 
+// #endregion model
+
+// #region init
 pub fn init(
   info: socket.ConnectInfo(Message),
 ) -> #(Model, List(socket.Effect)) {
   // Start with no topics and no effects.
   #(Model(sender: info.self, topics: set.new()), [])
 }
+
+// #endregion init
 
 pub fn update(
   stage: Stage,
@@ -45,6 +57,7 @@ pub fn update(
       socket.Join(topic, _payload, reference) -> {
         case poll.room_name(topic) {
           Ok(room) -> {
+            // #region join-timer
             let generation = store.join(polls, room)
             case stage {
               Timed ->
@@ -64,6 +77,8 @@ pub fn update(
                 })
               ReadOnly | Voting -> Nil
             }
+            // #endregion join-timer
+            // #region accept-join
             socket.Next(
               // Remember the topic in this socket's model...
               Model(..model, topics: set.insert(model.topics, topic)),
@@ -71,8 +86,10 @@ pub fn update(
               // `Join`, with no reply payload.
               [socket.AcceptJoin(reference, None)],
             )
+            // #endregion accept-join
           }
           Error(_) ->
+            // #region reject-join
             socket.Next(model, [
               socket.RejectJoin(
                 reference,
@@ -80,9 +97,11 @@ pub fn update(
                 json.object([#("reason", json.string("unknown_topic"))]),
               ),
             ])
+          // #endregion reject-join
         }
       }
       socket.Message(topic, event, payload, reply) ->
+        // #region message-branch
         case set.contains(model.topics, topic), poll.room_name(topic) {
           // A poll topic this socket joined: handle the command.
           True, Ok(room) ->
@@ -100,6 +119,8 @@ pub fn update(
           False, Ok(_) | False, Error(_) | True, Error(_) ->
             socket.Next(model, socket.discard_reply(reply))
         }
+      // #endregion message-branch
+      // #region info-branch
       socket.Info(ClosePoll(topic, generation)) ->
         case poll.room_name(topic) {
           Ok(room) -> {
@@ -115,6 +136,8 @@ pub fn update(
           }
           Error(_) -> socket.Next(model, [])
         }
+      // #endregion info-branch
+      // #region closed-branch
       // Runs whenever a topic ends: leave, disconnect, kick, timeout, or
       // shutdown.
       socket.Closed(topic, _reason) -> {
@@ -127,6 +150,7 @@ pub fn update(
       }
       // This poll does not use binary frames.
       socket.Binary(_, _) -> socket.Next(model, [])
+      // #endregion closed-branch
     }
   }
 }
@@ -142,17 +166,20 @@ fn handle_command(
   reply: Option(socket.ReplyReference),
 ) -> socket.Next(Model) {
   case poll.command(event, payload) {
+    // #region get-state
     poll.GetState ->
       socket.Next(
         model,
         // `reply_ok` returns an empty list when `reply` is None.
         socket.reply_ok(reply, poll.to_json(store.get(polls, room))),
       )
+    // #endregion get-state
     poll.Vote(choice) ->
       case stage {
         ReadOnly -> socket.Next(model, socket.discard_reply(reply))
         Voting | Timed ->
           case store.vote(polls, room, choice) {
+            // #region vote-reply
             Ok(state) ->
               socket.Next(
                 model,
@@ -167,6 +194,7 @@ fn handle_command(
                     ),
                   ]),
               )
+            // #endregion vote-reply
             Error(error) ->
               socket.Next(
                 model,
@@ -176,6 +204,7 @@ fn handle_command(
       }
     poll.Close ->
       case stage {
+        // #region timed-close
         Timed -> {
           case store.close(polls, room) {
             // This call closed the poll: reply, then tell everyone.
@@ -194,6 +223,7 @@ fn handle_command(
               socket.Next(model, socket.discard_reply(reply))
           }
         }
+        // #endregion timed-close
         ReadOnly | Voting -> socket.Next(model, socket.discard_reply(reply))
       }
     poll.Unsupported -> socket.Next(model, socket.discard_reply(reply))

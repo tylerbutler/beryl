@@ -99,6 +99,8 @@ async function packageDirectories() {
 
 // Returns [{ line, code }] for every ```gleam fence, including fences with a
 // title or other meta. `line` is the 1-based line of the fence itself in `text`.
+// Fences with `file=` meta are filled at build time from source that the Gleam
+// compiler already checks, so they are skipped.
 export function fencedGleamBlocks(text) {
 	const lines = text.split("\n");
 	const blocks = [];
@@ -107,7 +109,7 @@ export function fencedGleamBlocks(text) {
 		if (open === null) {
 			if (/^\s*```gleam(\s+.*)?$/.test(line)) {
 				const previous = lines[index - 1] ?? "";
-				if (previous.includes(SKIP_MARKER)) {
+				if (previous.includes(SKIP_MARKER) || /\sfile="/.test(line)) {
 					open = { skip: true };
 					continue;
 				}

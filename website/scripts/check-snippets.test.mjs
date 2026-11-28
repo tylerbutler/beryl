@@ -76,6 +76,13 @@ test("gleam fences with a title are still checked", () => {
 	]);
 });
 
+test("gleam fences filled from a source region are left to the compiler", () => {
+	assert.deepEqual(fencedGleamBlocks([
+		"```gleam file=\"examples/live_poll/src/live_poll/raw.gleam#init\"", "```",
+		"```gleam", "plain()", "```",
+	].join("\n")), [{ line: 3, code: "plain()" }]);
+});
+
 test("compiler failure without a recognized diagnostic never passes", () => {
 	assert.throws(
 		() => buildDiagnostics({ success: false, output: "compiler unavailable" }),

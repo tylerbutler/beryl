@@ -8,6 +8,7 @@ import live_poll/timer
 pub fn main() -> Nil {
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
+  // #region child-spec
   let assert Ok(#(sockets, child_specification)) =
     beryl.child_spec(
       beryl.config(wire.phoenix_codec()),
@@ -16,6 +17,7 @@ pub fn main() -> Nil {
       // timer, and the poll duration in milliseconds.
       update: raw.update(raw.ReadOnly, polls, clock, 60_000),
     )
+  // #endregion child-spec
   server.run(
     sockets,
     child_specification,

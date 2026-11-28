@@ -22,11 +22,14 @@ pub type VoteError {
   PollClosed
 }
 
+// #region close-result
 // `ClosedNow` means this call closed the poll, so only that caller broadcasts.
 pub type CloseResult {
   ClosedNow(Poll)
   AlreadyClosed(Poll)
 }
+
+// #endregion close-result
 
 pub type Command {
   GetState
@@ -52,6 +55,7 @@ pub fn room_name(topic: String) -> Result(String, Nil) {
   }
 }
 
+// #region command
 // The raw handler calls `command`, which turns any decoding failure into
 // `Unsupported`.
 pub fn command(event: String, payload: Dynamic) -> Command {
@@ -83,6 +87,8 @@ pub fn decode_command(
   }
 }
 
+// #endregion command
+
 pub fn vote(poll: Poll, choice: Choice) -> Result(Poll, VoteError) {
   case poll.status, choice {
     Closed, Gleam | Closed, Erlang -> Error(PollClosed)
@@ -91,12 +97,15 @@ pub fn vote(poll: Poll, choice: Choice) -> Result(Poll, VoteError) {
   }
 }
 
+// #region close
 pub fn close(poll: Poll) -> CloseResult {
   case poll.status {
     Open -> ClosedNow(Poll(..poll, status: Closed))
     Closed -> AlreadyClosed(poll)
   }
 }
+
+// #endregion close
 
 pub fn to_json(poll: Poll) -> json.Json {
   json.object([

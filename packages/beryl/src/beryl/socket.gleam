@@ -134,6 +134,7 @@ pub type StopReason {
   EncodingFailed(codec.EncodeError)
 }
 
+// #region input
 /// Everything the runtime delivers to the app's `update` function.
 pub type Input(message) {
   /// A client asked to join a topic. Return an `AcceptJoin` or `RejectJoin`
@@ -160,6 +161,8 @@ pub type Input(message) {
   /// `ConnectInfo.self` and `notify`).
   Info(message)
 }
+
+// #endregion input
 
 /// The result of one `update` call.
 ///

@@ -5,9 +5,12 @@ import gleam/otp/actor
 import gleam/result
 import live_poll/poll
 
+// #region store-type
 pub opaque type Store {
   Store(subject: Subject(Message))
 }
+
+// #endregion store-type
 
 pub type CloseResult {
   ClosedNow(poll.Poll)
@@ -15,6 +18,7 @@ pub type CloseResult {
   RoomNotFound
 }
 
+// #region message
 type Message {
   Join(room: String, owner: Pid, reply: Subject(Reference))
   Leave(room: String, owner: Pid)
@@ -34,11 +38,16 @@ type Message {
   )
 }
 
+// #endregion message
+
+// #region stored-poll
 type StoredPoll {
   // A room gets a new generation each time it is created, so a timer from an
   // earlier poll cannot close a newer one.
   StoredPoll(generation: Reference, poll: poll.Poll)
 }
+
+// #endregion stored-poll
 
 type State {
   State(
@@ -133,6 +142,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       process.send(reply, current.poll)
       actor.continue(State(..state, polls: polls))
     }
+    // #region vote
     Vote(room, choice, reply) -> {
       // `find` returns the room's poll, creating it if the room is new.
       let #(current, polls) = find(state.polls, room)
@@ -157,6 +167,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         }
       }
     }
+    // #endregion vote
     Close(room, reply) -> {
       let #(state, closed) = close_room(state, room)
       process.send(reply, closed)

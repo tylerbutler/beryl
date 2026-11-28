@@ -33,24 +33,7 @@ work. It also works well when one effect list must coordinate several topics.
 
 The live-poll example already shows the start of this cost:
 
-```gleam title="raw.gleam"
-import gleam/erlang/reference.{type Reference} as erlang_reference
-
-pub type Stage {
-  ReadOnly
-  Voting
-  Timed
-}
-
-pub type Message {
-  // `generation` identifies the poll that the timer was set for.
-  ClosePoll(topic: String, generation: Reference)
-}
-
-pub type Model {
-  // This socket's own sender, and the poll topics it has joined.
-  Model(sender: socket.Sender(Message), topics: Set(String))
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#stage,message,model"
 ```
 
 Add a second, unrelated `guide` topic and three things grow. `Message` gets
@@ -80,14 +63,7 @@ starts at zero.
 For apps with many topic families, or apps shaped like Phoenix Channels, use
 `beryl/channel`. Step 4 of the example starts it like this:
 
-```gleam title="step_04.gleam"
-let assert Ok(#(sockets, child_specification)) =
-  // The same config as raw dispatch. The handler list replaces `init` and
-  // `update`.
-  channel.child_spec(
-    beryl.config(wire.phoenix_codec()),
-    handlers: channel_handler.handlers(polls, clock, 60_000),
-  )
+```gleam file="examples/live_poll/src/live_poll/step_04.gleam#child-spec"
 ```
 
 `channel.child_spec` takes the same `beryl.Config` as `beryl.child_spec`. It
@@ -96,14 +72,7 @@ for your supervisor.
 
 You give it a list of handlers. The example has two:
 
-```gleam title="channel_handler.gleam"
-pub fn handlers(
-  polls: store.Store,
-  clock: timer.Timer,
-  duration_ms: Int,
-) -> List(channel.Handler) {
-  [poll_channel(polls, clock, duration_ms), guide_channel()]
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#handlers"
 ```
 
 One handler owns the `poll:*` topics. The other owns `guide`. Each one uses a
@@ -118,69 +87,7 @@ joins a topic that matches the pattern, beryl calls the join function with a
 accepted channel runs in its own worker process, which holds its state and
 runs its callbacks.
 
-```gleam title="channel_handler.gleam"
-pub type PollInfo {
-  ClosePoll
-}
-
-fn poll_channel(
-  polls: store.Store,
-  clock: timer.Timer,
-  duration_ms: Int,
-) -> channel.Handler {
-  channel.handler("poll:*", fn(context) {
-    case poll.room_name(context.topic) {
-      // Not a `poll:<room>` topic: refuse the join.
-      Error(Nil) ->
-        channel.reject(json.object([#("reason", json.string("unknown_topic"))]))
-      Ok(room) -> {
-        // The store monitors this worker; cleanup also happens if it is killed.
-        let generation = store.join(polls, room)
-        // `context.self` reaches only this channel, and only while this join
-        // lasts.
-        timer.after(clock, duration_ms, fn() {
-          case channel.notify(context.self, ClosePoll) {
-            Ok(Nil) -> Nil
-            Error(error) ->
-              io.println_error(
-                "[live_poll] timer notification rejected: "
-                <> overload.describe(error),
-              )
-          }
-        })
-
-        // The room name is this channel's state.
-        channel.accept(room)
-        // Invalid events go to `on_error` instead of `handle`.
-        |> channel.on_decoded_message(
-          decode: poll.decode_command,
-          handle: fn(room, command, reply) {
-            handle_command(polls, room, command, reply)
-          },
-          on_error: handle_invalid_message,
-        )
-        |> channel.on_info(fn(room, message) {
-          let ClosePoll = message
-          case store.expire(polls, room, generation) {
-            Ok(state) -> {
-              let #(event, payload) = encode_event(PollClosed(state))
-              channel.next(room, [
-                channel.broadcast(event, payload),
-              ])
-            }
-            // A stale or duplicate timer: keep the state and do nothing.
-            Error(Nil) -> channel.stay(room)
-          }
-        })
-        // Runs when the channel closes, for any reason.
-        |> channel.on_terminate(fn(room, _reason) {
-          store.leave(polls, room)
-          []
-        })
-      }
-    }
-  })
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#poll-info,poll-channel"
 ```
 
 Read it from the top:
@@ -228,27 +135,7 @@ its own raw `init` and `update` pair. It does not go around the runtime.
 
 The guide handler uses different types from the poll handler:
 
-```gleam title="channel_handler.gleam"
-type GuideInfo {
-  Ready(String)
-}
-
-fn guide_channel() -> channel.Handler {
-  channel.handler("guide", fn(context) {
-    // Send this channel a `Ready` message right away.
-    timer_message(context.self)
-    // The state counts the tips delivered so far.
-    channel.accept(0)
-    |> channel.on_info(fn(count, message) {
-      let Ready(text) = message
-      // `encode_event` builds the "tip" event name and its JSON payload.
-      let #(event, payload) = encode_event(GuideTip(text, count + 1))
-      channel.next(count + 1, [
-        channel.push(event, payload),
-      ])
-    })
-  })
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#guide-info,guide-channel"
 ```
 
 The guide channel uses an `Int` for state and `GuideInfo` for info. The poll channel uses a
@@ -294,16 +181,7 @@ the compiler rejects them. Broadcast and presence cleanup still work.
 
 The vote branch returns:
 
-```gleam title="channel_handler.gleam"
-Ok(state) -> {
-  let #(event, payload) = encode_event(StateChanged(state))
-  channel.next(room, [
-    // Reply to the voter first, then send the new state to every
-    // other socket on this channel's topic.
-    channel.reply_ok(reply, poll.to_json(state)),
-    channel.broadcast_from(event, payload),
-  ])
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#vote"
 ```
 
 The channel layer turns each action into one core `socket.Effect`. It keeps the

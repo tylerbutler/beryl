@@ -8,13 +8,19 @@ import live_poll/poll
 import live_poll/store
 import live_poll/timer
 
+// #region poll-info
 pub type PollInfo {
   ClosePoll
 }
 
+// #endregion poll-info
+
+// #region guide-info
 type GuideInfo {
   Ready(String)
 }
+
+// #endregion guide-info
 
 type ServerEvent {
   StateChanged(poll.Poll)
@@ -36,6 +42,7 @@ fn encode_event(event: ServerEvent) -> #(String, json.Json) {
   }
 }
 
+// #region handlers
 pub fn handlers(
   polls: store.Store,
   clock: timer.Timer,
@@ -44,6 +51,9 @@ pub fn handlers(
   [poll_channel(polls, clock, duration_ms), guide_channel()]
 }
 
+// #endregion handlers
+
+// #region poll-channel
 fn poll_channel(
   polls: store.Store,
   clock: timer.Timer,
@@ -103,6 +113,8 @@ fn poll_channel(
   })
 }
 
+// #endregion poll-channel
+
 fn handle_command(
   polls: store.Store,
   room: String,
@@ -116,6 +128,7 @@ fn handle_command(
       ])
     poll.Vote(choice) ->
       case store.vote(polls, room, choice) {
+        // #region vote
         Ok(state) -> {
           let #(event, payload) = encode_event(StateChanged(state))
           channel.next(room, [
@@ -125,6 +138,7 @@ fn handle_command(
             channel.broadcast_from(event, payload),
           ])
         }
+        // #endregion vote
         Error(error) ->
           channel.next(room, [
             channel.reply_error(reply, poll.error_to_json(error)),
@@ -162,6 +176,7 @@ fn handle_invalid_message(
   }
 }
 
+// #region guide-channel
 fn guide_channel() -> channel.Handler {
   channel.handler("guide", fn(context) {
     // Send this channel a `Ready` message right away.
@@ -178,6 +193,8 @@ fn guide_channel() -> channel.Handler {
     })
   })
 }
+
+// #endregion guide-channel
 
 fn timer_message(sender: channel.Sender(GuideInfo)) -> Nil {
   case
