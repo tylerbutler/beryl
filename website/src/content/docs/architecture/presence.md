@@ -45,7 +45,7 @@ read-after-write behavior.
 `channel.on_presence` subscribes a topic's existing worker to the presence
 actor. Registration and the initial snapshot happen in one actor turn.
 Committed changes are sent after read-model publication, separately from the
-legacy `with_on_diff` callback. Remote merge and replica pruning produce one
+`with_on_diff` callback. Remote merge and replica pruning produce one
 net observer change per affected topic after processing succeeds.
 
 The socket actor monitors the source incarnation. The presence actor monitors

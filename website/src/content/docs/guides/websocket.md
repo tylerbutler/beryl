@@ -170,12 +170,7 @@ Behind a reverse proxy, preserve the public `Host` header or configure
 `X-Forwarded-Host` or other forwarded-host headers. Ewe's HTTP/2 extended
 CONNECT path uses the parsed `:authority` when `Host` is absent.
 
-For both Mist and Ewe, replace explicit references to
-`beryl/transport/origin.SameOrigin` with `SameAuthority`. The old constructor
-was renamed to describe the existing rule, not to change it.
-`server.default_config` calls need no changes. Use `with_allowed_origins`
-when the scheme must also match; its exact-match and absent-header rules
-are unchanged.
+Use `with_allowed_origins` when the scheme must also match.
 
 If you cannot use an origin allow-list, avoid cookie-based WebSocket
 authentication. Use a token passed explicitly to `on_connect` and reject invalid

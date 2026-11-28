@@ -150,8 +150,7 @@ let config =
 The application must also allow debug events through OTP Logger's primary
 level and handler filters. This builder does not change the host's logging
 setup or another beryl system's threshold. See
-[configure logging](/guides/observability/#configure-logging) for host setup
-and migration from beryl's former implicit Palabres configuration.
+[configure logging](/guides/observability/#configure-logging) for host setup.
 
 Debug logs cover frame decode, join delivery, effect outcomes, reply/push send outcomes, disconnects, heartbeat decisions, broadcasts, and rate limiting. Payload and frame previews are omitted by default to reduce accidental sensitive-data exposure. If you need bounded previews locally, enable them explicitly:
 

@@ -834,10 +834,7 @@ pub fn with_local_clock_lookup(
 /// or attaches to this scope in each actor initializer and rejoins after a
 /// supervised restart, including after registry replacement. The original
 /// `Presence` handle works again; local entries and refs reset on restart.
-/// Application-held stale PubSub handles remain invalid.
-///
-/// To migrate from the handle-based builder, pass the configuration previously
-/// supplied to `pubsub.start` directly to `with_pubsub`. No application type
+/// Application-held stale PubSub handles remain invalid. No application type
 /// annotation for the internal replication payload is needed.
 ///
 /// Remote visibility follows monitored actor ownership and the local `pg`

@@ -106,10 +106,9 @@ The app does not receive an unauthenticated connection.
 
 `Ok(metadata)` accepts the connection and hands that list to the app. This passes the verified identity from the transport to the application.
 Verify the token in `on_connect`, then use the claims metadata in `init` and
-`update`. `init` still receives the
-original request headers and query through `ConnectInfo.seed`, so do not assume
-the raw token was removed. Return `Ok([])` to accept a connection with no
-metadata.
+`update`. `init` also receives the
+original request headers and query through `ConnectInfo.seed`, including the
+raw token. Return `Ok([])` to accept a connection with no metadata.
 
 ## 4. Build the socket model from verified data
 

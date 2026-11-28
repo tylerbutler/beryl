@@ -649,21 +649,6 @@ After a runtime crash the handle keeps working for new connections, but
 every live channel instance is gone: clients reconnect and rejoin, and
 each join runs afresh.
 
-## Migrating from `beryl_channels`
-
-The compiler guides the package migration:
-
-1. Remove the `beryl_channels` dependency from `gleam.toml`.
-2. Replace imports of `beryl_channels/channel` with `beryl/channel`.
-3. Remove the root `beryl_channels` import and call
-   `channel.child_spec(config, handlers:)`.
-4. Match startup errors as `channel.InvalidPattern`,
-   `channel.DuplicatePattern`, and `channel.InvalidConfig`.
-
-Handler construction, private typed state and server messages, action
-ordering, and callback behavior are unchanged. Run `gleam check` to find every
-remaining old import or qualified error name.
-
 ## When to use raw dispatch or another process
 
 The layer scopes publishing actions to the channel that returned them:
@@ -692,9 +677,7 @@ after it closes, notification returns an admission error.
 
 A `channel.Sender` is not a `Subject`, so it cannot directly replace a
 Subject-only subscription. If the producer cannot accept a sender or a
-callback, the application must own the adaptation and its cleanup. See
-[backend integration](/guides/backend-integration/#migrating-from-berylbridge)
-for migration from the removed forwarding module.
+callback, the application must own the adaptation and its cleanup.
 
 Each channel runs in its own worker, so a slow callback delays only its own
 topic while other topics on the socket continue; the socket actor still waits

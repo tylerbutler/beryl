@@ -35,9 +35,7 @@ level is `info` or `notice`. A release can set the host level in `sys.config`:
 Use `debug` there and `beryl.DebugLevel` for debug diagnostics. Keep existing
 application handlers and filters unless you intend to change them.
 
-Earlier beryl versions called `palabres.configure` during runtime startup.
-Applications that relied on that setup must now configure their desired
-output at application startup. `palabres.configure` is optional and changes
+`palabres.configure` is optional and changes
 node-wide logger policy, including primary filters and default-handler
 formatting. If you use it, review its treatment of OTP crash and supervisor
 reports and preserve your intended policy. beryl does not require it.

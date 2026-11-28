@@ -174,8 +174,7 @@ presence with a fresh subscription. Keep the original `Presence` handle and
 application supervisor; re-track local entries after recovery. Application-held
 stale PubSub handles remain invalid.
 
-To migrate from the handle-based `presence.with_pubsub` builder, pass the
-`pubsub.PubSubConfig` previously given to `pubsub.start`, not its returned
+Pass `presence.with_pubsub` a `pubsub.PubSubConfig`, not a running PubSub
 handle. Presence owns its replication subscription. Callers do not need to
 name or annotate its internal payload type. Reserve a separate fixed scope
 for presence; do not share the JSON broadcast scope used by `beryl.with_pubsub`.

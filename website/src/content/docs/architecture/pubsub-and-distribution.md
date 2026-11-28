@@ -50,10 +50,8 @@ typed errors.
 
 `pg` sends each broadcast as the scope atom followed by the four
 `Message(payload)` fields (`topic`, `event`, `payload`, `from`). This
-five-element tuple is a fixed message format between nodes. Nodes that use the
-old four-element format cannot communicate with nodes that use the current
-format during an upgrade. Applications must also version payload changes that
-cross nodes.
+five-element tuple is a fixed message format between nodes. Applications must
+version payload changes that cross nodes.
 
 The `PubSubFrom` type tags each message with its origin so downstream receivers can inspect whether a message came from the system, a specific process, or a process with an associated socket:
 

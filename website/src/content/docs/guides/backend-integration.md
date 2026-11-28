@@ -153,12 +153,6 @@ handled. The producer must handle rejection when the target is closed,
 unavailable, or full, or when the message is too large. A channel sender
 belongs to one join and cannot deliver to a later join of the same topic.
 
-### Migrating from `beryl/bridge`
-
-`beryl/bridge` was removed before 1.0, including `Bridge`, `StartError`,
-`start`, `subject`, `pid`, and `stop`. beryl no longer starts a forwarding
-process for an external actor's subscription.
-
 Direct notification works when the producer accepts a typed sender or a
 callback that can map its event to your application message and return the
 notification result. Neither `socket.Sender` nor `channel.Sender` is a

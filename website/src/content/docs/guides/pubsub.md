@@ -67,11 +67,8 @@ carries presence sync payloads, while `beryl.with_pubsub` carries JSON
 broadcasts. Presence's versioned sync requests reject unknown versions; they
 do not validate arbitrary BEAM terms or snapshot state.
 
-This contract retains the existing five-element wire tuple and same-scope
-sharing. It introduces no wire migration. Applications that mix incompatible
-payload types must move them to distinct fixed scopes on every participating
-node; coordinate that configuration change because different scopes cannot
-communicate.
+Put incompatible payload types in distinct fixed scopes, configured the same
+on every participating node. Different scopes cannot communicate.
 
 ## Subscribing
 
