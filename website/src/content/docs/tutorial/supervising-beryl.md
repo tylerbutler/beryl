@@ -31,9 +31,9 @@ health endpoint as the HTTP fallback.
 
 The order matters. You get the handle when `child_spec` returns. But no runtime
 process exists until a supervisor starts `child_specification`. Before that,
-beryl refuses new connections. Calls through the handle that do not wait for a
-reply, such as a broadcast, do nothing. They do not crash because the process
-is missing.
+beryl refuses new connections. Calls through the handle, such as a broadcast,
+return an `overload.AdmissionError`. They do not crash because the process is
+missing.
 
 `child_spec` checks the configuration and the handler list before it returns
 `child_specification`. If it returns an error, there is nothing to add to the
@@ -110,11 +110,11 @@ The stable handle means you never hold a dead process id. It does not make a
 restart invisible. Between the old runtime exiting and the new one registering:
 
 - transports refuse new connections;
-- broadcasts through the handle do nothing, and so do notifications through
-  socket or channel senders;
+- broadcasts through the handle return an `overload.AdmissionError`, and so do
+  notifications through socket or channel senders;
 - `beryl.stop` can return `Error(beryl.NotRunning)`.
 
-When a broadcast or notification call returns, that does not mean the message
+When a broadcast or notification returns `Ok`, that does not mean the message
 arrived. If an event must survive a restart, store it in a durable queue or a
 domain process. Send it again after the socket reconnects. A best-effort
 broadcast is not a durable message.

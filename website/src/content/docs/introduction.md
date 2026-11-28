@@ -175,5 +175,5 @@ modules, callbacks, and assigns with both beryl APIs.
 - [Channels guide](/guides/channels/) — handlers, typed state, actions, and close behavior
 - [Dispatch guide](/guides/dispatch/) — route topics, messages, and close events in one app
 - [Supervision guide](/guides/supervision/) — recommended startup order and OTP supervision
-- [Error Handling guide](/guides/error-handling/) — rejected joins, rate limits, and more
+- [Error handling guide](/guides/error-handling/) — rejected joins, rate limits, and more
 - [Troubleshooting](/troubleshooting/) — symptom-first diagnostics

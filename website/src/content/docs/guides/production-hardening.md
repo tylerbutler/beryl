@@ -73,6 +73,21 @@ let assert Ok(websocket_config) =
   |> server.with_outbound_limits(max_frames: 256, max_bytes: 1_048_576)
 ```
 
+| Builder | Applies to | Enforced at |
+|---|---|---|
+| `with_frame_rate` | Each connection, every complete frame | Transport, before decode |
+| `with_message_rate` | Each socket, decoded non-join traffic | Runtime |
+| `with_join_rate` | Each socket, joins | Runtime |
+| `with_channel_rate` | Each socket and topic | Runtime |
+| `with_topic_rate` | Topics matching a pattern; the first match overrides `with_channel_rate` | Runtime |
+| `with_connection_rate_per_ip` | Connection attempts from each client IP | Transport, before upgrade |
+| `with_max_connections_per_ip` | Concurrent connections from each client IP | Transport, before upgrade |
+| `with_max_connections` | Concurrent connections to this system on this node | Transport, before upgrade |
+
+Over-rate frames and messages are dropped without an error; an over-rate join
+gets an error reply with `reason: "rate_limited"`. Connection limits reject
+the upgrade with `429 Too Many Requests`.
+
 `with_frame_rate` and `with_message_rate` are independent. Joins use frame and
 join quota, but not message quota. Leaves and heartbeats use frame and message
 quota. Configure both limits. Give the frame limit more capacity for protocol
@@ -109,8 +124,19 @@ client outages. The current defaults allow 256 frames and 1 MiB per connection. 
 those defaults fit your workload.
 
 Optionally, `with_channel_rate` adds a per-socket-per-topic limit on top of
-the global per-socket message rate, useful when a single busy topic must not
-starve others.
+the per-socket message rate, so that one busy topic cannot starve the others.
+`with_topic_rate` overrides it for matching topics. Use it to give a high-rate
+namespace, such as live cursors, more capacity than chat:
+
+```gleam
+let config =
+  beryl.config(wire.phoenix_codec())
+  |> beryl.with_channel_rate(per_second: 50, burst: 100)
+  |> beryl.with_topic_rate(pattern: "cursor:*", per_second: 200, burst: 400)
+```
+
+A non-positive `per_second` makes matching topics unlimited, even when a
+channel rate is configured, and allocates no per-topic bucket.
 
 ### Combine per-IP rate and connection limits
 
@@ -146,37 +172,59 @@ own global connection/rate controls when you need a cluster-wide cap.
 
 ### Limits behind proxies and shared IP addresses
 
-Both per-IP controls default to the **TCP peer address**. They ignore
-forwarded headers such as `X-Forwarded-For` because clients can forge them.
+Both per-IP controls default to the **TCP peer address**. Mist and Ewe ignore
+forwarded headers such as `X-Forwarded-For` and `Forwarded`, because clients
+can forge them.
 
 - Behind a reverse proxy or load balancer, every connection appears to come
   from the proxy's IP, so a per-IP cap would throttle all clients together.
-  Enforce per-client limits at the proxy layer, or configure
-  `server.with_client_ip_extractor` with your trusted-proxy policy.
+  Enforce per-client limits at the proxy layer, or configure a trusted-proxy
+  extractor.
 - Users behind carrier-grade NAT or a corporate gateway share one IP. Set
   the cap high enough for your worst legitimate case, or leave it off and
   rely on rate limits.
 
-The extractor receives the HTTP request and the real TCP peer lookup result.
-Verify the immediate peer before trusting a forwarded header. Traverse the
-chain from the nearest hop through known proxies to the first untrusted hop.
-Reject malformed or ambiguous headers, and return a canonical numeric IP
-address. Handle duplicate headers, IPv6 notation, and ports according to your
-proxy's documented format. Never select the first forwarded value without
-checking the trusted hops. beryl does not provide a proxy parser or validate
-arbitrary nonempty address strings.
+To read the client address from a trusted proxy, configure an extractor on the
+transport configuration:
 
-The same extracted address keys concurrent connections and connection-attempt
-rate buckets. It does not change frame, message, join, or channel rate keys.
-See the [WebSocket guide](/guides/websocket/#reverse-proxies-and-x-forwarded-for)
-for the callback contract.
+```gleam
+let websocket_config =
+  server.default_config("/socket/websocket")
+  |> server.with_client_ip_extractor(my_trusted_proxy_extractor)
+```
+
+`my_trusted_proxy_extractor` has the type
+`fn(Request(body), Result(String, Nil)) -> Result(String, server.ClientIpError)`.
+The second argument is the real TCP peer lookup result. The callback runs once,
+after origin and version checks and before admission and authentication.
+
+- Verify the immediate peer against your trusted-proxy policy before reading
+  a forwarded header. For an untrusted peer, ignore its forwarded headers and
+  return the peer address, or reject it.
+- Traverse the chain from the nearest hop through known proxies to the first
+  untrusted hop. Never select the first forwarded value without checking the
+  trusted hops.
+- Reject malformed or ambiguous headers. Handle duplicate headers, IPv6
+  notation, and ports according to your proxy's documented format.
+
+Return `Ok(ip)` with a canonical numeric IP address,
+`Error(server.ClientIpUnavailable)` when no trustworthy address is available,
+or `Error(server.ClientIpExtractionFailed)` when extraction fails. Empty
+strings and the reserved `"unknown"` value are extraction failures. Return a
+Result rather than raising an exception. beryl does not provide a proxy
+parser or validate arbitrary nonempty address strings.
+
+The extracted address keys concurrent connections and connection-attempt rate
+buckets. It does not change frame, message, join, or channel rate keys.
 
 With either per-IP control enabled, unavailable addresses and extractor
 failures reject the upgrade with **403**, before authentication, capacity
-reservation, or rate-token consumption. There is no fallback to the proxy
-address or shared `"unknown"` bucket. With neither per-IP control enabled,
-address failure does not block upgrades; total connection ceilings still
-apply. This includes non-TCP peers, such as Ewe Unix sockets.
+reservation, or rate-token consumption. They emit `client_ip_unavailable` or
+`client_ip_extraction_failed` upgrade telemetry when telemetry is enabled.
+There is no fallback to the proxy address or a shared `"unknown"` bucket.
+With neither per-IP control enabled, address failure does not block upgrades;
+total connection ceilings still apply. This includes non-TCP peers, such as
+Ewe Unix sockets.
 
 ### Reconnects reset per-connection limits
 
@@ -273,15 +321,15 @@ for the full distribution security reference.
 
 ## Runtime capacity
 
-- The runtime uses one router actor per channel system and one actor per
-  connected socket. The transport drops oversized frames and, when configured,
-  over-rate traffic before routing. Applications that send one event to
+- The runtime uses one router actor per beryl system and one actor per
+  connected socket. Before routing, the transport closes connections that send
+  oversized frames and, when configured, drops over-rate traffic. Applications that send one event to
   many subscribers may need several channel systems divided by topic so one
   router does not handle every subscriber.
 - The runtime always starts supervised (`child_spec` has no unsupervised
   mode); restarts are bounded at 3 per 5 seconds, after which the crash
-  propagates through the application's supervision tree. See the
-  [Supervision guide](/guides/supervision/).
+  propagates through the application's supervision tree. See
+  [Supervise beryl](/guides/supervision/).
 - Rate limits do not bound worker input, pending action reports, router
   fan-out, or outbound connection queues. See
   [Queue limits and overload](/architecture/runtime/#queue-limits-and-overload)

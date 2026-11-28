@@ -138,18 +138,9 @@ others. The router closes saturated destination sockets and continues with
 healthy destinations. A socket-originated broadcast reserves router capacity
 before sending its own copy.
 
-`group.broadcast` returns `GroupLookupFailed(error)` for a missing group, or
-`BroadcastRejected(admitted_topics, rejected_topic, remaining_topics, reason)`
-when a topic is rejected. Earlier topics stay admitted to the router; this does
-not confirm receipt by clients. Retry only
-`[rejected_topic, ..remaining_topics]` through `beryl.broadcast`, with the same
-event and payload, and handle each admission result. The returned topics come
-from the original traversal, not a new group lookup. `remaining_topics` excludes
-the rejected topic and keeps the traversal order. Retrying the whole group can
-duplicate earlier admissions.
-If the group actor is unavailable, exits during lookup,
-or exceeds its call timeout, the lookup returns
-`GroupLookupFailed(GroupCallFailed(reason))`.
+`group.broadcast` reports a partial fan-out as `BroadcastRejected`, with the
+admitted, rejected, and remaining topics. Retry only the rejected and
+remaining topics. See [Send an event to every topic in a group](/guides/groups/#send-an-event-to-every-topic-in-a-group).
 
 ## Client and callback overload
 
@@ -166,6 +157,9 @@ ordered close can still delay that socket's other topics.
 
 ## Presence calls and timeouts
 
+Presence mutations wait up to 5 seconds for the actor by default; set
+`presence.with_call_timeout` to change it.
+
 `presence.track` returns `Result(String, presence.PresenceTrackError)`.
 `TrackRequestFailed(call_error)` wraps call failures; `TrackInvalidCrdtState`
 reports a failed CRDT clock lookup. `untrack` and `untrack_all` return
@@ -173,7 +167,8 @@ reports a failed CRDT clock lookup. `untrack` and `untrack_all` return
 `UnknownRef(ref)`, `RequestFailed(call_error)`, or `UpdateInvalidCrdtState`.
 Clock-lookup failures leave the entry and read model unchanged.
 
-`AdmissionRejected(error)` means the mutation did not enter the queue.
+`AdmissionRejected(error)` means the mutation did not enter the queue. An actor
+that is already unavailable returns `AdmissionRejected(Unavailable)`.
 `RequestTimedOut` does not prove that the mutation failed: beryl cancels work
 that is still pending, but running work stays charged and may complete.
 `OwnerUnavailable` means the presence owner exited during the call. Reply

@@ -17,7 +17,6 @@ must aggregate, label, and export the data.
 Your application owns OTP Logger configuration. beryl emits structured
 Palabres reports through OTP Logger, but does not install handlers or change
 the primary level, filters, metadata, or formatter during startup or restart.
-Existing application logging setup stays in effect.
 
 `beryl.with_logging` sets a local minimum level for one socket system's
 runtime and transport diagnostics. The default is `InfoLevel`. Two systems
@@ -32,8 +31,7 @@ level is `info` or `notice`. A release can set the host level in `sys.config`:
 [{kernel, [{logger_level, info}]}].
 ```
 
-Use `debug` there and `beryl.DebugLevel` for debug diagnostics. Keep existing
-application handlers and filters unless you intend to change them.
+Use `debug` there and `beryl.DebugLevel` for debug diagnostics.
 
 `palabres.configure` is optional and changes
 node-wide logger policy, including primary filters and default-handler
@@ -60,7 +58,7 @@ or the runtime's router. Update a fixed-size counter or histogram, or enqueue a
 small message and return. Do not make network calls, format logs, or convert
 large sets of labels in the handler.
 
-These stable event names use a fixed set of measurement and metadata keys:
+These events use a fixed set of measurement and metadata keys:
 
 | Event | Measurements (numeric values) | Metadata (labels) |
 |---|---|---|
@@ -80,9 +78,8 @@ Enable presence queue events with `presence.with_telemetry(config)`.
 See [queue snapshots and labels](/guides/overload/#observe-capacity) for the
 snapshot functions, byte-accounting exclusions, and concurrent event ordering.
 
-The `:channel` event-name segment is retained for telemetry compatibility
-even though raw dispatch now owns routing. For an app `update`,
-`callback_result` describes the first response-like effect (`reply`,
+Join and message events use the `:channel` segment with both APIs. For an app
+`update`, `callback_result` describes the first response-like effect (`reply`,
 `reply_error`, or `push`), `no_reply` when none is returned, and `stop` for a
 socket stop.
 
@@ -108,19 +105,9 @@ remain bounded:
 | disconnect `reason` | `normal`, `heartbeat_timeout`, `shutdown`, `callback_error`, `admission_rejected`, `socket_process_down`, `encoding_error` |
 | broadcast `origin` | `local`, `remote` |
 
-Map future unknown values to an `"unknown"` label. Do not crash the handler.
-
-Third-party transports construct an opaque context with
-`transport.telemetry(sockets, transport.Custom)` and pass it to the shared
-server pipeline. All third-party implementations share the fixed `custom`
-label; the API does not accept transport-name strings. This keeps transport
-label cardinality bounded to three values and preserves the bundled `mist`
-and `ewe` labels.
-
-Custom contexts use the socket system's telemetry setting. With
-`beryl.with_telemetry`, they emit the same upgrade and inbound-frame events
-as bundled transports. Without it, shared setup and routing still work,
-but transport telemetry operations avoid clock calls and event construction.
+Map a value you do not recognize to an `"unknown"` label rather than crashing
+the handler. Every third-party transport reports under the one `custom`
+label; see [Build your own transport](/architecture/wire-and-transport/#build-your-own-transport).
 
 ### Socket lifetimes
 
@@ -201,15 +188,15 @@ those thresholds from observed workload behavior.
 
 ## Read runtime counts
 
-`beryl/snapshot.get(channels)` requests a point-in-time view from the
-socket runtime represented by `channels`:
+`beryl/snapshot.get(sockets)` requests a point-in-time view from the
+socket runtime represented by `sockets`:
 
 ```gleam
 import beryl/snapshot
 
-case snapshot.get(channels) {
+case snapshot.get(sockets) {
   Ok(current) -> {
-    let sockets = snapshot.connected_sockets(current)
+    let connected = snapshot.connected_sockets(current)
     let joined_pairs = snapshot.joined_socket_topic_pairs(current)
     let topics = snapshot.active_topics(current)
     // Publish these gauges through the application's metrics system.

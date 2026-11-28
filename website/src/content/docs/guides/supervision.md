@@ -1,5 +1,5 @@
 ---
-title: Supervision
+title: Supervise beryl
 description: Add beryl processes to an OTP supervisor and understand restart and shutdown behavior.
 ---
 
@@ -59,7 +59,7 @@ transport connection process (outside the beryl subtree)
   must rejoin. The workers stop with their socket actor.
 - The router uses a stable registered name. The `Sockets` handle accepts new
   work after a restart. Existing connections close. Sends during the restart
-  window do nothing.
+  window return an `overload.AdmissionError`.
 - The factory is `Permanent`. If it crashes, its socket actors stop and their
   connections close. The router removes their routing and presence state but
   does not restart. The replacement factory accepts new connections.
@@ -88,37 +88,20 @@ A runtime restart drops **per-socket state**: models, joined topics, and
 pending joins. Transports monitor the runtime that accepted each connection,
 so those WebSockets close and clients reconnect and rejoin normally.
 
-Crashes inside `update` do **not** restart the runtime. beryl catches callback
-crashes and limits their effect:
+A panic in `init`, `update`, or a channel callback does **not** restart the
+runtime. beryl catches it and closes only the affected join, topic, or socket.
+See [When `init` or `update` panics](/guides/error-handling/#when-init-or-update-panics)
+for raw dispatch and [When callbacks panic](/guides/channels/#when-callbacks-panic)
+for channels.
 
-| Crash site | Effect |
-|------------|--------|
-| `init` | The connecting socket closes and the runtime removes its routing state; others unaffected |
-| `update` on `Join` | The join is rejected; the socket survives |
-| `update` on `Message`/`Binary` | Only that topic is closed |
-| `update` on `Info` | The socket is torn down |
-| `update` on `Closed` | Logged; the close completes anyway |
-
-Raw dispatch callbacks run in the socket actor. A callback crash in that actor
-would close every topic on the socket. beryl catches a callback crash when it
-can discard the result and close only the affected topic or socket. Other socket
-actor faults close only that socket, and the router removes its entries. A
-router fault reaches the supervisor and closes all connections. See
-[What closes after a callback panic](/architecture/runtime/#what-closes-after-a-callback-crash).
+Other faults in a socket actor close only that socket, and the router removes
+its entries. A router fault reaches the supervisor and closes all connections.
+See [What closes after a callback crash](/architecture/runtime/#what-closes-after-a-callback-crash).
 
 Use typed results and effects for expected failures. Crash boundaries let beryl
-complete protocol replies and cleanup after an unexpected callback exception;
-they do not replace supervision for faults outside those boundaries. They also
-do not undo database writes, messages, or other side effects that your callback
+finish protocol replies and cleanup after an unexpected exception. They do not
+undo database writes, messages, or other side effects that your callback
 completed before it crashed.
-
-See the [Error Handling guide](/guides/error-handling/) for details.
-
-Channel callbacks run in the topic's worker. A `join`, `on_message`, or
-`on_info` panic affects only that join or topic. An `on_terminate` panic
-discards that callback's actions but does not stop cleanup for sibling
-channels. See
-[When callbacks panic](/guides/channels/#when-callbacks-panic).
 
 ## Slow callbacks and transport writes
 
@@ -154,7 +137,7 @@ pub fn main() -> Nil {
     presence.child_spec(presence.default_config("node1"))
   let #(groups, groups_specification) = group.child_spec()
 
-  let assert Ok(#(channels, beryl_specification)) =
+  let assert Ok(#(sockets, beryl_specification)) =
     beryl.child_spec(
       beryl.config(wire.phoenix_codec()),
       init: init,
@@ -192,33 +175,17 @@ start the scope again and rejoin. Configure the runtime's PubSub handle with
 
 ## Startup errors
 
-`child_spec` validates its configuration before allocating the subtree:
-
-```gleam
-case beryl.child_spec(config, init: init, update: update) {
-  Ok(#(sockets, runtime_specification)) ->
-    add_to_supervisor(sockets, runtime_specification)
-  Error(beryl.HeartbeatTimeoutTooLow(_minimum)) ->
-    // heartbeat_timeout_ms below 2 would silently disable eviction
-    panic as "fix the heartbeat config"
-  Error(beryl.NegativeConnectionLimit(_limit, _value)) ->
-    panic as "use zero or a positive connection ceiling"
-  Error(beryl.InvalidProtocolConfig(_reason)) ->
-    panic as "use supported protocol limits"
-  Error(beryl.RateLimitTooHigh(_maximum)) ->
-    panic as "reduce the per-second rate"
-  Error(beryl.InvalidRateLimitBurst(_burst)) ->
-    panic as "use a non-negative burst"
-  Error(beryl.InvalidTopicPattern(pattern, _reason)) ->
-    panic as "invalid topic pattern: " <> pattern
-}
-```
+`child_spec` validates its configuration before it allocates names or starts
+processes. If it returns an error, there is nothing to supervise. See
+[Startup configuration errors](/guides/error-handling/#startup-configuration-errors)
+for each error and how to match it.
 
 ## Stop the runtime
 
-`beryl.stop(channels)` sends a `Closed` event to each joined topic. It closes
+`beryl.stop(sockets)` sends a `Closed` event to each joined topic. It closes
 transport connections and stops the runtime without a restart. A second call
-returns `Error(NotRunning)`. Other operations after `stop` do nothing.
+returns `Error(NotRunning)`. Broadcasts and notifications after `stop` return
+an `overload.AdmissionError`.
 
 ## Deployment checklist
 

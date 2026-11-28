@@ -271,6 +271,6 @@ the final push before the topic's `Closed` input and terminal close frame.
 
 ## Next steps
 
-- [WebSocket Transport](/guides/websocket/): connect browsers and set `ConnectInfo.seed.metadata`
+- [WebSocket transport](/guides/websocket/): connect browsers and set `ConnectInfo.seed.metadata`
 - [Presence](/guides/presence/): keep synchronous presence work outside runtime actors
-- [Socket Processes & Restarts](/architecture/runtime/): socket behavior, effect order, and shutdown details
+- [Runtime](/architecture/runtime/): socket behavior, effect order, and shutdown details
