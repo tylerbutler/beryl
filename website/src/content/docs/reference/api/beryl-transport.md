@@ -342,8 +342,7 @@ pub fn route_decoded_binary(
 Route a transport-decoded binary message while preserving its binary
  frame classification for runtime telemetry and rate accounting.
 
- This function supplements `route_decoded`. The text semantics of
- `route_decoded` remain unchanged for third-party transport compatibility.
+ Use `route_decoded` for messages decoded from text frames.
 
 <div class="api-entry-anchor" id="api-function-runtime_pid" aria-hidden="true"></div>
 

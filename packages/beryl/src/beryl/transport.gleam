@@ -251,8 +251,7 @@ pub fn route_decoded(
 /// Route a transport-decoded binary message while preserving its binary
 /// frame classification for runtime telemetry and rate accounting.
 ///
-/// This function supplements `route_decoded`. The text semantics of
-/// `route_decoded` remain unchanged for third-party transport compatibility.
+/// Use `route_decoded` for messages decoded from text frames.
 pub fn route_decoded_binary(
   sockets sockets: Sockets,
   socket_id socket_id: String,

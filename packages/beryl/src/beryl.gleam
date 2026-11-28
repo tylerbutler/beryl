@@ -539,11 +539,8 @@ pub fn with_payload_preview_graphemes(
 }
 
 // nolint: unused_exports -- deprecated compatibility API; tested through its Erlang export
-/// Compatibility alias for `with_payload_preview_graphemes`.
-///
-/// Replace `with_payload_preview_bytes(bytes: n)` with
-/// `with_payload_preview_graphemes(graphemes: n)`. Despite its name, `bytes`
-/// counts grapheme clusters, not UTF-8 bytes. The preview behavior is unchanged.
+/// Alias for `with_payload_preview_graphemes`. Despite its name, `bytes`
+/// counts grapheme clusters, not UTF-8 bytes.
 @deprecated("Use with_payload_preview_graphemes(graphemes:) instead; the limit counts grapheme clusters, not bytes.")
 pub fn with_payload_preview_bytes(
   logging: LoggingConfig,

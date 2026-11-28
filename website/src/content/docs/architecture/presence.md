@@ -152,11 +152,6 @@ Use `with_broadcast_interval(0)` to disable periodic requests. The initial
 request and replies to peers still run, but quiet recovery is not guaranteed.
 Without PubSub, the configured interval is unused.
 
-When upgrading from version 1 to version 2 of the presence sync protocol,
-upgrade all replicas in a presence scope together. Version 1 sends snapshots
-without a request. Version 2 accepts snapshots only in response to a request,
-so replicas using different versions cannot sync.
-
 ## Replica availability
 
 After a successful snapshot exchange, beryl associates the replica identity

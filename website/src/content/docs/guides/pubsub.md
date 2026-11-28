@@ -158,9 +158,7 @@ pub type PubSubFrom {
 
 On the wire, the PubSub scope atom replaces the public record tag and is
 followed by these four fields in order. This five-element tuple is a frozen
-cross-node wire contract. Nodes using the old unscoped message shape do not
-interoperate, so upgrade the cluster together when adopting this version.
-Version changes to your own payload type explicitly when rolling upgrades must
+cross-node wire contract. Version changes to your own payload type explicitly when rolling upgrades must
 accept old and new nodes concurrently.
 
 `FromSocket` contains the sender PID and a socket ID to exclude. Receiving

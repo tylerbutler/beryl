@@ -393,13 +393,10 @@ consumed. There is no fallback to the peer after extractor failure.
 
 Without either per-IP control, an unavailable address does not block the
 upgrade. The admission pipeline retains `"unknown"` only as an unused per-IP
-key; a total connection ceiling still applies. Previously, unidentified
-clients shared an `"unknown"` bucket even with per-IP controls enabled.
-Deployments that relied on that behavior must now provide a trustworthy IP
-or disable those controls.
+key; a total connection ceiling still applies.
 
 The extracted address keys both concurrent connections and connection-attempt
-rate accounting. Frame, message, join, and channel rates are unchanged.
+rate accounting. It does not affect frame, message, join, or channel rates.
 See [deployment hardening](/guides/production-hardening/#limits-behind-proxies-and-shared-ip-addresses)
 for trust and deployment guidance.
 

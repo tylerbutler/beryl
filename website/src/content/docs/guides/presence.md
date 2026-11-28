@@ -343,9 +343,7 @@ their causal history under the normal retention policy. It retries membership
 checks on scheduled repair and retirement ticks. Local entries remain available.
 
 A non-positive interval disables periodic requests, not the initial exchange
-or replies. Keep a positive interval for quiet recovery. Presence sync
-version 2 does not interoperate with version 1; upgrade all replicas in one
-presence scope together. The outer PubSub wire format has not changed.
+or replies. Keep a positive interval for quiet recovery.
 
 Remote entries disappear, with leave diffs, when beryl detects their actor
 exit, node disconnection, or loss of sync-group membership. This also applies
