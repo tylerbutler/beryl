@@ -20,7 +20,7 @@ no type.
 
 `socket.Input(message)` has five variants:
 
-```gleam
+```gleam title="beryl/socket.gleam"
 pub type Input(message) {
   Join(topic: String, payload: Dynamic, reference: JoinReference)
   Message(topic: String, event: String, payload: Dynamic, reference: Option(ReplyReference))
@@ -30,8 +30,6 @@ pub type Input(message) {
 }
 ```
 
-This excerpt comes from
-[`packages/beryl/src/beryl/socket.gleam`](https://github.com/tylerbutler/beryl/blob/main/packages/beryl/src/beryl/socket.gleam).
 Each variant comes from a different place:
 
 - `Join` asks your app to accept or reject one topic subscription.
@@ -41,25 +39,24 @@ Each variant comes from a different place:
 - `Info` wraps your own typed `message`. It arrives through this socket's
   `Sender`.
 
-A socket is one client connection. A topic is one subscription string inside
-that socket, such as `poll:demo`. Raw dispatch has no channel object. Your
-`Model` and update function route topic strings themselves.
+Raw dispatch has no channel object. Your `Model` and update function route
+topic strings themselves.
 
 ## Answer each join with its one-time reference
 
 `Join(topic, payload, reference)` gives you a `socket.JoinReference`. You cannot make one
 yourself, and you cannot read its contents. You can only pass it back. Return
-the same value in `socket.AcceptJoin` or `socket.RejectJoin`. These exact
-excerpts come from the join branch in `raw.gleam`:
+the same value in `socket.AcceptJoin` or `socket.RejectJoin`. The join branch
+returns one of these:
 
-```gleam
+```gleam title="raw.gleam"
 socket.Next(
   Model(..model, topics: set.insert(model.topics, topic)),
   [socket.AcceptJoin(reference, None)],
 )
 ```
 
-```gleam
+```gleam title="raw.gleam"
 socket.Next(model, [
   socket.RejectJoin(
     reference,
@@ -68,8 +65,6 @@ socket.Next(model, [
 ])
 ```
 
-See the complete branch in
-[`raw.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/raw.gleam).
 `poll.room_name` accepts a topic only when it has the form `poll:<room>` and the
 room is not empty and contains no colon. Both raw and typed handlers use this
 parser before they register a member or schedule a timer.
@@ -104,10 +99,10 @@ A `ReplyReference` is not the same as a `JoinReference`:
 - you can use it only one time;
 - it stays valid only while the topic that received the message stays open.
 
-The example uses `socket.reply_ok`. When the reference is `None`, this helper returns
-an empty effect list:
+The example's `handle_command` uses `socket.reply_ok`. When the reference is
+`None`, this helper returns an empty effect list:
 
-```gleam
+```gleam title="raw.gleam"
 poll.GetState ->
   socket.Next(
     model,
@@ -115,7 +110,7 @@ poll.GetState ->
   )
 ```
 
-This excerpt comes from `handle_command` in `raw.gleam`. Error replies use
+Error replies use
 `socket.reply_error` with the same optional-reference behavior. To release a
 reference without a reply, use `socket.discard_reply`. Both helpers return an
 empty effect list for `None`. An empty list alone does not discard a reference:
@@ -130,10 +125,9 @@ Client JSON arrives in `Join` and `Message` as `Dynamic`. `Dynamic` is Gleam's
 type for data of unknown shape. This is on purpose. The remote client chooses
 the payload, so Gleam cannot give it an app type before your code checks it.
 
-The example decodes the payload in
-[`poll.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/poll.gleam):
+The example decodes the payload before it does anything else:
 
-```gleam
+```gleam title="poll.gleam"
 pub fn command(event: String, payload: Dynamic) -> Command {
   case event {
     "get_state" -> GetState
@@ -168,7 +162,7 @@ parameters. Only data from the wire is `Dynamic`.
 
 The vote branch shows why an update returns a list:
 
-```gleam
+```gleam title="raw.gleam"
 Ok(state) ->
   socket.Next(
     model,
@@ -179,8 +173,7 @@ Ok(state) ->
   )
 ```
 
-This exact excerpt comes from `raw.gleam`. When `reply` is present, beryl
-runs the list as:
+When `reply` is present, beryl runs the list as:
 
 1. send `ReplyOk` to the browser that voted;
 2. broadcast `poll_state` to every other socket on the topic.
@@ -210,7 +203,7 @@ The example does not use binary frames. Its update function still matches
 every variant. The `Closed` branch also releases the shared poll after the last
 socket leaves the room:
 
-```gleam
+```gleam title="raw.gleam"
 socket.Closed(topic, _reason) -> {
   case poll.room_name(topic) {
     Ok(room) -> store.leave(polls, room)
@@ -235,7 +228,7 @@ bytes for joined topics. The empty branch documents what this poll supports.
 
 The `Message` branch also checks that the model knows the topic:
 
-```gleam
+```gleam title="raw.gleam"
 case set.contains(model.topics, topic), poll.room_name(topic) {
   True, Ok(room) ->
     handle_command(stage, polls, model, topic, room, event, payload, reply)
@@ -278,8 +271,7 @@ tabs in the checkpoint below; it does not replace them.
 
 This split helps when you design a larger protocol. A reply answers one client
 request. A push is a server-sent frame to one socket. A broadcast goes to every
-socket on a topic. The topic is the routing key. It is not a socket, a
-channel, a `Subject`, or a `Sender`.
+socket on a topic. The topic is the routing key.
 
 The next chapter adds `Info(message)`, the last input variant. It compares the
 socket-scoped `Sender` with a general OTP `Subject`.
@@ -302,4 +294,4 @@ one tab. The voting tab updates from its `ReplyOk`. The other tab updates
 from `BroadcastFrom`. Vote in each tab in turn and confirm both totals stay
 the same. **Close poll now** is not available in this checkpoint.
 
-Next: [Typed messages from the rest of your Gleam system](/tutorial/typed-messages-from-your-gleam-system/).
+Next: [Typed messages from your Gleam system](/tutorial/typed-messages-from-your-gleam-system/).

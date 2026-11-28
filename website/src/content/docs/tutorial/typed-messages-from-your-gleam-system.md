@@ -18,7 +18,7 @@ A Gleam OTP actor is a process with a mailbox. It receives typed messages
 through a `process.Subject`. The example's store keeps its subject inside an
 opaque type, so callers cannot use the subject directly:
 
-```gleam
+```gleam title="store.gleam"
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/erlang/reference.{type Reference} as erlang_reference
 
@@ -49,18 +49,19 @@ type StoredPoll {
 }
 ```
 
-This excerpt comes from
-[`store.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/store.gleam).
-The `Subject(Message)` is the address of the actor's mailbox. `Join` and
-`Leave` track the active owners in a room. `Join` replies with the poll's
-generation, an Erlang reference shared by its members. `Get`, `Vote`, `Close`,
-and `Expire` also carry a `reply` subject. The caller waits for an answer on
-that subject.
+The `Subject(Message)` is the address of the actor's mailbox.
+
+- `Join` and `Leave` track the processes that are members of a room. `Join`
+  replies with the poll's generation, an Erlang reference shared by its
+  members.
+- `OwnerDown` removes a member whose process exits without calling `Leave`.
+- `Get`, `Vote`, `Close`, and `Expire` carry a `reply` subject. The caller
+  waits for an answer on that subject.
 
 The actor's handler receives its current state and one `Message`. It returns
 `actor.Next`:
 
-```gleam
+```gleam title="store.gleam"
 Vote(room, choice, reply) -> {
   let #(current, polls) = find(state.polls, room)
   case poll.vote(current.poll, choice) {
@@ -89,7 +90,7 @@ beryl sockets or when they close.
 When a socket connects, beryl calls your raw `init` with a
 `socket.ConnectInfo(Message)`. Its `self` field is a `socket.Sender(Message)`:
 
-```gleam
+```gleam title="raw.gleam"
 pub type Model {
   Model(sender: socket.Sender(Message), topics: Set(String))
 }
@@ -103,7 +104,7 @@ You define `Message`. It is the set of server-side events your update function
 can receive. The poll defines one event. It tells a socket that the timer for
 one topic has expired:
 
-```gleam
+```gleam title="raw.gleam"
 pub type Message {
   ClosePoll(topic: String, generation: Reference)
 }
@@ -135,7 +136,7 @@ processes the event, the update function receives `Info(ClosePoll(topic, generat
 
 The update function handles it like this:
 
-```gleam
+```gleam title="raw.gleam"
 socket.Info(ClosePoll(topic, generation)) ->
   case poll.room_name(topic) {
     Ok(room) -> {
@@ -150,8 +151,6 @@ socket.Info(ClosePoll(topic, generation)) ->
   }
 ```
 
-These excerpts come from
-[`raw.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/raw.gleam).
 `ClosePoll` keeps its type from `socket.notify` to the `Info` match. It never
 becomes `Dynamic`.
 
@@ -170,7 +169,7 @@ when another process must send a typed event into one socket.
 
 The example has a small timer actor:
 
-```gleam
+```gleam title="timer.gleam"
 pub opaque type Timer {
   Timer(subject: Subject(Message))
 }
@@ -185,14 +184,12 @@ pub fn after(timer: Timer, milliseconds: Int, action: fn() -> Nil) -> Nil {
 }
 ```
 
-This exact excerpt comes from
-[`timer.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/timer.gleam).
 The timer actor runs the callback after the delay. The socket actor does not
 wait 60 seconds. It stays free to handle other work.
 
 When a timed socket accepts a poll topic, it schedules a callback:
 
-```gleam
+```gleam title="raw.gleam"
 import beryl/overload
 import gleam/io
 
@@ -247,7 +244,7 @@ failed writes.
 
 The close operation returns a result that says what happened:
 
-```gleam
+```gleam title="poll.gleam"
 pub type CloseResult {
   ClosedNow(Poll)
   AlreadyClosed(Poll)
@@ -274,7 +271,7 @@ In the timed stage, a client can send `close_poll`. The raw handler calls the
 Both store operations use the same close transition. The client command
 returns effects in order:
 
-```gleam
+```gleam title="raw.gleam"
 Timed -> {
   case store.close(polls, room) {
     store.ClosedNow(state) ->
@@ -348,6 +345,7 @@ cd examples/live_poll && gleam run -m live_poll/step_03
 Open `http://localhost:8103`, join `demo`, and vote. Select **Close poll now**
 to close the poll at once, or wait 60 seconds. In both cases, the client
 receives the closed state and voting stops. If you close the browser before
-the timer fires, beryl drops the later `socket.notify` message.
+the timer fires, the timer's `socket.notify` call returns an error, and the
+timer logs it.
 
-Next: [Composition: raw dispatch and `beryl/channel`](/tutorial/composition-raw-dispatch-and-channels/).
+Next: [Move from raw dispatch to channel handlers](/tutorial/composition-raw-dispatch-and-channels/).

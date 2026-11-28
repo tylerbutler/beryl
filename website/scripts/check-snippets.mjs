@@ -97,15 +97,15 @@ async function packageDirectories() {
 	).filter((name) => name !== null);
 }
 
-// Returns [{ line, code }] for every ```gleam fence, where `line` is the
-// 1-based line of the fence itself in `text`.
-function fencedGleamBlocks(text) {
+// Returns [{ line, code }] for every ```gleam fence, including fences with a
+// title or other meta. `line` is the 1-based line of the fence itself in `text`.
+export function fencedGleamBlocks(text) {
 	const lines = text.split("\n");
 	const blocks = [];
 	let open = null;
 	for (const [index, line] of lines.entries()) {
 		if (open === null) {
-			if (/^\s*```gleam\s*$/.test(line)) {
+			if (/^\s*```gleam(\s+.*)?$/.test(line)) {
 				const previous = lines[index - 1] ?? "";
 				if (previous.includes(SKIP_MARKER)) {
 					open = { skip: true };

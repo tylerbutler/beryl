@@ -7,6 +7,7 @@ import {
 	buildDiagnostics,
 	checkSources,
 	docCommentBlocks,
+	fencedGleamBlocks,
 	quickStartSource,
 } from "./check-snippets.mjs";
 
@@ -61,6 +62,18 @@ test("function doc extraction excludes module comments and retains line numbers"
 		"//// ```gleam", "//// module_example()", "//// ```",
 		"/// ```gleam", "/// function_example()", "/// ```",
 	].join("\n")), [{ line: 4, code: "function_example()" }]);
+});
+
+test("gleam fences with a title are still checked", () => {
+	assert.deepEqual(fencedGleamBlocks([
+		"```gleam title=\"raw.gleam\"", "titled()", "```",
+		"```gleam", "plain()", "```",
+		"```gleamish", "other()", "```",
+		"<!-- snippet-check: skip -->", "```gleam title=\"skip.gleam\"", "skipped()", "```",
+	].join("\n")), [
+		{ line: 1, code: "titled()" },
+		{ line: 4, code: "plain()" },
+	]);
 });
 
 test("compiler failure without a recognized diagnostic never passes", () => {
