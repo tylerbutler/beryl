@@ -18,6 +18,7 @@ pub type CloseResult {
 type Message {
   Join(room: String, owner: Pid, reply: Subject(Reference))
   Leave(room: String, owner: Pid)
+  // Sent by the monitor that `Join` sets up, when a member process exits.
   OwnerDown(process.Down)
   Get(room: String, reply: Subject(poll.Poll))
   Vote(
@@ -34,6 +35,8 @@ type Message {
 }
 
 type StoredPoll {
+  // A room gets a new generation each time it is created, so a timer from an
+  // earlier poll cannot close a newer one.
   StoredPoll(generation: Reference, poll: poll.Poll)
 }
 
@@ -131,9 +134,11 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(State(..state, polls: polls))
     }
     Vote(room, choice, reply) -> {
+      // `find` returns the room's poll, creating it if the room is new.
       let #(current, polls) = find(state.polls, room)
       case poll.vote(current.poll, choice) {
         Ok(updated) -> {
+          // Answer the caller, then keep the updated poll.
           process.send(reply, Ok(updated))
           actor.continue(
             State(

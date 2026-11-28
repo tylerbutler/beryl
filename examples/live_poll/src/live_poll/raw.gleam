@@ -18,16 +18,19 @@ pub type Stage {
 }
 
 pub type Message {
+  // `generation` identifies the poll that the timer was set for.
   ClosePoll(topic: String, generation: Reference)
 }
 
 pub type Model {
+  // This socket's own sender, and the poll topics it has joined.
   Model(sender: socket.Sender(Message), topics: Set(String))
 }
 
 pub fn init(
   info: socket.ConnectInfo(Message),
 ) -> #(Model, List(socket.Effect)) {
+  // Start with no topics and no effects.
   #(Model(sender: info.self, topics: set.new()), [])
 }
 
@@ -46,6 +49,8 @@ pub fn update(
             case stage {
               Timed ->
                 timer.after(clock, duration_ms, fn() {
+                  // This runs in the timer actor, not the socket actor. The
+                  // socket may have closed by now, so `notify` can fail.
                   case
                     socket.notify(model.sender, ClosePoll(topic, generation))
                   {
@@ -60,7 +65,10 @@ pub fn update(
               ReadOnly | Voting -> Nil
             }
             socket.Next(
+              // Remember the topic in this socket's model...
               Model(..model, topics: set.insert(model.topics, topic)),
+              // ...and accept the join, passing back the reference from
+              // `Join`, with no reply payload.
               [socket.AcceptJoin(reference, None)],
             )
           }
@@ -68,6 +76,7 @@ pub fn update(
             socket.Next(model, [
               socket.RejectJoin(
                 reference,
+                // The client receives this payload in the join's error reply.
                 json.object([#("reason", json.string("unknown_topic"))]),
               ),
             ])
@@ -75,6 +84,7 @@ pub fn update(
       }
       socket.Message(topic, event, payload, reply) ->
         case set.contains(model.topics, topic), poll.room_name(topic) {
+          // A poll topic this socket joined: handle the command.
           True, Ok(room) ->
             handle_command(
               stage,
@@ -86,6 +96,7 @@ pub fn update(
               payload,
               reply,
             )
+          // Anything else: release the reply reference without answering.
           False, Ok(_) | False, Error(_) | True, Error(_) ->
             socket.Next(model, socket.discard_reply(reply))
         }
@@ -93,22 +104,28 @@ pub fn update(
         case poll.room_name(topic) {
           Ok(room) -> {
             let effects = case store.expire(polls, room, generation) {
+              // Only the first timer for this poll's generation closes it.
               Ok(state) -> [
                 socket.Broadcast(topic, "poll_closed", poll.to_json(state)),
               ]
+              // A stale or duplicate timer: send nothing.
               Error(Nil) -> []
             }
             socket.Next(model, effects)
           }
           Error(_) -> socket.Next(model, [])
         }
+      // Runs whenever a topic ends: leave, disconnect, kick, timeout, or
+      // shutdown.
       socket.Closed(topic, _reason) -> {
         case poll.room_name(topic) {
+          // The store deletes the room when its last member leaves.
           Ok(room) -> store.leave(polls, room)
           Error(_) -> Nil
         }
         socket.Next(Model(..model, topics: set.delete(model.topics, topic)), [])
       }
+      // This poll does not use binary frames.
       socket.Binary(_, _) -> socket.Next(model, [])
     }
   }
@@ -128,6 +145,7 @@ fn handle_command(
     poll.GetState ->
       socket.Next(
         model,
+        // `reply_ok` returns an empty list when `reply` is None.
         socket.reply_ok(reply, poll.to_json(store.get(polls, room))),
       )
     poll.Vote(choice) ->
@@ -138,6 +156,8 @@ fn handle_command(
             Ok(state) ->
               socket.Next(
                 model,
+                // Reply to the voter first, then send the new state to every
+                // other socket on the topic.
                 socket.reply_ok(reply, poll.to_json(state))
                   |> list.append([
                     socket.BroadcastFrom(
@@ -158,6 +178,7 @@ fn handle_command(
       case stage {
         Timed -> {
           case store.close(polls, room) {
+            // This call closed the poll: reply, then tell everyone.
             store.ClosedNow(state) ->
               socket.Next(
                 model,
@@ -165,8 +186,10 @@ fn handle_command(
                   socket.Broadcast(topic, "poll_closed", poll.to_json(state)),
                 ]),
               )
+            // The poll was already closed: reply without broadcasting again.
             store.AlreadyClosed(state) ->
               socket.Next(model, socket.reply_ok(reply, poll.to_json(state)))
+            // The room no longer exists: release the reply reference.
             store.RoomNotFound ->
               socket.Next(model, socket.discard_reply(reply))
           }

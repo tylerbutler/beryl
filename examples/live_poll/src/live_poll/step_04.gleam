@@ -10,6 +10,8 @@ pub fn main() -> Nil {
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
   let assert Ok(#(sockets, child_specification)) =
+    // The same config as raw dispatch. The handler list replaces `init` and
+    // `update`.
     channel.child_spec(
       beryl.config(wire.phoenix_codec()),
       handlers: channel_handler.handlers(polls, clock, 60_000),

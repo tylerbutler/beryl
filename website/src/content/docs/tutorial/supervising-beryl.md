@@ -19,6 +19,8 @@ configuration the supervisor needs to build that system again.
 The live-poll example builds the child specification in its step module:
 
 ```gleam title="step_05.gleam"
+// Checks the config and handlers. Nothing starts until a supervisor starts
+// the child specification.
 let assert Ok(#(sockets, child_specification)) =
   channel.child_spec(
     config,
@@ -29,6 +31,7 @@ let assert Ok(#(sockets, child_specification)) =
 Then the server starts it under a root supervisor, before the Ewe listener:
 
 ```gleam title="server.gleam"
+// Starting this supervisor starts beryl's subtree.
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
   |> static_supervisor.add(child_specification)

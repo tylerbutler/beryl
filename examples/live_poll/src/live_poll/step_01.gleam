@@ -12,6 +12,8 @@ pub fn main() -> Nil {
     beryl.child_spec(
       beryl.config(wire.phoenix_codec()),
       init: raw.init,
+      // Build the update function from the poll stage, the shared store, the
+      // timer, and the poll duration in milliseconds.
       update: raw.update(raw.ReadOnly, polls, clock, 60_000),
     )
   server.run(

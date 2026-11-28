@@ -51,11 +51,14 @@ fn poll_channel(
 ) -> channel.Handler {
   channel.handler("poll:*", fn(context) {
     case poll.room_name(context.topic) {
+      // Not a `poll:<room>` topic: refuse the join.
       Error(Nil) ->
         channel.reject(json.object([#("reason", json.string("unknown_topic"))]))
       Ok(room) -> {
         // The store monitors this worker; cleanup also happens if it is killed.
         let generation = store.join(polls, room)
+        // `context.self` reaches only this channel, and only while this join
+        // lasts.
         timer.after(clock, duration_ms, fn() {
           case channel.notify(context.self, ClosePoll) {
             Ok(Nil) -> Nil
@@ -67,7 +70,9 @@ fn poll_channel(
           }
         })
 
+        // The room name is this channel's state.
         channel.accept(room)
+        // Invalid events go to `on_error` instead of `handle`.
         |> channel.on_decoded_message(
           decode: poll.decode_command,
           handle: fn(room, command, reply) {
@@ -84,9 +89,11 @@ fn poll_channel(
                 channel.broadcast(event, payload),
               ])
             }
+            // A stale or duplicate timer: keep the state and do nothing.
             Error(Nil) -> channel.stay(room)
           }
         })
+        // Runs when the channel closes, for any reason.
         |> channel.on_terminate(fn(room, _reason) {
           store.leave(polls, room)
           []
@@ -112,6 +119,8 @@ fn handle_command(
         Ok(state) -> {
           let #(event, payload) = encode_event(StateChanged(state))
           channel.next(room, [
+            // Reply to the voter first, then send the new state to every
+            // other socket on this channel's topic.
             channel.reply_ok(reply, poll.to_json(state)),
             channel.broadcast_from(event, payload),
           ])
@@ -155,10 +164,13 @@ fn handle_invalid_message(
 
 fn guide_channel() -> channel.Handler {
   channel.handler("guide", fn(context) {
+    // Send this channel a `Ready` message right away.
     timer_message(context.self)
+    // The state counts the tips delivered so far.
     channel.accept(0)
     |> channel.on_info(fn(count, message) {
       let Ready(text) = message
+      // `encode_event` builds the "tip" event name and its JSON payload.
       let #(event, payload) = encode_event(GuideTip(text, count + 1))
       channel.next(count + 1, [
         channel.push(event, payload),

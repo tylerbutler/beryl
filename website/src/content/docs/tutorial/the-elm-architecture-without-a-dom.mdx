@@ -113,6 +113,7 @@ type Message {
 
 fn on_message(count: Int, message: Message) -> actor.Next(Int, Message) {
   case message {
+    // Keep running, with the new count as the actor's state.
     Incr -> actor.continue(count + 1)
     Decr -> actor.continue(count - 1)
   }
@@ -147,6 +148,8 @@ beryl asks your application for `init` and `update`:
 beryl.child_spec(
   beryl.config(wire.phoenix_codec()),
   init: raw.init,
+  // Build the update function from the poll stage, the shared store, the
+  // timer, and the poll duration in milliseconds.
   update: raw.update(raw.ReadOnly, polls, clock, 60_000),
 )
 ```
@@ -161,14 +164,19 @@ The live poll defines these raw types:
 import gleam/erlang/reference.{type Reference} as erlang_reference
 
 pub type Message {
+  // `generation` identifies the poll that the timer was set for.
   ClosePoll(topic: String, generation: Reference)
 }
 
 pub type Model {
+  // This socket's own sender, and the poll topics it has joined.
   Model(sender: socket.Sender(Message), topics: Set(String))
 }
 
-pub fn init(info: socket.ConnectInfo(Message)) -> #(Model, List(socket.Effect)) {
+pub fn init(
+  info: socket.ConnectInfo(Message),
+) -> #(Model, List(socket.Effect)) {
+  // Start with no topics and no effects.
   #(Model(sender: info.self, topics: set.new()), [])
 }
 ```
@@ -201,7 +209,10 @@ room in its store:
 
 ```gleam title="raw.gleam"
 socket.Next(
+  // Remember the topic in this socket's model...
   Model(..model, topics: set.insert(model.topics, topic)),
+  // ...and accept the join, passing back the reference from
+  // `Join`, with no reply payload.
   [socket.AcceptJoin(reference, None)],
 )
 ```

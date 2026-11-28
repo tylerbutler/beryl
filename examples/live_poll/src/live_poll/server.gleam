@@ -30,6 +30,7 @@ pub fn run(
   health_endpoint: HealthEndpoint,
   guide_channel: GuideChannel,
 ) -> Nil {
+  // Starting this supervisor starts beryl's subtree.
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(child_specification)
