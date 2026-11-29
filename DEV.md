@@ -12,6 +12,8 @@ Ensure you have the following installed:
 | Gleam | 1.16.0+ | Compiler and tooling |
 | just | 1.50.0+ | Task runner |
 | [trellis](https://trellis.tylerbutler.com) | 1.8.0+ | Gleam workspace manager (tasks, versions, publishing) |
+| Node.js | 22.12.0+ | Website, browser examples, and `just deps` |
+| pnpm | 12.16.1 | JavaScript workspaces in `website/` and `examples/` |
 
 **Recommended:** Use [mise](https://mise.jdx.dev/) with the provided
 `.mise.toml` file. It pins Erlang 28, Gleam, just, trellis, rebar3, and
@@ -121,6 +123,20 @@ just format
 # Run full CI checks locally
 just pr
 ```
+
+### Commands with side effects
+
+Some commands do more than build and test:
+
+- Dependency setup downloads packages.
+- Example hosts can change browser DOM state, write client bundles, or persist
+  Durable Object state.
+- Documentation generators write files, can run other tools, and look up the
+  latest release tag on GitHub.
+- Load tests send traffic to the selected target.
+
+Read the directory's contract README before you run its commands. The
+[repository layout](README.md#repository-layout) table links each one.
 
 ### Dependency audits
 
@@ -248,6 +264,10 @@ tag with `git ls-remote` during rendering. Website builds need Git and network
 access to GitHub; they fail if the lookup fails or no minor tag exists. Local
 tags and shallow clone depth do not affect the selected ref. Rebuild the
 website after publishing a new minor tag to update the example.
+
+The API reference pages under `website/src/content/docs/reference/api/` are
+generated from `///` and `////` comments. Edit the Gleam source, then run
+`just docs` to regenerate them.
 
 Document all public functions with `///` comments:
 

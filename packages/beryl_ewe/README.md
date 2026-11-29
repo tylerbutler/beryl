@@ -99,6 +99,6 @@ with the same transport configuration.
 - [Source contract](./src/README.md): Ewe callbacks, lifecycle, and invariants
   for contributors
 
-## Licence
+## License
 
 MIT

@@ -192,6 +192,6 @@ From the repository root:
 - `just test beryl_heirloom` runs the tests.
 - `just beam-check` runs the BEAM FFI checks.
 
-## Licence
+## License
 
 MIT

@@ -112,6 +112,6 @@ lifecycle announcements, inbound routing, codec access, and per-connection
 rate limiting. `beryl_ewe` and `beryl_mist` are working implementations. See
 [Build your own transport](https://beryl.tylerbutler.com/architecture/wire-and-transport/#build-your-own-transport).
 
-## Licence
+## License
 
 MIT

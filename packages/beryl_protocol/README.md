@@ -212,6 +212,6 @@ other inputs.
 From the repository root, `just protocol-test` builds the package in strict
 mode and runs its tests on Erlang and JavaScript.
 
-## Licence
+## License
 
 MIT

@@ -41,11 +41,34 @@ Even with no configuration, beryl enforces:
   connection instead of dropping frames. Use `with_outbound_limits` on the
   transport config to adjust both limits.
 
+## Limit frame size at an edge proxy
+
 The frame-size check limits decoding and routing work. It does **not** limit
-transport memory because buffering and reassembly occur before beryl receives
-the frame. At deployment, set a WebSocket frame or message limit in the reverse
-proxy or load balancer. Set it at or below beryl's limit. Also set a matching
-HTTP request or body limit for the upgrade.
+transport memory. The WebSocket transport buffers and assembles each frame
+before beryl measures it, so one hostile connection can exhaust node memory in
+two ways:
+
+- It declares a large payload length in a frame header and sends the body
+  slowly.
+- It sends many fragmented continuation frames that the transport collects in
+  one buffer.
+
+beryl's rate limits do not prevent this. `with_frame_rate` and
+`with_message_rate` run after the frame is assembled. The per-IP connection
+limit runs before the upgrade, but it does not bound memory inside an accepted
+connection.
+
+To limit transport memory, you **must** put an edge proxy or load balancer,
+such as nginx, HAProxy, Envoy, or a cloud load balancer, in front of beryl.
+Configure:
+
+- A maximum WebSocket frame or message size at or below
+  `with_max_inbound_frame_bytes`.
+- A matching request or body size limit for the HTTP upgrade request.
+
+The proxy then rejects oversized frames before the BEAM node buffers them.
+Keep beryl's limit as a second control on message processing cost, not as a
+memory limit.
 
 ## Choose initial limits
 

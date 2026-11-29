@@ -100,6 +100,6 @@ with the same transport configuration.
 - [Source contract](./src/README.md): Mist callbacks, lifecycle, and invariants
   for contributors
 
-## Licence
+## License
 
 MIT
