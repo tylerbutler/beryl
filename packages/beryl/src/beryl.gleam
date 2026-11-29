@@ -731,8 +731,8 @@ fn optional_limits(
 ///
 /// This edge bucket is independent of the runtime's message-rate bucket.
 @internal
-pub fn frame_limits(channels: Sockets) -> Option(rate_limit.RateLimitConfig) {
-  optional_limits(channels.config.frame_rate, channels.config.frame_burst)
+pub fn frame_limits(sockets: Sockets) -> Option(rate_limit.RateLimitConfig) {
+  optional_limits(sockets.config.frame_rate, sockets.config.frame_burst)
 }
 
 /// A runtime system handle.
@@ -805,32 +805,32 @@ pub type StatsError {
 
 /// The wire codec configured for this system.
 @internal
-pub fn configured_codec(channels: Sockets) -> codec.Codec {
-  channels.config.codec
+pub fn configured_codec(sockets: Sockets) -> codec.Codec {
+  sockets.config.codec
 }
 
 @internal
-pub fn channels_telemetry_enabled(channels: Sockets) -> Bool {
-  channels.config.telemetry
+pub fn channels_telemetry_enabled(sockets: Sockets) -> Bool {
+  sockets.config.telemetry
 }
 
 /// Whether upgrade admission requires a trustworthy client address.
 @internal
-pub fn client_ip_required(channels: Sockets) -> Bool {
-  channels.config.max_connections_per_ip > 0
-  || channels.config.connection_rate_per_ip > 0
+pub fn client_ip_required(sockets: Sockets) -> Bool {
+  sockets.config.max_connections_per_ip > 0
+  || sockets.config.connection_rate_per_ip > 0
 }
 
 @internal
 pub fn configured_connection_limiter(
-  channels: Sockets,
+  sockets: Sockets,
 ) -> Option(connection_limit.ConnectionLimiter) {
-  channels.connection_limiter
+  sockets.connection_limiter
 }
 
 @internal
-pub fn configured_max_inbound_frame_bytes(channels: Sockets) -> Int {
-  channels.config.max_inbound_frame_bytes
+pub fn configured_max_inbound_frame_bytes(sockets: Sockets) -> Int {
+  sockets.config.max_inbound_frame_bytes
 }
 
 /// Why an eagerly validated `Config` was rejected before any process started.
@@ -1533,18 +1533,18 @@ fn send_runtime(
 }
 
 @internal
-pub fn app_runtime_pid(channels: Sockets) -> Result(process.Pid, Nil) {
-  channels.app.runtime_owner()
+pub fn app_runtime_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
+  sockets.app.runtime_owner()
 }
 
 /// The pid of the app subtree's optional connection limiter, if running.
 @internal
-pub fn app_limiter_pid(channels: Sockets) -> Result(process.Pid, Nil) {
+pub fn app_limiter_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   use <- bool.guard(
-    when: !is_local(channels),
+    when: !is_local(sockets),
     return: internal.result_error(Nil),
   )
-  app_limiter_owner(channels.connection_limiter)
+  app_limiter_owner(sockets.connection_limiter)
 }
 
 /// Whether this socket system belongs to the calling BEAM node.
@@ -1555,8 +1555,8 @@ pub fn is_local(sockets: Sockets) -> Bool {
 
 /// The pid of the app subtree's socket factory supervisor, if running.
 @internal
-pub fn app_socket_factory_pid(channels: Sockets) -> Result(process.Pid, Nil) {
-  channels.app.socket_factory_owner()
+pub fn app_socket_factory_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
+  sockets.app.socket_factory_owner()
 }
 
 fn to_runtime_config(config: Config) -> runtime.Config {
@@ -1637,12 +1637,12 @@ pub fn app_dispatch(sockets: Sockets) -> AppHandle {
 /// )
 /// ```
 pub fn broadcast(
-  channels: Sockets,
+  sockets: Sockets,
   topic_name: String,
   event: String,
   payload: json.Json,
 ) -> Result(Nil, overload.AdmissionError) {
-  channels.app.broadcast(topic_name, event, payload, None)
+  sockets.app.broadcast(topic_name, event, payload, None)
 }
 
 /// Broadcast a Phoenix-compatible `presence_diff` event for a topic.
@@ -1665,16 +1665,15 @@ pub fn broadcast(
 /// Pass the original diff from `presence.with_on_diff`. Encoding or rebuilding
 /// the diff before an unconditional `broadcast` loses this routing metadata.
 pub fn broadcast_presence_diff(
-  channels: Sockets,
+  sockets: Sockets,
   topic_name: String,
   diff: Diff,
 ) -> Result(Nil, overload.AdmissionError) {
   let payload = presence_wire.encode_diff(diff, topic_name)
   case presence.diff_scope(diff) {
-    presence.Cluster ->
-      broadcast(channels, topic_name, "presence_diff", payload)
+    presence.Cluster -> broadcast(sockets, topic_name, "presence_diff", payload)
     presence.LocalNode ->
-      channels.app.broadcast_local(topic_name, "presence_diff", payload)
+      sockets.app.broadcast_local(topic_name, "presence_diff", payload)
   }
 }
 
@@ -1697,11 +1696,11 @@ pub fn broadcast_presence_diff(
 /// )
 /// ```
 pub fn broadcast_from(
-  channels: Sockets,
+  sockets: Sockets,
   except_socket_id: String,
   topic_name: String,
   event: String,
   payload: json.Json,
 ) -> Result(Nil, overload.AdmissionError) {
-  channels.app.broadcast(topic_name, event, payload, Some(except_socket_id))
+  sockets.app.broadcast(topic_name, event, payload, Some(except_socket_id))
 }

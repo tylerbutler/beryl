@@ -387,9 +387,9 @@ pub fn telemetry(
 ) -> Telemetry
 ```
 
-Create a telemetry context from the channels configuration.
+Create a telemetry context from the socket system's configuration.
 
- Third-party transports use `telemetry(channels, Custom)` with the public
+ Third-party transports use `telemetry(sockets, Custom)` with the public
  shared server pipeline. Enabled events use the fixed `custom` transport
  label. Disabled contexts still support shared setup and frame routing
  without emitting transport events.

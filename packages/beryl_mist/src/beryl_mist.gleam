@@ -53,14 +53,14 @@ import mist.{type Connection, type ResponseData, type WebsocketConnection}
 /// 403 before admission. Without either control, an address is not required.
 pub fn upgrade(
   request: Request(Connection),
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   next: fn() -> Response(ResponseData),
 ) -> Response(ResponseData) {
-  let telemetry = transport.telemetry(channels, transport.Mist)
+  let telemetry = transport.telemetry(sockets, transport.Mist)
   server.upgrade(
     request: request,
-    sockets: channels,
+    sockets: sockets,
     config: config,
     telemetry: telemetry,
     request_ip: request_ip,
@@ -68,7 +68,7 @@ pub fn upgrade(
     accept: fn(metadata, connection_permit) {
       do_upgrade(
         request,
-        channels,
+        sockets,
         config,
         metadata,
         connection_permit,
@@ -107,12 +107,12 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
 /// |> mist.start
 /// ```
 pub fn handler(
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   http_fallback: fn(Request(Connection)) -> Response(ResponseData),
 ) -> fn(Request(Connection)) -> Response(ResponseData) {
   server.handler(
-    upgrade: fn(request, next) { upgrade(request, channels, config, next) },
+    upgrade: fn(request, next) { upgrade(request, sockets, config, next) },
     http_fallback: http_fallback,
   )
 }
@@ -120,7 +120,7 @@ pub fn handler(
 /// Perform the actual WebSocket upgrade
 fn do_upgrade(
   request: Request(Connection),
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   connect_metadata: List(#(String, String)),
   connection_permit: transport.ConnectionPermit,
@@ -133,7 +133,7 @@ fn do_upgrade(
     on_init: fn(connection) {
       let #(state, selector) =
         server.init_connection(
-          sockets: channels,
+          sockets: sockets,
           seed: seed,
           connection_permit: connection_permit,
           base_selector: process.new_selector(),

@@ -65,7 +65,7 @@ import gleam/result
 /// This is runtime-exit cancellation, not a general write deadline.
 pub fn upgrade(
   request: Request(Connection),
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   next: fn() -> Response(Body),
 ) -> Response(Body) {
@@ -83,10 +83,10 @@ pub fn upgrade(
     }
     False -> request
   }
-  let telemetry = transport.telemetry(channels, transport.Ewe)
+  let telemetry = transport.telemetry(sockets, transport.Ewe)
   server.upgrade(
     request: request,
-    sockets: channels,
+    sockets: sockets,
     config: config,
     telemetry: telemetry,
     request_ip: request_ip,
@@ -94,7 +94,7 @@ pub fn upgrade(
     accept: fn(metadata, connection_permit) {
       do_upgrade(
         request,
-        channels,
+        sockets,
         config,
         metadata,
         connection_permit,
@@ -137,7 +137,7 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
 /// |> ewe.start
 /// ```
 pub fn handler(
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   http_fallback: fn(Request(Connection)) -> Response(Body),
 ) -> fn(Request(Connection)) -> Response(Body) {
@@ -145,8 +145,7 @@ pub fn handler(
     case
       request.method == http.Connect || server.is_websocket_request(request)
     {
-      True ->
-        upgrade(request, channels, config, fn() { http_fallback(request) })
+      True -> upgrade(request, sockets, config, fn() { http_fallback(request) })
       False -> http_fallback(request)
     }
   }
@@ -155,7 +154,7 @@ pub fn handler(
 /// Perform the actual WebSocket upgrade
 fn do_upgrade(
   request: Request(Connection),
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   connect_metadata: List(#(String, String)),
   connection_permit: transport.ConnectionPermit,
@@ -171,11 +170,11 @@ fn do_upgrade(
       // messages.
       let owner = process.self()
       case method {
-        http.Connect -> watch_runtime(channels, owner)
+        http.Connect -> watch_runtime(sockets, owner)
         _ -> Nil
       }
       server.init_connection(
-        sockets: channels,
+        sockets: sockets,
         seed: seed,
         connection_permit: connection_permit,
         base_selector: base_selector,
@@ -196,8 +195,8 @@ type LifecycleExit {
   ConnectionExited
 }
 
-fn watch_runtime(channels: Sockets, owner: process.Pid) -> Nil {
-  case transport.runtime_pid(channels) {
+fn watch_runtime(sockets: Sockets, owner: process.Pid) -> Nil {
+  case transport.runtime_pid(sockets) {
     Error(Nil) -> process.kill(owner)
     Ok(runtime) -> {
       // Ewe's pending-write receive cannot select the runtime's DOWN message.
