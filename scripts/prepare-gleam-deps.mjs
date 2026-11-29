@@ -78,8 +78,10 @@ function dependencyState(directory) {
 	);
 }
 
-// Gleam 1.18.1 refreshes only one changed path fingerprint per invocation.
-// Remove this loop once the pinned release includes gleam-lang/gleam#6246.
+// One `gleam deps download` can leave path dependency state that the next
+// Gleam command resolves again, even with gleam-lang/gleam#6246. Repeat until
+// the manifest and fingerprints stop changing. To check whether the loop is
+// still needed, download once and run `just deps-test`.
 export function prepareDependencies(directory, pathDependencyCount) {
 	let previous = dependencyState(directory);
 	// Allow an initial manifest resolution, one pass per path dep, and a stable pass.

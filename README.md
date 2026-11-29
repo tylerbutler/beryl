@@ -42,23 +42,10 @@ PubSub across nodes, and abuse controls.
 
 ## Install
 
-GitHub hosts the beryl packages; they are not on Hex. beryl needs Gleam 1.18
-or later and Erlang/OTP 27 or later. Add these dependencies to `gleam.toml`:
-
-```toml
-[dependencies]
-beryl = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl" }
-beryl_ewe = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl_ewe" }
-ewe = ">= 9.0.0 and < 10.0.0"
-```
-
-`v0.6` pins one minor series. The
-[installation guide](https://beryl.tylerbutler.com/installation/) lists the
-latest tag and how to pin a commit.
-
-```sh
-gleam deps download
-```
+beryl packages install as Git dependencies from GitHub; they are not on Hex.
+The [installation guide](https://beryl.tylerbutler.com/installation/) shows the `gleam.toml`
+entries for the latest release, the Gleam and Erlang/OTP versions beryl needs,
+and how to pin a commit.
 
 `beryl` includes the recommended `beryl/channel` API and raw dispatch. The
 examples serve HTTP and WebSockets with [Ewe](https://hex.pm/packages/ewe)

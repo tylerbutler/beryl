@@ -22,17 +22,10 @@ The package runs on the Erlang target only. It depends on `gleam_stdlib` and
 
 ## Installation
 
-beryl includes this package. The package has no separate release. To use it
-without beryl, add a git dependency:
-
-```toml
-[dependencies]
-beryl_heirloom = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl_heirloom" }
-```
-
-`v0.6` pins one minor series. The
-[installation guide](https://beryl.tylerbutler.com/installation/) lists the
-latest tag and how to pin a commit.
+beryl includes this package, and it has no separate release. To use it
+without beryl, add it as a Git dependency with
+`path = "packages/beryl_heirloom"`, using the `git` and `ref` values from the
+[installation guide](https://beryl.tylerbutler.com/installation/).
 
 ## Create and use a table
 

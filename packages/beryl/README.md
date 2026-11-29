@@ -20,19 +20,11 @@ beryl runs only on the **Erlang (BEAM)** target.
 
 ## Installation
 
-beryl packages are distributed from GitHub, not Hex. Add beryl and a
-WebSocket transport to `gleam.toml`:
-
-```toml
-[dependencies]
-beryl = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl" }
-beryl_ewe = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl_ewe" }
-ewe = ">= 9.0.0 and < 10.0.0"
-```
-
-`v0.6` pins one minor series. Use the same ref for beryl and its transport.
-The [installation guide](https://beryl.tylerbutler.com/installation/) lists
-the latest tag, Mist setup, and how to pin a commit.
+beryl packages install as Git dependencies from GitHub; they are not on Hex.
+Add beryl and a WebSocket transport to `gleam.toml`. The
+[installation guide](https://beryl.tylerbutler.com/installation/) shows the entries for the latest
+release, the Gleam and Erlang/OTP versions beryl needs, and how to pin a
+commit. Use the same ref for beryl and its transport.
 
 ## Usage
 
