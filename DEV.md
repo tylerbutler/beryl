@@ -552,20 +552,24 @@ Candidate tags use full package versions, such as `beryl-v1.0.0-rc.0`.
 Trellis marks their GitHub releases as prereleases. Candidates do not update
 the repository's moving minor series tag; stable releases do.
 
+When a stable release starts a new minor series, update the `ref` in the
+README install snippets (`README.md` and each `packages/*/README.md`) to the
+new `vMAJOR.MINOR` tag. The website's installation page finds the latest tag
+at build time and needs no edit.
+
 ### 1.0 release checklist
 
 One-time steps to perform in the same PR that tags `v1.0.0`:
 
-- Remove (or rewrite) the "beryl is not yet 1.0 / API is unstable" callout.
-  The wording is identical everywhere it appears, so one find-and-replace
-  covers all of them:
-  - `README.md`, `packages/beryl/README.md`, `packages/beryl_mist/README.md`,
-    `packages/beryl_ewe/README.md`
-  - `website/src/content/docs/`: `introduction.md`, `installation.md`,
-    `quick-start.mdx`, `examples.mdx`, `reference/index.md` (the last one
-    keeps its trailing "See the Stability policy" pointer)
+- Remove (or rewrite) the "beryl is not yet 1.0" callout.
+  - The READMEs use identical wording, so one find-and-replace covers them:
+    `README.md` and each `packages/*/README.md`.
+  - The website uses a shorter "Stability" note with a link to the stability
+    policy in `website/src/content/docs/`: `index.mdx`, `installation.mdx`,
+    and `reference/index.md`. The policy section itself is
+    `reference/index.md#versioning-before-10`.
 - Confirm the documented Gleam version requirement in `README.md` and
-  `website/src/content/docs/installation.md`. Note that the documented
+  `website/src/content/docs/installation.mdx`. Note that the documented
   requirement (1.18+) is deliberately higher than the `gleam` constraint in each
   package's `gleam.toml` (1.13+): 1.18 is what *consumers* need for the
   `path` field on git dependencies, not what beryl needs to compile. If beryl is

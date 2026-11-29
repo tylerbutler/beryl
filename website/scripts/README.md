@@ -11,7 +11,8 @@ their commands and dependencies.
 - [check-snippets.mjs](./check-snippets.mjs) runs `main` as a CLI.
   `--deps-only` stops after project/dependency setup; `--keep` retains generated
   snippet sources. `collectSources` gathers Gleam fences from Markdown/MDX
-  and package `///` documentation comments. It also requires the complete
+  pages, package READMEs, and package `///` documentation comments. It also
+  requires the complete
   Quick start examples in the root README and core module's `////` comments.
 - [generate-reference.mjs](./generate-reference.mjs) exports
   `generateReference({ docsJsonPath, docsJsonPaths, outputDir, workspacePackages,

@@ -47,9 +47,8 @@ integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS owner
 ## Invariants
 
 - Payload previews are opt-in. `with_payload_preview_graphemes(graphemes: n)`
-  limits whole grapheme clusters, not UTF-8 bytes. The deprecated
-  `with_payload_preview_bytes(bytes: n)` keeps the same behavior. Preview
-  limits are separate from the 256-byte diagnostic-field cap
+  limits whole grapheme clusters, not UTF-8 bytes. Preview limits are separate
+  from the 256-byte diagnostic-field cap
   (`beryl.gleam:with_payload_preview_graphemes`).
 - A codec is required. Configuration validation requires heartbeat timeout
   at least 2, rates at most 1,000,000,000, and valid topic-rate patterns.
@@ -92,10 +91,10 @@ integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS owner
   stop the separately owned presence process (`beryl.gleam:child_spec`,
   `beryl.gleam:build_app_subtree`, `beryl.gleam:child_spec_supervisor`,
   `beryl.gleam:stop`).
-- Native calls send messages, monitor processes, update checkpoint
-  `persistent_term` entries, and stop supervisors (`beryl_ffi.erl:actor_call`,
-  `beryl_ffi.erl:connection_limit_checkpoint_registry_put`,
-  `beryl_ffi.erl:stop_supervisor`).
+- Native calls send messages, monitor processes, and stop supervisors
+  (`beryl_ffi.erl:actor_call`, `beryl_ffi.erl:stop_supervisor`). Connection
+  limit checkpoints live in `beryl_heirloom` ETS tables
+  (`beryl/connection_limit.gleam:CheckpointTable`).
 - Presence and queue helpers mutate ETS; queue operations may invoke wake/
   cleanup callbacks (`beryl_presence_read_ffi.erl:put_topic`,
   `beryl_work_queue_ffi.erl:update`, `beryl_work_queue_ffi.erl:finish`).

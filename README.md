@@ -1,11 +1,11 @@
 <table><tr>
 <td><img src="website/src/assets/beryl.webp" alt="beryl logo" width="128"></td>
-<td><h1>beryl</h1>Type-safe real-time channels and presence for Gleam on the BEAM.</td>
+<td><h1>beryl</h1>Type-safe real-time channels and presence for Gleam, compatible with Phoenix clients.</td>
 </tr></table>
 
 > [!IMPORTANT]
-> beryl is not yet 1.0. Minor releases can change the API or remove features.
-> Treat beryl as experimental. Try it and send feedback.
+> beryl is not yet 1.0. Minor releases can change the API or remove features,
+> and beryl is not ready for production. Try it and send feedback.
 
 ## System overview
 
@@ -22,10 +22,14 @@ to `gleam.toml`:
 
 ```toml
 [dependencies]
-beryl = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl" }
-beryl_ewe = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl_ewe" }
+beryl = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl" }
+beryl_ewe = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl_ewe" }
 ewe = ">= 9.0.0 and < 10.0.0"
 ```
+
+`v0.6` pins one minor series. The
+[installation guide](https://beryl.tylerbutler.com/installation/) lists the
+latest tag and how to pin a commit.
 
 ```sh
 gleam deps download

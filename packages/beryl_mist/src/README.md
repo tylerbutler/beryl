@@ -8,9 +8,9 @@ frame processing, and runtime routing.
 
 ## Interface
 
-- `upgrade(request, channels, config, next)` attempts a WebSocket upgrade
+- `upgrade(request, sockets, config, next)` attempts a WebSocket upgrade
   (`beryl_mist.gleam:upgrade`).
-- `handler(channels, config, http_fallback)` combines socket and HTTP handling
+- `handler(sockets, config, http_fallback)` combines socket and HTTP handling
   (`beryl_mist.gleam:handler`).
 - Configuration uses imported `server.TransportConfig`; the adapter defines
   no separate configuration type (`beryl_mist.gleam:upgrade`).

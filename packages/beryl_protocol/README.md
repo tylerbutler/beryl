@@ -3,6 +3,10 @@
 A pure state machine for Phoenix-compatible channels, for Gleam on Erlang and
 JavaScript.
 
+> [!IMPORTANT]
+> beryl is not yet 1.0. Minor releases can change the API or remove features,
+> and beryl is not ready for production. Try it and send feedback.
+
 ## Overview
 
 `beryl_protocol` decides what happens on one channel connection: joins, leaves,
@@ -30,8 +34,12 @@ without beryl, add a git dependency:
 
 ```toml
 [dependencies]
-beryl_protocol = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl_protocol" }
+beryl_protocol = { git = "https://github.com/tylerbutler/beryl.git", ref = "v0.6", path = "packages/beryl_protocol" }
 ```
+
+`v0.6` pins one minor series. The
+[installation guide](https://beryl.tylerbutler.com/installation/) lists the
+latest tag and how to pin a commit.
 
 ## Example: join a channel
 
@@ -192,12 +200,18 @@ other inputs.
 - A snapshot from an unknown version returns `UnsupportedVersion`. A damaged
   snapshot returns `InvalidSnapshot`.
 
-## Reference
+## Documentation
 
-The [source contract](./src/README.protocol.md) lists all types, queries, and
-errors.
+- [Host the channel protocol yourself](https://beryl.tylerbutler.com/guides/portable-host/):
+  the host's responsibilities, step by step
+- [API reference](https://beryl.tylerbutler.com/reference/api/beryl_protocol/)
+- [Source contract](./src/README.protocol.md): all types, queries, and errors
 
 ## Development
 
 From the repository root, `just protocol-test` builds the package in strict
 mode and runs its tests on Erlang and JavaScript.
+
+## Licence
+
+MIT
