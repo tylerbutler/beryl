@@ -462,7 +462,7 @@ pub type ValidationError {
 }
 ```
 
-Shared validation errors, translated by beryl's existing public helpers.
+Validation errors that beryl translates for its public API.
 
 ## Functions
 
@@ -557,7 +557,7 @@ pub fn event_allowed(
 ) -> Bool
 ```
 
-Shared inbound event check for hosts with existing configuration types.
+Inbound event check for hosts that keep limits in their own configuration.
 
 <div class="api-entry-anchor" id="api-function-export" aria-hidden="true"></div>
 
@@ -800,7 +800,7 @@ pub fn topic_allowed(
 ) -> Bool
 ```
 
-Shared inbound topic check for hosts with existing configuration types.
+Inbound topic check for hosts that keep limits in their own configuration.
 
 <div class="api-entry-anchor" id="api-function-topics" aria-hidden="true"></div>
 

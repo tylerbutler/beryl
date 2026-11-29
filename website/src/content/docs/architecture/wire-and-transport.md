@@ -116,11 +116,8 @@ Every Phoenix message is a JSON array:
 [join_ref, ref, topic, event, payload]
 ```
 
-- `join_ref` and `ref` are nullable strings that link requests to replies.
-- `topic` is the subscription key, such as `"room:lobby"`.
-- `event` names the protocol action or user event.
-
-Clients send heartbeats with topic `"phoenix"` and event `"heartbeat"`.
+`join_ref` and `ref` link requests to replies. The reference lists each field
+and the system events in [Phoenix frame format](/reference/#phoenix-frame-format).
 
 ### Phoenix helpers
 

@@ -1,13 +1,13 @@
 ---
 title: Installation
+description: Add beryl and a WebSocket transport to a Gleam project as Git dependencies.
 ---
 
 import InstallDependencies from '../../components/InstallDependencies.astro';
 
-:::note[Pre-1.0]
-beryl is not yet version 1.0. Minor releases can change the API, and the
-library is not ready for production. Report problems to help define version
-1.0.
+:::note[Stability]
+beryl is pre-1.0. Minor releases can change the API. See the
+[stability policy](/reference/#versioning-before-10) before you adopt it.
 :::
 
 Install beryl packages from
@@ -32,9 +32,6 @@ with `path = "packages/beryl_mist"`.
 Use the same `git` and `ref` values as `beryl`. See the
 [Mist setup](/guides/websocket/#mist) for a complete listener.
 
-beryl supports only the **Erlang (BEAM)** target. It does not support the
-JavaScript target.
-
 ## Packages
 
 A typical application needs beryl and one WebSocket transport.
@@ -44,30 +41,25 @@ A typical application needs beryl and one WebSocket transport.
 | `beryl` | Always — the runtime, raw dispatch API, `beryl/channel`, wire codec, presence, PubSub, and groups |
 | `beryl_ewe` | You serve HTTP with [Ewe](https://hex.pm/packages/ewe) |
 | `beryl_mist` | You serve HTTP with [Mist](https://hex.pm/packages/mist) |
+| `beryl_protocol` | You [host the channel protocol yourself](/guides/portable-host/), on Erlang or JavaScript, without the beryl runtime |
 
 Import `beryl/channel` for the recommended channel model, or `beryl/socket`
 for raw dispatch. See [Choose an API](/choosing-an-api/) for the tradeoff.
 
+`beryl`, `beryl_ewe`, and `beryl_mist` run only on the **Erlang (BEAM)**
+target. `beryl_protocol` also runs on JavaScript.
+
 ## Requirements
 
-- **Gleam** >= 1.18.0
-- **Erlang/OTP** >= 26 (recommended: 27+)
-- **Target**: Erlang only
+- **Gleam** 1.18.0 or later
+- **Erlang/OTP** 27 or later
 
-### Why Gleam 1.18?
+### If `gleam deps download` cannot parse `gleam.toml`
 
-beryl is a monorepo. Its packages are in the `packages/beryl`,
-`packages/beryl_mist`, and `packages/beryl_ewe` subdirectories. Git
-dependencies use the `path` field to select a subdirectory. Gleam added this
-field in version 1.18. Older versions can select only the repository root and
-cannot install beryl.
-
-This requirement applies to the Gleam version that installs beryl. The packages
-declare `gleam = ">= 1.13.0"` and can compile with older toolchains. You need
-Gleam 1.18 only to use the dependency entries above.
-
-On an older Gleam, `gleam deps download` fails while parsing your `gleam.toml`
-rather than reporting a version problem:
+The dependency entries use the `path` field to select a package directory in
+the repository. Gleam supports this field from version 1.18. On an older
+Gleam, `gleam deps download` fails while parsing your `gleam.toml` rather
+than reporting a version problem:
 
 ```
 error: File IO failure
@@ -106,10 +98,15 @@ beryl brings in these Gleam packages automatically:
 
 | Package | Purpose |
 |---------|---------|
+| `beryl_protocol` | Channel protocol transitions that the runtime executes |
+| `beryl_heirloom` | Typed ETS tables, heirs, and ownership transfers |
 | `gleam_stdlib` | Standard library |
 | `gleam_erlang` | Erlang interop |
 | `gleam_otp` | OTP actors |
 | `gleam_json` | JSON encoding/decoding |
 | `gleam_crypto` | Socket ID generation |
+| `gleam_http` | HTTP request and response types for transports |
 | `lattice_presence` | CRDT-backed presence tracking |
 | `palabres` | Structured logging |
+| `rasa` | ETS tables, atomics, and monotonic time |
+| `telemetry` | `:telemetry` event emission |

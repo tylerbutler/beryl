@@ -632,7 +632,7 @@ pub fn on_message(
 /// compose in one `List(Handler)`. Typing checks the server callback boundary;
 /// it does not prove client conformance, cross-subscriber schema agreement,
 /// or request-specific reply types. Keep outbound domain types and encoders
-/// in the application and use the existing action builders.
+/// in the application and build actions with the usual action builders.
 ///
 /// ```gleam
 /// channel.accept(initial_state)
@@ -821,9 +821,8 @@ pub fn with_actions(
 /// Track this connection and send a Phoenix-compatible presence snapshot
 /// after an accepted join.
 ///
-/// A shorthand for existing presence actions, not a new presence lifecycle.
-/// Diff delivery and automatic cleanup also apply when using those actions
-/// directly.
+/// Returning the two presence actions described below does the same work.
+/// Diff delivery and automatic cleanup are the same whichever form you use.
 ///
 /// Requires a running presence actor attached with `beryl.with_presence_handle`.
 /// Without a handle, the runtime logs warnings and drops the presence actions;

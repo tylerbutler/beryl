@@ -1,9 +1,9 @@
 //// Pattern matching for topic routing.
 ////
 //// Topics are string identifiers that clients join (e.g., "room:lobby").
-//// Patterns define how topics are routed to the app's `update` function.
-//// Patterns can be exact, legacy trailing prefix wildcards, or
-//// segment-aware wildcards where "*" occupies a complete colon-delimited
+//// Patterns route topics to channel handlers or to branches of the app's
+//// `update` function. A pattern can be exact, a prefix wildcard that ends in
+//// "*", or a segment wildcard where "*" occupies a complete colon-delimited
 //// segment.
 
 import beryl_protocol
@@ -146,7 +146,7 @@ pub fn extract_id(
 
 /// Extract values captured by wildcard segments.
 ///
-/// For legacy prefix wildcards, this function returns the suffix as one
+/// For a prefix wildcard, this function returns the suffix as one
 /// value. For segment wildcards, it returns each topic segment matched by
 /// `"*"`.
 ///

@@ -40,8 +40,8 @@
 //// Each node runs a shared beryl PubSub supervisor. Each scope has its own
 //// supervisor, membership registry, and `pg` process. The service outlives
 //// the process that calls `start`. A `pg` restart preserves the registry,
-//// which restores the topics of live local subscriber owners. Existing
-//// handles remain valid, and repeated joins still create one membership.
+//// which restores the topics of live local subscriber owners. Handles stay
+//// valid across the restart, and repeated joins still create one membership.
 ////
 //// Broadcasts are best-effort. During recovery, broadcasts and subscriber
 //// queries return `Error(ScopeRecovering)` until local replay restores the

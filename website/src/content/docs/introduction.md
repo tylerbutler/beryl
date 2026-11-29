@@ -1,11 +1,7 @@
 ---
 title: What is beryl?
+description: How beryl models sockets, topics, and effects, and what it provides for real-time Gleam apps.
 ---
-
-:::note[Stability]
-beryl is pre-1.0. Minor releases can change the API. See the
-[stability policy](/reference/#versioning-before-10) before you adopt it.
-:::
 
 beryl is a **type-safe library for real-time Gleam channels and presence** on
 the Erlang (BEAM) runtime.
@@ -24,46 +20,13 @@ The core raw-dispatch loop uses per-socket state, inputs, and effects:
    replying, pushing an event, or broadcasting.
 4. beryl applies those effects in list order.
 
-The **channel layer** organizes this loop by topic. A handler matches a topic
-pattern and creates one channel with private state and callbacks for each
-accepted join. Each callback returns the next state and ordered actions scoped
-to that channel. The layer routes those actions through the same socket
-runtime.
-
-With **raw dispatch**, you own the loop directly. One `init` function creates
-the state for each socket. One `update` function receives every socket input
-and returns the next model and effects. Keep shared application state, such as
-room data or document contents, in your own actors or services.
-
-The [tutorial](/tutorial/) develops this model step by step with a live poll.
-
-## Realtime features beryl handles
-
-Real-time features must coordinate state across many connected clients. These
-features include chat rooms, live cursors, shared editing, and presence
-indicators. beryl provides:
-
-- **Channels:** Register one handler for each topic pattern. Each channel keeps
-  private, typed state and a server-side message type (`beryl/channel`).
-- **Raw dispatch:** Route all socket events in one typed `update` function.
-  Match topic patterns such as `"room:*"`.
-- **Presence:** Track connected users across Erlang nodes, even when joins and
-  leaves happen at the same time.
-- **PubSub:** Broadcast events across Erlang nodes with built-in `pg` process
-  groups.
-- **Groups:** Put topics in named groups for multi-topic broadcasts.
-- **WebSocket servers:** Connect through Ewe or Mist and choose how beryl
-  encodes messages.
-
-You can use these features without running a separate message broker or database.
-
-## Choose handlers or one update function
-
 beryl ships one runtime and two ways to program it.
 
-The **channel layer** (`beryl/channel`) is the recommended default. Register a
-list of channel handlers. Each handler has a topic pattern and a typed `join`
-callback. The layer routes each event to the channel that owns the topic:
+The **channel layer** (`beryl/channel`) is the recommended default. It
+organizes this loop by topic. A handler matches a topic pattern and creates
+one channel with private state and callbacks for each accepted join. Each
+callback returns the next state and ordered actions scoped to that channel.
+The layer routes those actions through the same socket runtime:
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
@@ -73,9 +36,10 @@ let assert Ok(#(sockets, child_specification)) =
   )
 ```
 
-**Raw dispatch** (`beryl`) is the core API. Pass one `init` and
-`update` pair to `beryl.child_spec`. Use this API for one topic family or for
-full control of routing and effect order:
+With **raw dispatch** (`beryl`), you own the loop directly. One `init`
+function creates the state for each socket. One `update` function receives
+every socket input and returns the next model and effects. Use it for one
+topic family or for full control of routing and effect order:
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
@@ -86,10 +50,31 @@ let assert Ok(#(sockets, child_specification)) =
   )
 ```
 
-Both APIs use the same socket processes, message format, presence, PubSub,
-connection limits, and rate limits. Add either child specification to your application's supervision
-tree. The channel layer uses only beryl's public API. See
-[Choose an API](/choosing-an-api/) for a comparison.
+Add either child specification to your application's supervision tree. Keep
+shared application state, such as room data or document contents, in your own
+actors or services. See [Choose an API](/choosing-an-api/) for a comparison,
+and the [tutorial](/tutorial/) for this model step by step.
+
+## Real-time features beryl handles
+
+Real-time features must coordinate state across many connected clients. These
+features include chat rooms, live cursors, shared editing, and presence
+indicators. beryl provides:
+
+- **Channels:** Register one handler for each topic pattern. Each channel keeps
+  private, typed state and a server-side message type (`beryl/channel`).
+- **Raw dispatch:** Route all socket events in one typed `update` function.
+  Match topic patterns such as `"room:*"`.
+- **Presence:** Track connected users across Erlang nodes. A conflict-free
+  replicated data type (CRDT) resolves joins and leaves that happen at the
+  same time on different nodes.
+- **PubSub:** Broadcast events across Erlang nodes with built-in `pg` process
+  groups.
+- **Groups:** Put topics in named groups for multi-topic broadcasts.
+- **WebSocket servers:** Connect through Ewe or Mist and choose how beryl
+  encodes messages.
+
+You can use these features without running a separate message broker or database.
 
 ## How beryl keeps socket code safe
 
@@ -105,7 +90,7 @@ checks each branch:
 ```gleam
 import beryl/socket
 import gleam/json
-import gleam/option.{None, Some}
+import gleam/option.{None}
 
 pub type Model {
   Model(user_id: String, room_id: String)
@@ -117,26 +102,19 @@ fn update(model: Model, input: socket.Input(Nil)) -> socket.Next(Model) {
       socket.Next(Model(..model, room_id: room_id), [socket.AcceptJoin(reference, None)])
 
     socket.Message(topic, "typing", _payload, reference) ->
-      socket.Next(
-        model,
-        [
-          socket.BroadcastFrom(
-            topic,
-            "typing",
-            json.object([#("user_id", json.string(model.user_id))]),
-          ),
-          ..case reference {
-            Some(reference) -> [socket.DiscardReply(reference)]
-            None -> []
-          }
-        ],
-      )
+      socket.Next(model, [
+        socket.BroadcastFrom(
+          topic,
+          "typing",
+          json.object([#("user_id", json.string(model.user_id))]),
+        ),
+        ..socket.discard_reply(reference)
+      ])
 
-    socket.Message(_, _, _, Some(reference)) ->
-      socket.Next(model, [socket.DiscardReply(reference)])
+    socket.Message(_, _, _, reference) ->
+      socket.Next(model, socket.discard_reply(reference))
 
     socket.Join(_, _, _)
-    | socket.Message(_, _, _, None)
     | socket.Binary(_, _)
     | socket.Closed(_, _)
     | socket.Info(_) ->
@@ -154,26 +132,20 @@ the channel layer, each joined topic runs its callbacks in its own worker
 process, as in Phoenix. A separate OTP actor manages the presence CRDT.
 PubSub uses Erlang `pg`.
 
-### Presence across Erlang nodes
-
-Presence uses a conflict-free replicated data type (CRDT). It resolves joins
-and leaves that happen at the same time on different Erlang nodes.
-
 ### Phoenix client compatibility
 
 The built-in `wire.phoenix_codec()` uses the Phoenix Channels JSON array
-format: `[join_ref, ref, topic, event, payload]`. Existing Phoenix client
-libraries can use this format. The
-[Coming from Phoenix](/guides/coming-from-phoenix/) guide compares Phoenix
-modules, callbacks, and assigns with both beryl APIs.
+format: `[join_ref, ref, topic, event, payload]`. Phoenix client libraries can
+use this format. The [Coming from Phoenix](/guides/coming-from-phoenix/) guide
+compares Phoenix modules, callbacks, and assigns with both beryl APIs.
 
 ## Next steps
 
-- [Build a live poll](/tutorial/): learn beryl through one runnable app
-- [Run the live poll](/quick-start/): download the app and try its first checkpoint
-- [Choose an API](/choosing-an-api/): channel layer or raw dispatch
-- [Channels guide](/guides/channels/) — handlers, typed state, actions, and close behavior
-- [Dispatch guide](/guides/dispatch/) — route topics, messages, and close events in one app
+- [Build a live poll](/tutorial/) — learn beryl through one runnable app
+- [Run the live poll](/quick-start/) — download the app and try its first checkpoint
+- [Choose an API](/choosing-an-api/) — channel layer or raw dispatch
+- [Channel handlers guide](/guides/channels/) — handlers, typed state, actions, and close behavior
+- [Raw dispatch guide](/guides/dispatch/) — route topics, messages, and close events in one app
 - [Supervision guide](/guides/supervision/) — recommended startup order and OTP supervision
 - [Error handling guide](/guides/error-handling/) — rejected joins, rate limits, and more
 - [Troubleshooting](/troubleshooting/) — symptom-first diagnostics

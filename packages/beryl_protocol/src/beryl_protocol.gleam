@@ -201,7 +201,7 @@ pub type Error {
   SnapshotTooLarge
 }
 
-/// Shared validation errors, translated by beryl's existing public helpers.
+/// Validation errors that beryl translates for its public API.
 pub type ValidationError {
   EmptyTopic
   InvalidFormat(String)
@@ -485,8 +485,8 @@ pub fn valid_topic(config: Config, topic: String) -> Bool {
   topic_allowed(topic, config.max_topic_bytes)
 }
 
-// nolint: unused_exports -- host API used by beryl's existing configuration
-/// Shared inbound topic check for hosts with existing configuration types.
+// nolint: unused_exports -- host API used by beryl's configuration
+/// Inbound topic check for hosts that keep limits in their own configuration.
 pub fn topic_allowed(topic: String, max_bytes: Int) -> Bool {
   string.byte_size(topic) <= max_bytes && result.is_ok(validate_topic(topic))
 }
@@ -502,8 +502,8 @@ pub fn valid_event(config: Config, event: String) -> Bool {
   event_allowed(event, config.max_event_bytes)
 }
 
-// nolint: unused_exports -- host API used by beryl's existing configuration
-/// Shared inbound event check for hosts with existing configuration types.
+// nolint: unused_exports -- host API used by beryl's configuration
+/// Inbound event check for hosts that keep limits in their own configuration.
 pub fn event_allowed(event: String, max_bytes: Int) -> Bool {
   string.byte_size(event) <= max_bytes
   && !string.starts_with(event, "phx_")

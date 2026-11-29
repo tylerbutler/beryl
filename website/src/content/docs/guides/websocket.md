@@ -222,36 +222,8 @@ frame as the type that the codec returns.
 dependencies. To use another message format, implement the public
 `beryl/wire/codec.Codec` API.
 
-| Field | JSON type | Description |
-|-------|------|-------------|
-| `join_ref` | `string \| null` | Reference from the join (for reply routing) |
-| `ref` | `string \| null` | Unique message reference (for reply matching) |
-| `topic` | `string` | Topic name (e.g., `"room:lobby"`) |
-| `event` | `string` | Event name (e.g., `"phx_join"`, `"new_message"`) |
-| `payload` | `any` | JSON payload |
-
-### Phoenix protocol events
-
-| Event | Direction | Purpose |
-|-------|-----------|-------------|
-| `phx_join` | Client -> Server | Join a channel |
-| `phx_leave` | Client -> Server | Leave a channel |
-| `heartbeat` | Client -> Server | Keepalive ping |
-| `phx_reply` | Server -> Client | Reply to a client message |
-| `phx_error` | Server -> Client | Error notification |
-| `phx_close` | Server -> Client | Channel closed |
-
-### Join request and reply
-
-Client sends:
-```json
-["1", "1", "room:lobby", "phx_join", {"user": "alice"}]
-```
-
-Server replies:
-```json
-["1", "1", "room:lobby", "phx_reply", {"status": "ok", "response": {}}]
-```
+For each field, the system events, and example reply, heartbeat, and
+presence frames, see [Phoenix frame format](/reference/#phoenix-frame-format).
 
 ## Connection steps
 

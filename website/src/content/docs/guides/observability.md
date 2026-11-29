@@ -38,8 +38,52 @@ node-wide logger policy, including primary filters and default-handler
 formatting. If you use it, review its treatment of OTP crash and supervisor
 reports and preserve your intended policy. beryl does not require it.
 
-See [debug logging](/troubleshooting/#turn-on-debug-logs) for the per-system
-configuration.
+### Log levels
+
+beryl logs expected client rejections at debug. These include malformed text
+and binary frames, invalid topics and events, stale joins, duplicate reply
+refs, and message, join, channel, and topic-cap limits. They do not produce a
+warning for each drop. Lifecycle and configuration problems are warnings.
+Callback and internal failures are errors.
+
+Debug logs cover frame decoding, join delivery, effect outcomes, reply and push
+send outcomes, disconnects, heartbeat decisions, broadcasts, and rate limiting.
+beryl does not build rejection metadata when the system or host primary level
+disables debug. Host filters still apply when a report is emitted.
+
+### Payload previews
+
+Debug logs omit payload and frame previews by default, so they are less likely
+to record sensitive data. To include bounded previews locally, turn them on
+explicitly:
+
+```gleam
+let logging =
+  beryl.logging_config(level: beryl.DebugLevel, include_payloads: True)
+  |> beryl.with_payload_preview_graphemes(graphemes: 100)
+
+let config = beryl.config(wire.phoenix_codec()) |> beryl.with_logging(logging)
+```
+
+Mist and Ewe include `frame_preview` only in debug diagnostics for text frames
+that fail to decode. Successful frames and binary frames never get previews.
+Previews never include authentication headers or connect metadata.
+Enable previews only where recording malformed text cannot expose secrets.
+
+The `graphemes` argument counts grapheme clusters, not UTF-8 bytes. The default
+is 200. Zero or a negative value gives an empty preview. Truncation keeps whole
+graphemes and adds no marker.
+
+### Field limits
+
+Diagnostic string fields, such as topic, event, ref, and codec error text, are
+limited to 256 UTF-8 bytes, including `...` when truncated. C0, DEL, and C1
+control characters become `?`. Text stays valid UTF-8, but truncation can
+split a grapheme cluster.
+
+Payload previews use their own grapheme limit, so a preview can exceed 256
+bytes, especially with combining Unicode text. Callback crash descriptions use
+their own bounded format.
 
 ## Enable telemetry events
 

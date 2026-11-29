@@ -151,7 +151,7 @@ admission failure closes the socket. An oversized join result cannot send
 join success or apply a prefix of its actions.
 
 Already accepted reports retain their order before terminal frames where
-teardown can complete. Existing shutdown deadlines still apply. A blocked
+teardown can complete. Shutdown deadlines still apply. A blocked
 worker does not block another topic's worker. A socket-wide presence wait or
 ordered close can still delay that socket's other topics.
 
