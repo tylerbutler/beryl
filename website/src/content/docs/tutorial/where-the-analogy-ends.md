@@ -3,6 +3,11 @@ title: Where the analogy ends
 description: Follow a frame through beryl and learn where frontend model-update ideas stop matching runtime behavior.
 ---
 
+The poll works the same in this chapter as in chapter 4. The chapter 5
+checkpoint adds limits: a heartbeat timeout, connection caps, a frame size
+limit, and rate limits. It also serves a `/healthz` endpoint. To choose limits
+like these, you need to know how beryl runs your code.
+
 The model-update vocabulary from the last chapters helps you organize your
 code, but it can mislead you about how beryl runs that code. beryl does not
 render a view, and it does not bring socket state back after a crash. Each
@@ -82,16 +87,22 @@ its socket. Instead, beryl catches the crash and closes only what it affected:
 | raw `Closed` | The crash is logged, and teardown continues. |
 | channel `on_terminate` | The crash is logged, and the close finishes without its actions. |
 
-A raw `Info` message carries no topic, so beryl cannot narrow its crash to one
-topic. A channel's info message belongs to one channel, so an `on_info` crash
-closes only that channel. This is one more reason to include the topic in your
-raw `Info` messages.
+beryl does not know which topic a raw `Info` message is for, even when your
+message includes one, as `ClosePoll(topic, generation)` does. So it cannot
+narrow the crash to one topic. A channel's info message belongs to one
+channel. Chapter 4's bare `ClosePoll` has no topic, and an `on_info` crash
+still closes only that channel.
 
 When a channel callback crashes, its worker keeps the state from before the
 callback, so `on_terminate` still runs. After `on_terminate`, the worker stops,
 and the channel's sender delivers nothing more. Keep `on_terminate` small. If a
 worker stops unexpectedly instead, the topic closes with `phx_error` and
 `on_terminate` cannot run, because the worker held the channel's state.
+
+The live poll handles that case. Its store monitors every member process, and
+the `OwnerDown` message from chapter 3 removes a member that exits. A worker
+that stops without running `on_terminate`, and so never calls `store.leave`,
+still leaves its room.
 
 Other sockets keep running in every case. See
 [what closes after a callback crash](/architecture/runtime/#what-closes-after-a-callback-crash)
@@ -105,8 +116,13 @@ clients see their connections close, then reconnect and join again with new
 models and channel state. If one socket actor crashes, only its connection
 closes.
 
-Keep state that must survive in storage your application owns, as the example
-does with `store.Store`. [Chapter 6](/tutorial/supervising-beryl/) covers the
+Keep state that must survive in storage your application owns. The example's
+`store.Store` is a separate process, so it keeps running when beryl restarts.
+Its polls do not survive, though. Every socket closes, the store removes each
+member, and it deletes each room when its last member goes, as chapter 2
+described. Every poll starts again at zero. To keep totals across a restart,
+store them somewhere that does not depend on who is connected, such as the
+Stóráil or database options from chapter 3. [Chapter 6](/tutorial/supervising-beryl/) covers the
 supervision tree, restart limits, and graceful shutdown.
 
 ## Heartbeats check that a connection is alive
@@ -121,13 +137,32 @@ When a socket misses its deadline, beryl closes the transport and delivers
 remove the topic from its model. The channel layer runs `on_terminate` for each
 channel.
 
-The final checkpoint sets heartbeat and abuse-control limits:
+## The checkpoint adds limits
+
+The chapter 5 checkpoint passes this configuration to `channel.child_spec`:
 
 ```gleam file="examples/live_poll/src/live_poll/step_05.gleam#config"
 ```
 
+- `with_heartbeat` closes a socket that sends no heartbeat for 45 seconds.
+- `with_max_connections` and `with_max_connections_per_ip` cap open
+  connections. Past either cap, the transport rejects the upgrade with
+  `429 Too Many Requests`.
+- `with_max_inbound_frame_bytes` closes a connection that sends a frame larger
+  than 16 KiB.
+- `with_frame_rate`, `with_message_rate`, and `with_join_rate` limit how fast
+  one connection can send frames, messages, and joins.
+- `with_topic_rate` sets a lower message rate for `poll:*` topics. One tab can
+  send 5 poll messages a second, with bursts of up to 10. Votes count toward
+  this limit.
+
+beryl drops over-rate frames and messages without a reply. An over-rate join
+gets an error reply with `reason: "rate_limited"`.
+
 These values are illustrative, not production-validated defaults. Choose your
 limits from the traffic you expect and the capacity you have, then test them.
+See [Evaluate deployment hardening](/guides/production-hardening/) for the
+full list of limits.
 
 ## PubSub and presence live outside your model
 
@@ -147,6 +182,9 @@ Neither is a hidden field in your socket `Model`:
 - start and supervise presence when clients need a shared member list;
 - keep capacity or authorization state in a process your app owns when a check
   and a change must happen together.
+
+The live poll uses neither. Its store also lives on one node. If you ran the
+poll on two nodes, each node would keep its own totals for every room.
 
 ## Rules to remember
 
@@ -186,9 +224,22 @@ they reconnect.
 cd examples/live_poll && gleam run -m live_poll/step_05
 ```
 
-Open `http://localhost:8105`, join `demo`, vote from two tabs, and close the
-poll now or wait 60 seconds. The behavior matches step 04, but the runtime now
-uses the heartbeat and abuse-control settings shown above. In another shell,
-run `curl http://localhost:8105/healthz`. The expected response is `ok`.
+Open `http://localhost:8105` in two tabs, join `demo`, and vote. Select
+**Close poll now** or wait 60 seconds. The poll behaves as in chapter 4, but
+the runtime now uses the limits shown above.
+
+To see the `poll:*` rate limit, join a new room in one tab. Open the browser's
+developer console and send 20 votes at once:
+
+```js
+for (let i = 0; i < 20; i++) push('vote', { option: 'gleam' })
+```
+
+The Gleam count stops at about 10. beryl drops the other votes without a
+reply. About 10 seconds later, when those pushes time out, the page shows
+`No reply to vote`.
+
+In another shell, run `curl http://localhost:8105/healthz`. The expected
+response is `ok`.
 
 Next: [Supervising beryl](/tutorial/supervising-beryl/).

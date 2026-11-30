@@ -41,7 +41,7 @@ pub fn main() -> Nil {
   server.run(
     sockets,
     child_specification,
-    "Step 05 - production-shaped app",
+    "Step 05 - runtime limits",
     8105,
     server.HealthEndpointEnabled,
     server.GuideChannelEnabled,

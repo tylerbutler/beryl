@@ -256,6 +256,7 @@ cd examples/live_poll && gleam run -m live_poll/step_01
 Open `http://localhost:8101`, keep the room as `demo`, and select **Join
 poll**. The client joins `poll:demo`, requests `get_state`, and shows an open
 poll with zero votes. Voting and **Close poll now** do not work yet in this
-read-only checkpoint. Those pushes time out and do not change state.
+read-only checkpoint. Those pushes get no reply and do not change state. After
+about 10 seconds, the page shows `No reply to vote` or `No reply to close_poll`.
 
 Next: [One update function, many socket events](/tutorial/one-update-function-many-socket-events/).

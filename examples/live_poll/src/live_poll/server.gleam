@@ -122,7 +122,7 @@ fn client_html(guide_channel: GuideChannel) -> String {
       channel.push(event, payload)
         .receive('ok', render)
         .receive('error', error => q('#status').textContent = error.reason)
-        .receive('timeout', () => q('#status').textContent = `${event} is not available in this checkpoint`)
+        .receive('timeout', () => q('#status').textContent = `No reply to ${event}`)
     }
     q('#join').onclick = () => {
       if (socket) socket.disconnect()
