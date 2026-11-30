@@ -11,14 +11,11 @@ import live_poll/poll
 import live_poll/store
 import live_poll/timer
 
-// #region stage
 pub type Stage {
   ReadOnly
   Voting
   Timed
 }
-
-// #endregion stage
 
 // #region message
 pub type Message {

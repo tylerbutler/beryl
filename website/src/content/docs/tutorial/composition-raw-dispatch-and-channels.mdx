@@ -5,6 +5,12 @@ description: Move from one socket-wide update function to channel handlers that 
 
 import TopicCompositionDemo from '../../../components/TopicCompositionDemo.astro';
 
+The poll works the same in this chapter as in step 3. What changes is the
+code. This chapter rewrites the poll with `beryl/channel` and adds a second
+topic called `guide`. The guide channel sends each browser one tip when it
+joins. It has no other job. It exists to show two handlers with different
+state and message types side by side.
+
 In Elm and Lustre, a parent component owns its children. The parent model
 stores each child model. The parent message type has one variant for each child
 message type. The parent update function looks at the message and sends it to
@@ -33,10 +39,10 @@ work. It also works well when one effect list must coordinate several topics.
 
 The live-poll example already shows the start of this cost:
 
-```gleam file="examples/live_poll/src/live_poll/raw.gleam#stage,message,model"
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#message,model"
 ```
 
-Add a second, unrelated `guide` topic and three things grow. `Message` gets
+Add the `guide` topic and three things grow. `Message` gets
 more variants. `Model` gets more fields. The update function gets more
 branches.
 
@@ -70,6 +76,9 @@ For apps with many topic families, or apps structured like Phoenix Channels, use
 returns the same two values: a `beryl.Sockets` handle and a child specification
 for your supervisor.
 
+The channel version has no stage. Its poll handler always schedules the timer
+and accepts `close_poll`, like step 3's `Timed` stage.
+
 You give it a list of handlers. The example has two:
 
 ```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#handlers"
@@ -97,8 +106,9 @@ Read it from the top:
   joins the store or schedules a timer. It accepts one non-empty room segment,
   just as the raw handler does. The wildcard alone also matches embedded colons.
 - `context.self` is a typed sender for this channel. The timer uses it to send
-  `ClosePoll` later. The callback keeps the generation from `store.join`, so
-  `store.expire` cannot close a replacement poll.
+  `ClosePoll` later.
+- `on_info` passes `store.expire` the generation that `store.join` returned.
+  The closure keeps that value for the life of the channel.
 - `channel.accept(room)` accepts the join. The argument is the channel's
   starting state. Here, the state is the room name.
 - Each `on_*` call adds a callback. A callback receives the current state and
@@ -108,6 +118,18 @@ Read it from the top:
 
 The state type is `String`. The info type is `PollInfo`. Neither type appears
 in a socket-wide `Model` or `Message`. They belong to this handler only.
+
+Compare `PollInfo` with chapter 3's raw `Message`. The raw version is
+`ClosePoll(topic, generation)`. It names the topic because one update
+function receives info for every topic on the socket. It includes the
+generation so that update function can check it. The channel version is a
+bare `ClosePoll`. The channel already knows its topic, and the `on_info`
+closure already holds the generation from its own join.
+
+The per-join sender also changes why the generation matters. `channel.notify`
+returns an error once this channel's worker has closed. If a socket leaves the
+room and joins it again, the old timer cannot reach the new channel. Here, the
+generation check from chapter 3 is a second safeguard.
 
 ## Keep different state types in one handler list
 
@@ -120,9 +142,10 @@ store the state and callbacks inside more closures. Each `channel.next` does
 the same with the new state. The types stay concrete inside those closures.
 From the outside, every handler has the same type.
 
-In the experiment above, compare the poll instance's `String` state and
-`PollInfo` with guide's `Int` state and `GuideInfo`. A guide tip changes only
-guide's count. Poll totals belong to the shared store, not either instance.
+In the experiment above, compare the poll channel's `String` state and
+`PollInfo` with the guide channel's `Int` state and `GuideInfo`. A guide tip
+changes only the guide channel's count. Poll totals belong to the shared
+store, not to either channel.
 
 beryl does not turn your state or info messages into `Dynamic`. Only the
 client payload is `Dynamic`, because it comes from the wire. That is true for
@@ -142,9 +165,10 @@ The guide channel uses an `Int` for state and `GuideInfo` for info. The poll cha
 `String` and `PollInfo`. You do not write `Model(PollState, GuideState)` or
 `Message(PollMessage | GuideMessage)`. You put the two handlers in a list.
 
-The browser joins `guide` after it joins its poll topic. The `Ready` message
-becomes a `tip` push. The client stores the tip as the `title` of its status
-element.
+When a browser joins `guide`, the join function sends the new channel a
+`Ready` message right away. The `on_info` callback turns it into a `tip` push
+and counts the tips it has sent. The browser joins `guide` after its poll
+topic and shows the tip as a tooltip on its status line.
 
 ## Actions apply to one channel
 
@@ -164,8 +188,7 @@ The channel already knows its topic. Your callback code is shorter, and an
 action cannot go to the wrong topic by mistake.
 
 Switch the experiment's view after a guide tip or vote. The raw output names
-`guide` or `poll:demo`; the channel action uses the topic of its accepted
-instance. The recipient and payload stay the same.
+`guide` or `poll:demo`; the channel action uses its own channel's topic. The recipient and payload stay the same.
 
 This is a real limit. A raw update function can act on several topics in one
 effect list. A channel callback can act only on its own channel. To publish
@@ -235,7 +258,6 @@ cd examples/live_poll && gleam run -m live_poll/step_04
 Open `http://localhost:8104` in two tabs, join `demo`, and vote. Replies and
 peer broadcasts work as in step 03. Now `beryl/channel` owns the routing and
 the channel state. Select **Close poll now** or wait 60 seconds. The browser
-also joins the `guide` channel. Inspect the `title` attribute of the status
-paragraph to see its typed info message.
+also joins the `guide` channel. Hover over the status line to see its tip.
 
 Next: [Where the analogy ends](/tutorial/where-the-analogy-ends/).
