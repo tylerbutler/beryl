@@ -3,7 +3,8 @@ title: Build a live poll
 description: Build a live poll with raw dispatch, channel handlers, typed messages, and supervised processes.
 ---
 
-Learn beryl by building one app: a live poll. Start with
+Learn beryl by building one app: a live poll. Browsers vote on one question,
+and every open tab sees the totals change as votes arrive. Start with
 [chapter 1](/tutorial/the-elm-architecture-without-a-dom/).
 To download the app and run its first checkpoint, follow
 [Run the live poll](/quick-start/).
@@ -81,6 +82,8 @@ Each of these terms names a different part of the system:
 
 - A **socket** is one client connection that the beryl runtime knows about.
 - A **topic** is a string that a socket subscribes to, such as `poll:demo`.
+- A **room** is one named copy of the poll. In the topic `poll:demo`, the room
+  is `demo`. Sockets that join the same room share one set of totals.
 - **Raw dispatch** is the core API. Your app defines a **Model** and an update
   function. The update function receives a `socket.Input` and returns a
   `socket.Next` with a list of `socket.Effect` values. A `socket.Sender` lets

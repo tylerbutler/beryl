@@ -18,14 +18,22 @@ of a live poll.
 
 ## What we are building
 
-The live poll has rooms. A browser joins a topic such as `poll:demo`, reads
-the current totals, votes for Gleam or Erlang, and sees votes from other tabs.
-Later chapters add automatic closing and a second kind of subscription.
+The live poll asks one question, "Which BEAM language are you using today?",
+and offers two answers: Gleam and Erlang. Open the page in two browser tabs and
+vote in one. Both tabs show the new totals right away. Later chapters close the
+poll after 60 seconds, let a voter close it early, and add a second kind of
+subscription.
 
-A **topic** names one subscription inside a WebSocket connection. In
-`poll:demo`, `poll` is the kind of subscription and `demo` is the room. One
-socket can join many topics, and beryl uses the topic string to route messages
-and broadcasts. beryl's **channels** are a separate API built on top of
+One server can run many copies of this poll at once. The example calls each
+copy a **room** and gives it a name, such as `demo`. Browsers that join the
+same room vote in the same poll and see the same totals. A browser that joins
+a different room, such as `team-a`, gets its own poll, starting at zero.
+
+A browser picks its room by joining a **topic**. A topic names one
+subscription inside a WebSocket connection. The topic `poll:demo` has two
+parts: `poll` says what kind of subscription it is, and `demo` names the room.
+One socket can join many topics, and beryl uses the topic string to route
+messages and broadcasts. beryl's **channels** are a separate API built on top of
 topics, introduced in chapter 4. For now, your application routes each topic
 by its string.
 
