@@ -14,6 +14,7 @@ gleam_erlang = ">= 1.3.0 and < 2.0.0"
 gleeunit = ">= 1.0.0 and < 2.0.0"
 unitest = ">= 1.6.1 and < 2.0.0"
 glinter = ">= 2.19.0 and < 3.0.0"
+penlight = ">= 0.3.0 and < 1.0.0"
 
 [tools.licence_audit]
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]

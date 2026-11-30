@@ -49,6 +49,10 @@ test *PACKAGES:
 test-distributed:
     cd packages/beryl && gleam build && erl +S 4:4 -noshell -pa build/dev/erlang/*/ebin -eval 'case eunit:test([beryl_presence_state_compatibility_test, beryl_presence_distributed_test], [verbose]) of ok -> halt(0); _ -> halt(1) end.'
 
+# Measure Gleam line coverage with Penlight without replacing the normal runner
+coverage *PACKAGES:
+    ERL_FLAGS='+S 4:4' trellis run coverage --serial --keep-going {{ PACKAGES }}
+
 # Build and run the same portable protocol cases on both targets
 protocol-test:
     trellis run build --strict --target all beryl_protocol

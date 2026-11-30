@@ -269,6 +269,48 @@ pub fn parse(input: String) -> Result(Value, ParseError)
 
 ## Testing
 
+### Measuring line coverage
+
+Use [Penlight](https://penlight.hexdocs.pm/) for an opt-in Erlang coverage run:
+
+```bash
+just coverage             # All five library packages
+just coverage beryl_ewe    # One package
+```
+
+Open `packages/<package>/build/coverage/index.html` for the source report.
+Keep the adjacent `index.html_files/` directory with it when sharing.
+The same directory contains `results.json` with test outcomes and line counts.
+Git ignores these reports.
+
+Penlight runs public zero-argument `_test` functions in name order, one test
+process at a time. The recipe limits each VM to four schedulers and allows
+30 seconds per test. It continues to the other packages after a failure,
+then returns a failing exit status. Keep using `just test` for the normal
+unitest lanes and the distributed EUnit tests.
+
+Treat these measurements as an investigation, not a CI threshold. Penlight
+0.3.0 rewrites test calls to add diagnostic stack frames. This causes
+`diagnostic_test.rescue_limits_frames_and_omits_stack_arguments_and_metadata_test`
+to fail under Penlight even without coverage; it passes under unitest.
+Three `beryl_heirloom` tests that send callbacks to peer nodes fail with
+`Badfun`: the peer loads the on-disk test module, which differs from
+Penlight's rewritten module. The unnamed-label test also fails with coverage
+disabled. These failures do not occur with the normal runner.
+Successful tests can also produce OTP crash reports because Penlight exits
+their processes with `{penlight_result,pass}`.
+
+The report counts Gleam source lines in the selected package, including
+generated wrappers for `@external` functions. Gleam callers can bypass those
+wrappers, so an uncovered declaration does not prove that the foreign
+implementation lacks tests. Penlight does not measure Erlang FFI source,
+distributed EUnit tests, or code exercised in another package's suite.
+Run each package to measure its own sources. This command uses OTP 28;
+Penlight's documentation lists OTP 29 as its verified Erlang runtime.
+
+See the [standalone Penlight reproductions](scripts/repros/penlight/README.md)
+for isolated runner failures and the external-wrapper coverage defect.
+
 ### Running Tests
 
 ```bash
