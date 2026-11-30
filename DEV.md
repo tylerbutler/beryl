@@ -219,7 +219,7 @@ One `gleam deps download` can leave path dependency state that the next Gleam
 command resolves again, even with
 [gleam-lang/gleam#6246](https://github.com/gleam-lang/gleam/pull/6246).
 Preparation repeats the download until the manifest and fingerprints stop
-changing, and it retries Hex rate-limit failures with bounded backoff. To check
+changing, and it retries Hex rate-limit failures a few times with increasing delays. To check
 whether the repeat is still needed, make preparation download once and run
 `just deps-test`; its path dependency test fails while the repeat is needed.
 

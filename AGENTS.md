@@ -81,7 +81,7 @@ because they appear unused within beryl itself.
 
 **`beryl/channel` MUST stay layered on beryl's public core APIs.** Do not
 import `beryl/runtime` or the other internal modules listed above. Keep its
-private routing machinery behind the module's internal seam, and preserve the
+private routing machinery inside the module, and preserve the
 raw-dispatch/channel Phoenix parity matrix in `packages/beryl/test/`.
 
 ## Architecture (Non-Obvious)
@@ -126,7 +126,7 @@ default.
 
 PubSub broadcasts are sent **raw between BEAM nodes** via `pg` as the scope
 atom followed by the four `pubsub.Message(payload)` fields. This five-element
-tuple is a frozen wire contract. The scoped and previously unscoped shapes do
+tuple is a frozen wire contract. The scoped and previously unscoped formats do
 not interoperate during a rolling upgrade.
 
 ### Opaque Types with Builder Pattern
@@ -141,7 +141,7 @@ them with `with_*` builders. Never expose or match on their internal fields.
 
 This is the **most critical testing gotcha**. Tests that run near PubSub,
 heartbeat, or WebSocket assertions must:
-- Select the **exact** message shape they expect
+- Select the **exact** message pattern they expect
 - Consume or drain messages they create
 - **Never** use broad "any message" selectors — a stale queued message from a
   prior test can cause nondeterministic failures

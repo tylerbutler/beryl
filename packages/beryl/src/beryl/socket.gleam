@@ -374,7 +374,7 @@ pub type ConnectInfo(message) {
 }
 
 // ---------------------------------------------------------------------------
-// Topic worker seam
+// Topic worker interface
 //
 // These package-internal types connect the runtime to `beryl/channel`. The
 // runtime starts one worker for each accepted join. The worker owns one topic

@@ -713,7 +713,7 @@ Set the callback for diffs from local changes, remote merges, or replica
  `list`/`get_by_key`/`count` calls from other processes do not use the
  mailbox and are not delayed. A socket with an active presence effect waits
  for the callback. Callers of synchronous mutations also wait for their
- replies. Enqueue a small message to a bounded application-owned worker and
+ replies. Enqueue a small message to an application-owned worker with a queue limit and
  return. Do not make network calls or synchronously mutate the same presence
  actor from this callback.
 

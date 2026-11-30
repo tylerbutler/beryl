@@ -1,6 +1,6 @@
 //// Behavioral coverage for the showcase's `beryl/channel` handler table.
 ////
-//// These pin the wire shapes the bundled browser clients depend on —
+//// These pin the wire formats the bundled browser clients depend on —
 //// the join acknowledgments, the `presence_list` rosters, the chat
 //// message/reply order, the typing indicator, and the document channel's
 //// tenant-token gate — through the transport SPI, i.e. exactly the frames
@@ -661,7 +661,7 @@ pub fn a_document_topic_with_the_wrong_shape_is_rejected_by_the_channel_test() -
   let frames = showcase_harness.connect(system, "s1")
 
   // The channel claims the whole `document:` prefix, as the old app-side
-  // router did, so a wrong-shaped topic is answered by the document
+  // router did, so a malformed topic is answered by the document
   // channel with `invalid_topic` rather than left unowned.
   showcase_harness.join(system, "s1", "document:welcome", "1", "{}")
 

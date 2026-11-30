@@ -293,7 +293,7 @@ to the sending process. See [Handle send results](/guides/overload/#handle-send-
 
 ## Client error messages
 
-With `wire.phoenix_codec()`, error responses take these shapes:
+With `wire.phoenix_codec()`, error responses look like this:
 
 **Join rejected:**
 ```json

@@ -1,8 +1,9 @@
 //// Compiles the flagship channel-layer guide example from
 //// `website/src/content/docs/guides/channels.md` — the room channel from
-//// "The shape", the `child_spec` from "Starting a channel system", and the
-//// handler-table check from "Routing rules" —
-//// so the guide's supervised start shape cannot drift from the real API.
+//// "Define a channel handler", the `child_spec` from "Start a channel
+//// system", and the handler-table check from "Match topics in registration
+//// order" —
+//// so the guide's supervised start code cannot drift from the real API.
 ////
 //// Two deliberate deviations from the published text: the guide splits the
 //// two snippets across `src/my_app/room_channel.gleam` and
@@ -22,7 +23,7 @@ pub fn main() -> Nil {
 }
 
 // ---------------------------------------------------------------------------
-// guides/channels.md — "The shape" (src/my_app/room_channel.gleam)
+// guides/channels.md — "Define a channel handler" (src/my_app/room_channel.gleam)
 // ---------------------------------------------------------------------------
 
 /// This channel's private state — one value per joined topic.

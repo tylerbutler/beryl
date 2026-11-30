@@ -41,7 +41,7 @@ The main difference is who routes topics.
 | Side effects | Ordered `Action(Active)` lists scoped to the channel's topic | `socket.Effect` values naming any topic |
 | Cleanup | `on_terminate` per channel | `socket.Closed(topic, reason)` in your `update` |
 | Cross-topic effects | External `Sockets` APIs only | Direct, in any effect list |
-| Routing code as channels grow | Handler list stays the same shape | More topic families require more branches |
+| Routing code as channels grow | Each topic family adds one handler | More topic families require more branches |
 
 ## Use channel handlers for separate topic features
 

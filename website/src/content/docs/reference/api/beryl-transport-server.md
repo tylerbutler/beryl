@@ -16,13 +16,13 @@ tableOfContents:
 
 Server-agnostic WebSocket transport infrastructure.
 
- This module carries everything a WebSocket transport package needs that
+ This module provides everything a WebSocket transport package needs that
  does not depend on a particular web server: transport configuration and
  its builders, the upgrade admission pipeline (path matching, origin
  policy, `?vsn` negotiation, connection limits, `on_connect`
  authentication), per-connection lifecycle choreography, and the inbound
  frame pipeline (size caps, frame-rate limiting, decoding, routing), plus
- bounded outbound admission and write accounting.
+ outbound admission limits and write accounting.
 
  Transport packages such as `beryl_mist` and `beryl_ewe` supply only the
  server-specific glue: the WebSocket upgrade call, frame sending, and peer
@@ -412,7 +412,7 @@ Size-check, rate-check, and decode an inbound text frame in the
  Oversized frames return `Stop` and close the connection. The function
  silently drops over-rate frames. It logs and drops frames that it cannot
  decode at debug level. With explicit payload logging opt-in, only this
- text decode diagnostic includes a grapheme-bounded `frame_preview`.
+ text decode diagnostic includes a grapheme-limited `frame_preview`.
  Binary frames, successful frames, and connect metadata have no preview.
 
 <div class="api-entry-anchor" id="api-function-handler" aria-hidden="true"></div>
@@ -469,7 +469,7 @@ Initialize a new WebSocket connection in its connection process.
 
  `force_close` must immediately close the underlying socket. beryl calls
  it if binding fails or the outbound budget is full, so a blocked writer
- cannot retain an unbounded mailbox. Return an error when the close fails
+ cannot build up a mailbox with no limit. Return an error when the close fails
  unexpectedly; beryl logs that failure. beryl releases the connection slot
  and reports the disconnect before calling it, since a forced stop can
  bypass the transport's normal close callback.

@@ -326,7 +326,7 @@ type-check there. See
 [Handle channel termination](/guides/channels/#handle-channel-termination).
 
 The wire payloads (`presence_state`, `presence_diff`) match Phoenix Presence's
-shapes. See the [Presence guide](/guides/presence/) for setup and cross-node
+format. See the [Presence guide](/guides/presence/) for setup and cross-node
 replication.
 
 ## Broadcast from outside a socket

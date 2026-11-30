@@ -236,7 +236,7 @@ pub fn a_multi_segment_pattern_only_matches_its_own_shape_test() -> Nil {
   |> string.contains("\"handler\":\"ops\"")
   |> should.be_true
 
-  // A topic of a different shape falls through to the next pattern in
+  // A topic with a different structure falls through to the next pattern in
   // registration order rather than being forced onto the first.
   helper.join(channels, "s1", "document:42", "jr-2", "r-2")
   helper.recv(frames)
@@ -812,7 +812,7 @@ pub fn an_info_result_can_close_the_channel_test() -> Nil {
 /// The join callback and `on_info` must run in the *same* process: the
 /// typed hand-off `channel.handler` creates is owned by whichever process
 /// ran the join, and only that process may read from it. This pins the
-/// process-affinity seam the layer depends on — and pins that the process
+/// process affinity the layer depends on — and pins that the process
 /// is the topic's own worker, not the runtime's router, so one socket's
 /// callbacks can never stall another's (#334). `channel_worker_test` pins
 /// that different topics get different workers (#337).

@@ -311,7 +311,7 @@ Logging configuration for beryl diagnostics.
  error. Diagnostic string fields are limited to 256 UTF-8 bytes, including
  a trailing `...` when truncated. Control characters become `?`.
  Explicitly enabled frame previews have their own grapheme-length limit.
- Callback crash descriptions retain their separate bounded crash format.
+ Callback crash descriptions keep their separate length-limited format.
 
 <div class="api-entry-anchor" id="api-type-loglevel" aria-hidden="true"></div>
 
@@ -328,7 +328,7 @@ pub type LogLevel {
 
 Logging verbosity for beryl's internal loggers.
 
- The variants carry a `Level` suffix so `ErrorLevel` does not shadow the
+ The variants have a `Level` suffix so `ErrorLevel` does not shadow the
  prelude's `Result` `Error` constructor when imported unqualified.
 
 <div class="api-entry-anchor" id="api-type-sockets" aria-hidden="true"></div>
@@ -557,7 +557,7 @@ pub fn logging_config(
 Build a logging configuration.
 
  Payloads are excluded by default to avoid accidental sensitive-data
- exposure. Use `with_payload_preview_graphemes` to adjust the bounded preview
+ exposure. Use `with_payload_preview_graphemes` to adjust the preview
  size when payload previews are enabled.
 
  With `include_payloads: True`, debug text-frame decode failures include a

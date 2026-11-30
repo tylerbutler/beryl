@@ -92,7 +92,7 @@ Phoenix fields. Pass the value back to beryl while it is still valid.
 ## Decode client data before using it
 
 Client JSON arrives in `Join` and `Message` as `Dynamic`. `Dynamic` is Gleam's
-type for data of unknown shape. This is on purpose. The remote client chooses
+type for data of unknown structure. This is on purpose. The remote client chooses
 the payload, so Gleam cannot give it an app type before your code checks it.
 
 The example decodes the payload before it does anything else:

@@ -109,7 +109,7 @@ pub fn start() -> Result(Tracker, StartError) {
   start_with_initialiser(start_timeout_ms, fn(_) { Nil })
 }
 
-/// Start with a pre-readiness callback and a bounded wait for lifecycle tests.
+/// Start with a pre-readiness callback and a time-limited wait for lifecycle tests.
 @internal
 pub fn start_with_initialiser(
   timeout_ms: Int,
@@ -175,7 +175,7 @@ pub fn stop(tracker: Tracker) -> Result(Nil, StopError) {
   stop_with_timeout(tracker, call_timeout_ms)
 }
 
-/// Request shutdown with a bounded wait for lifecycle tests.
+/// Request shutdown with a time-limited wait for lifecycle tests.
 @internal
 pub fn stop_with_timeout(
   tracker: Tracker,
@@ -245,7 +245,7 @@ pub fn track_without_publish(
 /// Atomically track a session when the topic is below `maximum`.
 ///
 /// The tracker actor serializes the count and insert so concurrent socket
-/// joins cannot oversubscribe a bounded room. It also monitors the calling
+/// joins cannot oversubscribe a room with a size limit. It also monitors the calling
 /// process and removes the session if that owner exits.
 pub fn track_if_below(
   tracker: Tracker,

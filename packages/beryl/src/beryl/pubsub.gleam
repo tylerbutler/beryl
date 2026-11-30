@@ -30,7 +30,7 @@
 ////   pubsub.start(pubsub.config_with_scope("my_app_text"))
 //// ```
 ////
-//// These names are a bounded set of deployment constants, not names derived
+//// These names are a fixed set of deployment constants, not names derived
 //// from requests or tenants. A type annotation on a handle does not register
 //// or validate a schema. Violating this contract can deliver a value of the
 //// wrong type or crash a subscriber. Only trusted BEAM peers may participate.
@@ -97,7 +97,7 @@ pub type PubSubError {
   OwnerNotLocal
 }
 
-/// Describe an operation failure, preserving bounded underlying diagnostics.
+/// Describe an operation failure, preserving length-limited underlying diagnostics.
 pub fn describe_error(failure: PubSubError) -> String {
   case failure {
     StartupFailed(reason) ->
@@ -131,13 +131,13 @@ fn registry_error_to_pubsub_error(
 ///
 /// beryl sends broadcasts **raw between nodes** through `pg` as a five-element
 /// tuple. The PubSub scope atom comes first. The four message fields follow in
-/// order. This scope-tagged runtime shape is the frozen wire contract for each
+/// order. This scope-tagged tuple format is the frozen wire contract for each
 /// `payload` type. The contract also applies to `PubSubFrom`.
 ///
 /// Payloads travel as native terms, not in a self-describing format such as
-/// JSON. A change to the *shape* of your `payload` type is therefore a wire
+/// JSON. A change to the *structure* of your `payload` type is therefore a wire
 /// change. Add your own version, for example an explicit `v` field, if the
-/// shape must change during a rolling upgrade. Receive broadcasts with
+/// structure must change during a rolling upgrade. Receive broadcasts with
 /// `selecting`. It adds the subscriber's raw mailbox messages to a typed
 /// `Selector` under the same-scope payload contract. It does not validate
 /// field types or payloads. Do not match the raw process message yourself.
@@ -224,10 +224,10 @@ pub fn default_config() -> PubSubConfig {
 ///
 /// The scope name is converted to an Erlang atom via `binary_to_atom`.
 /// Atoms are never garbage-collected, so the scope name must be a
-/// **static, bounded deployment or configuration value**. Never use raw
+/// **static deployment or configuration value from a fixed set**. Never use raw
 /// user-derived, per-request, per-tenant, database-derived, or otherwise
-/// unbounded high-cardinality runtime input. A deployment-controlled value
-/// is acceptable only when validated or selected from a fixed bounded set.
+/// high-cardinality runtime input. A deployment-controlled value
+/// is acceptable only when validated or selected from a fixed set.
 /// A malicious or high-cardinality source can exhaust the BEAM atom table
 /// and crash the VM.
 ///
@@ -235,7 +235,7 @@ pub fn default_config() -> PubSubConfig {
 /// // Correct: static deployment constant
 /// pubsub.config_with_scope("my_app_pubsub")
 ///
-/// // Correct: deployment-controlled and selected from a fixed bounded set
+/// // Correct: deployment-controlled and selected from a fixed set
 /// // pubsub.config_with_scope(config.pubsub_scope())
 ///
 /// // WRONG: never do this

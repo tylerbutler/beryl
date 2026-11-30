@@ -22,7 +22,7 @@ pub type AdmissionError {
   ItemTooLarge(boundary: Boundary)
 }
 
-/// A bounded request failed before admission or while awaiting completion.
+/// A time-limited request failed before admission or while awaiting completion.
 pub type CallError {
   AdmissionRejected(AdmissionError)
   /// A timeout does not prove that the operation was not applied.

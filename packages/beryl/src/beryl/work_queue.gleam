@@ -1,4 +1,4 @@
-//// Owner-scoped, bounded local work publication.
+//// Owner-scoped, capacity-limited local work publication.
 ////
 //// Publishing the payload and reserving capacity is one ETS operation.
 //// Wake messages are coalesced. Owners must also check the queue on their
@@ -78,7 +78,7 @@ pub fn close_reason(queue: Queue(message)) -> option.Option(AdmissionError)
 
 /// Register an owned target for coalesced lifecycle requests.
 /// Each registration has a distinct incarnation and one lifecycle control slot.
-/// This slot does not reduce the owner's bounded data capacity.
+/// This slot does not reduce the owner's data capacity.
 @external(erlang, "beryl_work_queue_ffi", "register_target")
 pub fn register_target(
   owner: Queue(message),

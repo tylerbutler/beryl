@@ -543,7 +543,7 @@ pub fn pending_worker_reports_match_only_the_requested_worker_test() -> Nil {
   use <- with_suspended(socket_actor(router, "s1"))
   let queue = socket_queue(router, "s1")
   // Publish synchronously while the consumer cannot drain the report. Use the
-  // typed constructor so this also pins the exact Erlang work-queue shape.
+  // typed constructor so this also pins the exact Erlang work-queue format.
   let assert Ok(reservation) =
     work_queue.publish_value(
       queue,

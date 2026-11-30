@@ -90,7 +90,7 @@ fn with_cleanup(action: fn() -> value, cleanup: fn() -> Nil) -> value
 @external(erlang, "beryl_runtime_cleanup_test_ffi", "metadata")
 fn metadata() -> #(String, String, String, String, Int, Int, Int, Int)
 
-/// Fixed, bounded default workload; repeats are independent fresh apps.
+/// Fixed, finite default workload; repeats are independent fresh apps.
 pub fn default_config() -> Config {
   Config(
     populations: [0, 100, 1000],

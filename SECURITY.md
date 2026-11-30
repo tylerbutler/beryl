@@ -33,7 +33,7 @@ beryl uses Erlang distribution for two features:
   presence is eventually consistent across the cluster.
 
 Both send messages directly between BEAM nodes. The receiving node does not
-authenticate them. It checks the PubSub scope tag and message shape, but not
+authenticate them. It checks the PubSub scope tag and field count, but not
 the payload. This is the standard BEAM model:
 
 > **Every Erlang distribution peer is fully trusted.** A node that can connect
@@ -49,7 +49,7 @@ cluster. Through beryl alone, such a peer can also:
   the wrong type or crash.
 - Inject or corrupt presence replication data, which changes who appears
   present across the cluster.
-- Cause unbounded fan-out work by broadcasting to high-cardinality topics.
+- Create heavy fan-out work by broadcasting to high-cardinality topics.
 - Reach any code path that assumes its input came from a trusted node.
 
 None of beryl's client controls apply to distribution peers, and beryl has no

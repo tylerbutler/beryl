@@ -54,7 +54,7 @@ disables debug. Host filters still apply when a report is emitted.
 ### Payload previews
 
 Debug logs omit payload and frame previews by default, so they are less likely
-to record sensitive data. To include bounded previews locally, turn them on
+to record sensitive data. To include length-limited previews locally, turn them on
 explicitly:
 
 ```gleam
@@ -82,8 +82,8 @@ control characters become `?`. Text stays valid UTF-8, but truncation can
 split a grapheme cluster.
 
 Payload previews use their own grapheme limit, so a preview can exceed 256
-bytes, especially with combining Unicode text. Callback crash descriptions use
-their own bounded format.
+bytes, especially with combining Unicode text. Callback crash descriptions have
+their own length limits.
 
 ## Enable telemetry events
 
@@ -134,7 +134,7 @@ are integers.
 
 Metadata values are atoms from fixed lists. They omit
 topics, socket IDs, payloads, and arbitrary error text, so the built-in labels
-remain bounded:
+stay low-cardinality:
 
 | Key | Values |
 |---|---|
@@ -179,7 +179,7 @@ Keep the exporter in your application:
 
 1. Attach one handler with `telemetry:attach_many/4`.
 2. Map each event to an application-owned counter or histogram. Preserve only
-   the bounded metadata above as labels.
+   the low-cardinality metadata above as labels.
 3. Convert native durations and update the in-memory metrics store, or send a
    message to a supervised metrics actor with a fixed queue limit.
 4. Expose the aggregator through your existing Prometheus HTTP endpoint,
@@ -249,7 +249,7 @@ case snapshot.get(sockets) {
     // Supervisor restart or shutdown: report the scrape/poll as unavailable.
   }
   Error(snapshot.RequestTimedOut) -> {
-    // The bounded request was not serviced in approximately one second.
+    // The request was not serviced in approximately one second.
   }
 }
 ```

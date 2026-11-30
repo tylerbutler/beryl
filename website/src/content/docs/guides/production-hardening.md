@@ -297,7 +297,7 @@ describes what a hostile peer can do through beryl.
   many subscribers may need several channel systems divided by topic so one
   router does not handle every subscriber.
 - The runtime always starts supervised (`child_spec` has no unsupervised
-  mode); restarts are bounded at 3 per 5 seconds, after which the crash
+  mode); restarts are capped at 3 per 5 seconds, after which the crash
   propagates through the application's supervision tree. See
   [Supervise beryl](/guides/supervision/).
 - Rate limits do not bound worker input, pending action reports, router

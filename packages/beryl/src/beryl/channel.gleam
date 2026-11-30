@@ -1,7 +1,7 @@
 //// The channel composition surface: a channel is a topic pattern paired
 //// with a typed `join` callback and callbacks over private state.
 ////
-//// ## Shape
+//// ## Example
 ////
 //// ```gleam
 //// import beryl/channel
@@ -686,7 +686,7 @@ pub fn on_info(
 /// A missing presence handle rejects the join. Source failure, subscription
 /// timeout, callback panic, or more than 64 pending change batches closes
 /// only this topic with an error. Rejoin to obtain a fresh snapshot.
-/// One large snapshot or metadata value is not bounded by that batch limit.
+/// The batch limit does not cap one large snapshot or metadata value.
 /// Subscription startup waits up to five seconds by default.
 ///
 /// Apply leaves before joins when maintaining a roster. A callback that
@@ -939,7 +939,7 @@ pub fn handler(
 }
 
 // ---------------------------------------------------------------------------
-// Worker seam
+// Worker interface
 //
 // The runtime uses the package-internal types below. Each accepted join has
 // one non-generic `socket.Worker`. The runtime runs it in the process for that

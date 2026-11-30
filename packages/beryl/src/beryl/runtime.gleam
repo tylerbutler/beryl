@@ -75,8 +75,7 @@ pub type Config {
     presence: Option(presence.Presence),
     /// How long a socket may wait for a presence mutation to be
     /// acknowledged before the runtime gives up on it, logs, and resumes
-    /// the rest of its effects. Bounds the suspension the same way the
-    /// previous blocking `process.call` bounded the actor turn.
+    /// the rest of its effects. Limits how long the socket stays suspended.
     presence_op_timeout_ms: Int,
     router_queue_limits: overload.Limits,
     socket_queue_limits: overload.Limits,
@@ -391,7 +390,7 @@ type WorkerObserver {
 /// A socket parked on one asynchronous operation.
 /// A parked socket's wait, reified so the actor keeps taking turns.
 ///
-/// This cannot be a bounded synchronous receive inside the turn (evaluated
+/// This cannot be a time-limited synchronous receive inside the turn (evaluated
 /// in #344). Two constraints require the reified form:
 ///
 /// - A parked socket actor must still answer `FinalizeForStop`, so
@@ -786,7 +785,7 @@ pub type SocketSpawn(message) {
   )
 }
 
-/// The socket actor's control subject and bounded data ingress.
+/// The socket actor's control subject and capacity-limited data ingress.
 pub type Inbox(message) {
   Inbox(
     subject: Subject(Message(message)),
@@ -3070,7 +3069,7 @@ fn handle_check_heartbeats(
 ) -> State(model, message) {
   let state =
     list.fold(dict.keys(state.sockets), state, fn(state, socket_id) {
-      // Presence waits retain the host's bounded deferral before eviction.
+      // Presence waits retain the host's time-limited deferral before eviction.
       use <- bool.guard(
         when: dict.has_key(state.suspended, socket_id),
         return: state,
@@ -4042,7 +4041,7 @@ fn execute_step(
       Continue(state, [])
     }
     StepRestoreWorkerWait(suspension) -> {
-      // A report may itself wait for presence. Replay bounded lifecycle
+      // A report may itself wait for presence. Replay the capped lifecycle
       // notifications accumulated during that wait, including its timeout.
       dict.get(state.queued, socket_id)
       |> result.unwrap([])
@@ -7522,7 +7521,7 @@ type WorkerLink {
 ///
 /// The supervisor child template contains `open`, the socket actor subject,
 /// and the telemetry flag. `spawn` contains data for one join. If `join`
-/// panics, the worker start returns a bounded error description. The socket
+/// panics, the worker start returns a length-limited error description. The socket
 /// actor converts that error to a rejection.
 fn start_worker(
   open: fn(WorkerContext) -> WorkerOutcome,
@@ -8282,7 +8281,7 @@ fn execute_accepted_worker_join(
           Ok(socket.Next(socket.model, [socket.RejectJoin(reference, reason)])),
         )
         // A panicking `join` failed the start with the crash boundary's
-        // bounded description; the other failures are described here.
+        // length-limited description; the other failures are described here.
         Error(actor.InitFailed(crash)) -> #(state, Error(crash))
         Error(actor.InitTimeout) -> #(
           state,
@@ -8756,7 +8755,7 @@ fn handle_source_down(
 ///
 /// Usually, the socket waits asynchronously for the worker to terminate.
 ///
-/// During shutdown, the socket cannot resume another turn. It uses a bounded
+/// During shutdown, the socket cannot resume another turn. It uses a time-limited
 /// synchronous receive on a reply subject that the worker answers directly.
 fn close_worker_topic(
   state: State(model, message),

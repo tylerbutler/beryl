@@ -1630,7 +1630,7 @@ pub fn stale_ack_during_newer_pending_op_does_not_corrupt_it_test() -> Nil {
 }
 
 /// The same-key version of the race above, which the `(session, topic,
-/// key)` shape of the CRDT's removal primitive makes the dangerous one.
+/// key)` signature of the CRDT's removal primitive makes the dangerous one.
 ///
 /// A track on `room:a`/`user:s1` times out while the presence actor is
 /// blocked, so the runtime never learns its ref. The very same socket then

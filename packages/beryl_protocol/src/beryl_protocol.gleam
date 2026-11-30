@@ -284,7 +284,7 @@ pub fn config() -> Config {
 }
 
 /// Set finite limits. Pending operations include joins and deferred replies;
-/// cleanup barriers are bounded separately by the channel limit.
+/// the channel limit caps cleanup barriers separately.
 ///
 /// Topic and event byte limits must be 0..9_007_199_254_740_991. Channel and
 /// pending-operation limits must be 1..9_007_199_254_740_991. The heartbeat
@@ -1359,7 +1359,7 @@ type ExportedState {
   )
 }
 
-/// Export bounded version-1 JSON, without callbacks, application payloads or
+/// Export size-limited version-1 JSON, without callbacks, application payloads or
 /// clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
 /// string in the host attachment envelope.
 pub fn export(state: State, now_ms: Int) -> Result(String, Error) {

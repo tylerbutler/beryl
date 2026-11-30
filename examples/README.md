@@ -23,7 +23,7 @@ the tree from release.
 - [Lustre presence](./lustre_presence/README.md): signed browser sessions and a
   nested Lustre/JavaScript client.
 - [Portable channels](./portable_channels/README.md): a Cloudflare Durable
-  Object host for bounded protocol transitions and Roost framing.
+  Object host for pure protocol transitions and Roost framing.
 - [Showcase](./showcase/README.md): sibling demo composition behind one server;
   its document HTTP route remains disabled.
 

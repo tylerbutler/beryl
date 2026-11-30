@@ -25,7 +25,7 @@ Pluggable wire codec for beryl.
  outbound frames using the configured callbacks. Codec authors can exercise
  those callbacks directly with the public `apply_*` functions.
 
- All codecs must normalise inbound traffic to the `Inbound` shape so
+ All codecs must normalise inbound traffic to the `Inbound` type so
  the runtime can stay framing-agnostic.
 
  Outbound encoders return `Result(Frame, EncodeError)`. On failure the

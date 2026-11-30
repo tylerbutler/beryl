@@ -59,7 +59,7 @@ frames, or select a compatible client.
 | Broadcast, excluding sender | `socket.BroadcastFrom(topic, event, payload)` inside `update`, or `beryl.broadcast_from(sockets, socket_id, topic, event, payload)` outside it | Excludes one socket ID; preserved across PubSub nodes |
 | Send a typed server-side message to one socket | `socket.notify(sender, message)` | Store `ConnectInfo.self` from `init`; delivered later as `socket.Info(message)` |
 | Send a typed server-side message to one joined channel | `channel.notify(sender, message)` | Store `JoinContext.self` from `join`; delivered to `on_info` for that join |
-| Broadcast presence diff | `beryl.broadcast_presence_diff(sockets, topic, diff)` | Phoenix-shaped `presence_diff`; `Cluster` diffs reach every node, `LocalNode` diffs stay on the node that observed them |
+| Broadcast presence diff | `beryl.broadcast_presence_diff(sockets, topic, diff)` | `presence_diff` in Phoenix format; `Cluster` diffs reach every node, `LocalNode` diffs stay on the node that observed them |
 
 The functions you call from outside `update` (`beryl.broadcast`,
 `beryl.broadcast_from`, `beryl.broadcast_presence_diff`, `socket.notify`, and
@@ -151,7 +151,7 @@ object meta:
 ```
 
 `channel.with_presence` sends the initial roster as a `presence_state` event.
-Its payload has the same shape as one side of a diff.
+Its payload has the same structure as one side of a diff.
 
 ---
 

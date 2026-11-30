@@ -119,7 +119,7 @@ import gleam/result
 
 /// Logging verbosity for beryl's internal loggers.
 ///
-/// The variants carry a `Level` suffix so `ErrorLevel` does not shadow the
+/// The variants have a `Level` suffix so `ErrorLevel` does not shadow the
 /// prelude's `Result` `Error` constructor when imported unqualified.
 pub type LogLevel {
   DebugLevel
@@ -143,12 +143,12 @@ pub type LogLevel {
 /// error. Diagnostic string fields are limited to 256 UTF-8 bytes, including
 /// a trailing `...` when truncated. Control characters become `?`.
 /// Explicitly enabled frame previews have their own grapheme-length limit.
-/// Callback crash descriptions retain their separate bounded crash format.
+/// Callback crash descriptions keep their separate length-limited format.
 pub opaque type LoggingConfig {
   LoggingConfig(
     /// Minimum level emitted by beryl's namespaced loggers.
     level: LogLevel,
-    /// Whether debug diagnostics may include bounded payload/frame previews.
+    /// Whether debug diagnostics may include length-limited payload/frame previews.
     include_payloads: Bool,
     /// Maximum number of grapheme clusters included in payload previews.
     payload_preview_bytes: Int,
@@ -240,7 +240,7 @@ pub opaque type Config {
 /// Build a logging configuration.
 ///
 /// Payloads are excluded by default to avoid accidental sensitive-data
-/// exposure. Use `with_payload_preview_graphemes` to adjust the bounded preview
+/// exposure. Use `with_payload_preview_graphemes` to adjust the preview
 /// size when payload previews are enabled.
 ///
 /// With `include_payloads: True`, debug text-frame decode failures include a

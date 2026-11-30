@@ -6,7 +6,7 @@ description: Add beryl processes to an OTP supervisor and understand restart and
 beryl has no unsupervised mode. `beryl.child_spec` returns a stable `Sockets`
 handle and a child specification. Add the specification to your application's
 OTP supervisor. The specification contains your `init` and `update` functions.
-`channel.child_spec` returns the same handle and specification shape. It first
+`channel.child_spec` returns the same handle and child specification types. It first
 converts the handler table to a core `init` and `update` pair.
 
 ## Construct once and reuse
@@ -117,7 +117,7 @@ from many sockets. Router ingress and fan-out are also shared work.
 
 Process isolation does not bound queues or guarantee latency for healthy
 clients. See [Queue limits and overload](/architecture/runtime/#queue-limits-and-overload)
-for the supported controls and the boundaries that remain unbounded.
+for the supported controls and what they do not limit.
 
 ## Supervise presence and groups
 

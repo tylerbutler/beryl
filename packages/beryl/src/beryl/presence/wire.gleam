@@ -32,7 +32,7 @@ pub fn encode_diff(diff: Diff, topic: String) -> json.Json {
 /// `presence_state` payload.
 ///
 /// The resulting JSON is a map indexed by presence key. Each value contains
-/// the tracked metadata under `metas`. This is the same shape as one side of
+/// the tracked metadata under `metas`. This is the same structure as one side of
 /// a `presence_diff`:
 ///
 /// ```json

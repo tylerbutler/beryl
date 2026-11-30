@@ -51,7 +51,7 @@ module depends on `gleam_stdlib` and `gleam_json`, without BEAM process APIs.
   (`beryl_protocol.gleam:pending_join`, `beryl_protocol.gleam:join_wire_key`,
   `beryl_protocol.gleam:pending_cleanup`, `beryl_protocol.gleam:pending_count`,
   `beryl_protocol.gleam:reply_pending`, `beryl_protocol.gleam:reply_wire_key`).
-- `export` and `restore` serialize and validate bounded snapshots. `Error`,
+- `export` and `restore` serialize and validate size-limited snapshots. `Error`,
   `ValidationError`, and `describe_error` report failures
   (`beryl_protocol.gleam:export`, `beryl_protocol.gleam:restore`,
   `beryl_protocol.gleam:Error`, `beryl_protocol.gleam:ValidationError`,

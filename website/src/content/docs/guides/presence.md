@@ -372,8 +372,8 @@ the source call. If the callback calls `list`, `get_by_key`, or `count` for an
 affected topic, it reads the previous snapshot. Read the change from the
 `Diff` argument with `diff_topics`, `diff_joins`, and `diff_leaves`.
 
-Keep the callback bounded and non-blocking. Enqueue a small message to a
-bounded application-owned worker and return. Do not make network calls or
+Keep the callback short and non-blocking. Enqueue a small message to an
+application-owned worker with a queue limit and return. Do not make network calls or
 synchronously mutate the same presence actor. A slow callback delays snapshot
 publication, the source call reply or runtime mutation acknowledgement, and
 all later actor messages, including mutations for unrelated topics.
@@ -419,7 +419,7 @@ let config =
 Passing the full diff for each topic is safe: `broadcast_presence_diff`
 encodes only the named topic's entries.
 
-The payload matches Phoenix Presence's shape, with joins and leaves grouped by
+The payload matches Phoenix Presence's format, with joins and leaves grouped by
 presence key:
 
 ```json

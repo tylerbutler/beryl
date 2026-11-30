@@ -27,7 +27,7 @@ The [fixture module](./fixture.gleam) uses beryl's public wire API.
   and complete-frame byte counts. Binary fixtures use the same three
   payload lengths in client-push frames. [fixture.gleam:text]
   [fixture.gleam:binary]
-- Rejection inputs cover malformed JSON, incorrect shape, invalid topic
+- Rejection inputs cover malformed JSON, incorrect structure, invalid topic
   type, depth 65, truncated binary metadata, unsupported binary kind, and
   invalid UTF-8 topic. [fixture.gleam:rejected_text]
   [fixture.gleam:rejected_binary]

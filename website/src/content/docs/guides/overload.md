@@ -207,8 +207,8 @@ and arbitrary application models do not have a retained-heap byte guarantee.
 The limits cover supported local admission APIs. They do not bound raw
 PID/Subject sends, generic PubSub delivery before receipt, remote presence
 sync, transport buffering before frame receipt, application-owned publisher
-or bridge queues, or retained presence/group state. Keep callbacks, logging,
-and telemetry handlers bounded.
+or bridge queues, or retained presence/group state. Limit the work done in callbacks,
+logging, and telemetry handlers.
 
 OTP supervisor/bootstrap RPC mailboxes and arbitrary system traffic remain
 outside the ledger protocol. Do not infer a bound for an externally suspended

@@ -89,7 +89,7 @@ state. It does not receive `phx_reply`.
    handling a join rejects that join but keeps the socket open. Find the crash
    description in the logs and fix the panic.
 
-4. **Check the topic string.** Confirm that the prefix or shape matches the
+4. **Check the topic string.** Confirm that the prefix or pattern matches the
    exact client topic. `"room:" <> _` does not match `"rooms:lobby"`. For
    multiple segments, use `topic.extract_wildcards` with
    `topic.parse_pattern("document:*:*")`.
@@ -244,7 +244,7 @@ recent joins or leaves.
    `Error(server.ConnectRejected)` for an expired or malformed token.
 
 3. **Check how the join decodes its payload.** Log the join payload and
-   confirm its shape. The transport decodes the frame, but the payload is still
+   confirm its fields. The transport decodes the frame, but the payload is still
    `Dynamic` in `socket.Join` and in `JoinContext`. Run your decoder on it.
 
 ---

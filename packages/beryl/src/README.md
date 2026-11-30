@@ -102,7 +102,7 @@ integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS owner
   (`beryl_pubsub_supervisor.erl:start_scope`, `beryl_pubsub_ffi.erl:try_pg_join`,
   `beryl_pubsub_ffi.erl:publish_readiness`).
 - Telemetry FFI emits events and reads mailbox length; error FFI only formats
-  bounded diagnostic text (`beryl_telemetry_ffi.erl:execute`,
+  length-limited diagnostic text (`beryl_telemetry_ffi.erl:execute`,
   `beryl_telemetry_ffi.erl:mailbox_length`,
   `beryl_error_ffi.erl:describe_operation_failure`).
 - `beryl_heirloom` creates/mutates/deletes ETS tables, configures heirs, transfers

@@ -212,7 +212,7 @@ Try to acquire a configured connection slot for a transport.
  This low-level function accepts the supplied key without validating it.
  Return `Error(Nil)` when the configured per-IP or
  per-system limit on this node is already reached, its per-IP rate is
- exhausted, or bounded pending admission fails. The pending queue includes
+ exhausted, or pending admission fails its limit. The pending queue includes
  reserved cancellation work; configure it with
  `beryl.with_connection_queue_limits`. The call waits at most 100 ms after
  publication. Full or oversized requests fail without entering the mailbox.

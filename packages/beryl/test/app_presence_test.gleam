@@ -26,7 +26,7 @@ pub fn main() -> Nil {
 }
 
 /// Encode presence entries as `{session_id: meta}` — the examples'
-/// `presence_list` shape.
+/// `presence_list` format.
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
   json.object(list.map(entries, fn(entry) { #(entry.session_id, entry.meta) }))
 }

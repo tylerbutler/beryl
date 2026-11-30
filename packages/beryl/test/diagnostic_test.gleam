@@ -1,4 +1,4 @@
-//// The rescue boundary returns typed results and copied, bounded UTF-8 text.
+//// The rescue boundary returns typed results and copied, length-limited UTF-8 text.
 
 import beryl/internal
 import gleam/bit_array
@@ -87,7 +87,7 @@ pub fn rescue_reserves_call_site_budget_for_large_reasons_test() -> Nil {
   )
 }
 
-/// Four-byte Unicode source text remains valid and bounded.
+/// Four-byte Unicode source text remains valid and length-limited.
 pub fn rescue_bounds_unicode_source_locations_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_with_stack("long_location") })

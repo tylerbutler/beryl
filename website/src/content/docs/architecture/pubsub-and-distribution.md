@@ -44,7 +44,7 @@ flowchart LR
 
 `pg` delivers each broadcast as a five-element tuple: the scope atom, then the
 four `Message(payload)` fields `topic`, `event`, `payload`, and `from`. This
-tuple is a fixed format between nodes. If your payload type changes shape,
+tuple is a fixed format between nodes. If your payload type changes,
 version it yourself, because nodes exchange payloads as native terms.
 
 The `from` field records where the message came from:

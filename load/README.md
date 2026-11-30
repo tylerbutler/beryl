@@ -273,8 +273,8 @@ and `guardrail:forbidden` rejects joins.
 ## Metrics
 
 Every custom metric carries client tags including `transport`; scenario
-clients also add `scenario_operation`. Error and presence metrics add bounded
-operation-specific tags.
+clients also add `scenario_operation`. Error and presence metrics add
+low-cardinality operation-specific tags.
 
 | Type | Metrics |
 |---|---|

@@ -51,7 +51,7 @@ import { Aside } from '@astrojs/starlight/components';
   .beryl-path li:first-child {
     border-top: none;
   }
-  /* Real ordered sequence, so the leading numeral carries information. */
+  /* Real ordered sequence, so the leading numeral means something. */
   .beryl-path li::before {
     content: counter(step, decimal-leading-zero);
     position: absolute;
