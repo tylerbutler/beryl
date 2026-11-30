@@ -199,8 +199,7 @@ explains:
 
 - The Erlang distribution **trust boundary** and what a compromised peer can
   do.
-- Distribution security: EPMD and port firewall rules, TLS distribution, a
-  protected cookie, and closed cluster membership.
+- The client controls beryl provides and the settings for each.
 - Why beryl trusts internal PubSub and presence messages but validates and
   rate-limits client WebSocket messages.
 - Which functions create atoms. Call them at startup with fixed values, never

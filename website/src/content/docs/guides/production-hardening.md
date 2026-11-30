@@ -274,7 +274,7 @@ rotating source addresses.
 
 <a id="erlang-cluster-security-boundary"></a>
 
-## Secure the Erlang cluster
+## Trust between cluster nodes
 
 beryl PubSub and presence replication use Erlang distribution, and beryl
 trusts every connected peer. A peer can run arbitrary code on connected nodes,
@@ -283,20 +283,11 @@ so channel authorization and WebSocket controls do not protect against it.
 | Source | Trust level | Protected by |
 |---|---|---|
 | WebSocket clients | Untrusted | `with_on_connect` authentication, join authorization, and the client controls on this page |
-| Erlang distribution peers | Fully trusted | Network isolation and mutually verified TLS distribution |
+| Erlang distribution peers | Fully trusted | Your deployment; beryl has no setting for it |
 
-Before you enable distribution, even on a single node and in development and
-staging:
-
-- Allow EPMD and the distribution ports only from other cluster nodes.
-- Use TLS distribution with mutual certificate verification.
-- Generate a long random Erlang cookie and store it as a secret. The cookie
-  prevents accidental connections between clusters; it does not secure
-  distribution.
-- Connect only nodes you control.
-
-[SECURITY.md](https://github.com/tylerbutler/beryl/blob/main/SECURITY.md#erlang-distribution-hardening)
-explains the trust boundary and gives the steps for each control.
+Keeping untrusted nodes out of the cluster is your deployment's
+responsibility. [SECURITY.md](https://github.com/tylerbutler/beryl/blob/main/SECURITY.md#trust-boundary)
+describes what a hostile peer can do through beryl.
 
 ## Runtime capacity
 

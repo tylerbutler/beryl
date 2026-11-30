@@ -1,7 +1,7 @@
 # Security
 
-This document describes beryl's security model and the deployment hardening it
-assumes. beryl checks everything that WebSocket clients send, and it trusts
+This document describes what beryl trusts, what it checks, and the settings it
+provides. beryl checks everything that WebSocket clients send, and it trusts
 every Erlang distribution peer. Read the [trust boundary](#trust-boundary)
 before you enable Erlang distribution.
 
@@ -12,8 +12,8 @@ before you enable Erlang distribution.
 
 ## Supported versions
 
-Before 1.0, only the latest minor release gets security fixes. Upgrade to the
-latest release to receive them.
+Only the latest minor release gets security fixes. Upgrade to the latest
+release to receive them.
 
 ## Reporting a vulnerability
 
@@ -52,91 +52,44 @@ cluster. Through beryl alone, such a peer can also:
 - Cause unbounded fan-out work by broadcasting to high-cardinality topics.
 - Reach any code path that assumes its input came from a trusted node.
 
-beryl has no defense against this. The security boundary is the edge of your
-Erlang cluster, and keeping untrusted nodes out is a deployment task. See
-[Erlang distribution hardening](#erlang-distribution-hardening).
+None of beryl's client controls apply to distribution peers, and beryl has no
+setting that secures distribution. Keeping untrusted nodes out of the cluster
+is your deployment's responsibility; Erlang describes its
+[distribution security model](https://www.erlang.org/doc/system/distributed.html#security).
 
-## Client and cluster traffic
+## Client controls
 
-beryl's client controls do not apply to messages between nodes:
+beryl treats every WebSocket client as untrusted. It always drops reserved
+`phx_*` events, messages to reserved `beryl:*` topics, and messages with a
+stale `join_ref`, and clients cannot send events to topics they have not
+joined.
 
-| | WebSocket clients | Erlang distribution peers |
-|---|---|---|
-| Source | A browser or device connected through the WebSocket transport | A peer BEAM node in your cluster |
-| Trust | **Untrusted**: treat as adversarial input | **Fully trusted**: handled as internal input |
-| Checks | Origin checks; `with_on_connect` authentication; join authorization in a channel's `join` callback or the `Join` arm of a raw `update`; frame-size and topic and event length limits; reserved `phx_*` event and `beryl:*` topic filtering; frame, message, join, channel, and topic rate limits; connection limits | PubSub scope tag and message shape only. Payloads and presence data are not validated |
-| Enforced by | The Mist or Ewe transport and the runtime. See the [production hardening guide](https://beryl.tylerbutler.com/guides/production-hardening/) | Network isolation and mutually verified TLS distribution |
+These settings control the rest. `server.` settings belong to
+`beryl/transport/server.TransportConfig`; the others belong to `beryl.Config`.
 
-## Erlang distribution hardening
+| Control | Settings |
+|---|---|
+| Origin checks | Same authority by default; `server.with_allowed_origins`, or `server.with_allow_all_origins` to turn them off |
+| Authentication before the upgrade | `server.with_on_connect` |
+| Topic authorization | A channel's `join` callback, or the `Join` arm of a raw `update` |
+| Frame, topic, and event size | `with_max_inbound_frame_bytes`, `with_max_topic_length`, `with_max_event_length` |
+| Joined topics per socket | `with_max_joined_topics_per_socket` |
+| Rate limits | `with_frame_rate`, `with_message_rate`, `with_join_rate`, `with_channel_rate`, `with_channel_rate_max_keys_per_socket`, `with_topic_rate` |
+| Connection limits | `with_max_connections`, `with_max_connections_per_ip`, `with_connection_rate_per_ip`, and `server.with_client_ip_extractor` to choose the client address |
+| Idle sockets | `with_heartbeat` |
+| Outbound buffering | `server.with_outbound_limits` |
+| Queue and callback budgets | `with_router_queue_limits`, `with_connection_queue_limits`, `with_socket_queue_limits`, `with_worker_queue_limits`, `with_effect_limits` |
 
-Apply these controls before you enable Erlang distribution, even on a single
-node, and in development and staging as well as production. They apply to any
-BEAM application with distribution enabled, whether or not it runs beryl.
+The [production hardening guide](https://beryl.tylerbutler.com/guides/production-hardening/)
+gives the defaults and how to choose values.
 
-### Restrict EPMD and distribution ports
-
-Erlang distribution is reachable through the **EPMD** port mapper (TCP 4369 by
-default) and a range of per-node distribution ports.
-
-- Allow EPMD and the distribution ports **only** from other cluster nodes,
-  never from the public internet or general workload networks.
-- Do not run the cluster on a shared network segment where untrusted hosts can
-  reach EPMD.
-- Pin the distribution port so firewall rules and security groups can stay
-  narrow:
-
-  ```shell
-  # vm.args
-  -kernel inet_dist_listen_min 9100
-  -kernel inet_dist_listen_max 9100
-  ```
-
-  Then allow 4369 and 9100 only between cluster nodes.
-
-### Use mutually verified TLS distribution
-
-Plain Erlang distribution traffic is unencrypted, and its handshake is not
-cryptographically secure. Use **TLS distribution** (`inet_tls_dist`) with
-mutual certificate verification, including on private networks. It
-authenticates peers and protects inter-node traffic from eavesdropping and
-tampering. See the Erlang/OTP guide
-[Using TLS for Erlang Distribution](https://www.erlang.org/doc/apps/ssl/ssl_distribution.html).
-
-### Treat the Erlang cookie as a secret, not a security control
-
-Nodes compare a shared **Erlang cookie** when they connect. Erlang
-[uses the cookie](https://www.erlang.org/doc/system/distributed.html#security)
-to prevent accidental connections between clusters, not to authenticate peers
-against an adversary. With plain distribution, any node that knows the cookie
-and can reach a distribution port joins the cluster. A strong cookie still
-prevents accidental matches and makes offline guessing harder.
-
-- Generate a long random cookie, for example with `openssl rand -base64 48`.
-- Never ship an auto-generated `~/.erlang.cookie`, and never commit a cookie
-  to source control.
-- Store it as a secret: a secrets manager, an orchestrator secret, or a file
-  with `0400` permissions owned by the runtime user. Keep it out of image
-  layers, environment dumps, and logs.
-- Rotate it if it may have been exposed.
-
-### Keep cluster membership closed
-
-- Run beryl in a dedicated cluster whose membership you control, and do not
-  connect nodes you do not trust.
-- Prefer static topologies or a vetted cluster-formation mechanism to open
-  auto-discovery that could admit an unexpected node.
-
-## Limit frame size at an edge proxy
+### Frame size and transport memory
 
 beryl checks `with_max_inbound_frame_bytes` only after the transport has
 assembled a frame, so the limit does not bound transport memory. One
 connection can exhaust node memory with a large frame sent slowly or with many
-fragments.
-
-In production, put an edge proxy or load balancer in front of beryl. Set a
-WebSocket frame or message size limit at or below
-`with_max_inbound_frame_bytes`, and a matching size limit for the upgrade
-request. See
+fragments. Limit WebSocket frame size and upgrade request size before traffic
+reaches beryl, at or below `with_max_inbound_frame_bytes`. See
 [Limit frame size at an edge proxy](https://beryl.tylerbutler.com/guides/production-hardening/#limit-frame-size-at-an-edge-proxy).
 
 ## Atom table limits
@@ -161,6 +114,6 @@ These functions create atoms:
 ## Logs
 
 Debug logs omit payload and frame previews unless you turn them on with
-`include_payloads`. Previews can record user data, so turn them on only where
-the logs cannot expose secrets. See
+`include_payloads` in `beryl.logging_config`. Previews can record user data,
+so turn them on only where the logs cannot expose secrets. See
 [Payload previews](https://beryl.tylerbutler.com/guides/observability/#payload-previews).
