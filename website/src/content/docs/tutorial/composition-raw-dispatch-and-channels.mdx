@@ -5,7 +5,7 @@ description: Move from one socket-wide update function to channel handlers that 
 
 import TopicCompositionDemo from '../../../components/TopicCompositionDemo.astro';
 
-The poll works the same in this chapter as in step 3. What changes is the
+The poll works the same in this chapter as in chapter 3. What changes is the
 code. This chapter rewrites the poll with `beryl/channel` and adds a second
 topic called `guide`. The guide channel sends each browser one tip when it
 joins. It has no other job. It exists to show two handlers with different
@@ -77,7 +77,7 @@ returns the same two values: a `beryl.Sockets` handle and a child specification
 for your supervisor.
 
 The channel version has no stage. Its poll handler always schedules the timer
-and accepts `close_poll`, like step 3's `Timed` stage.
+and accepts `close_poll`, like the `Timed` stage from chapter 3.
 
 You give it a list of handlers. The example has two:
 

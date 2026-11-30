@@ -112,8 +112,9 @@ The example has a small timer actor:
 The timer actor runs the callback after the delay. The socket actor does not
 wait 60 seconds. It stays free to handle other work.
 
-Each checkpoint passes a stage to `raw.update`. Step 1 passes `raw.ReadOnly`,
-step 2 passes `raw.Voting`, and step 3 passes `raw.Timed`. The `Timed` stage
+Each checkpoint module passes a stage to `raw.update`. `step_01` passes
+`raw.ReadOnly`, `step_02` passes `raw.Voting`, and `step_03` passes
+`raw.Timed`. The `Timed` stage
 turns on the timer and the `close_poll` command. In that stage, the join
 branch from chapter 2 also schedules a callback:
 
