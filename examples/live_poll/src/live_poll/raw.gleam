@@ -178,8 +178,8 @@ fn handle_command(
       case stage {
         ReadOnly -> socket.Next(model, socket.discard_reply(reply))
         Voting | Timed ->
+          // #region vote-reply
           case store.vote(polls, room, choice) {
-            // #region vote-reply
             Ok(state) ->
               socket.Next(
                 model,
@@ -194,13 +194,14 @@ fn handle_command(
                     ),
                   ]),
               )
-            // #endregion vote-reply
+            // The poll has closed: send the voter an error reply.
             Error(error) ->
               socket.Next(
                 model,
                 socket.reply_error(reply, poll.error_to_json(error)),
               )
           }
+        // #endregion vote-reply
       }
     poll.Close ->
       case stage {

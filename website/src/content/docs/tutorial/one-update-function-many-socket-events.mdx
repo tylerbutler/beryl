@@ -5,6 +5,11 @@ description: Handle joins, messages, binary frames, closes, replies, and ordered
 
 import SharedPollDemo from '../../../components/SharedPollDemo.astro';
 
+This chapter makes the poll accept votes. A vote updates the room's shared
+totals, replies to the tab that voted, and sends the new totals to every other
+tab in the room. To get there, the update function has to handle everything a
+socket can send it.
+
 A WebSocket connection does more than carry app commands. A client joins
 topics. It sends text events and binary frames. It leaves, or it disconnects.
 It expects a reply to some of the frames it sent. Your server processes also
@@ -40,13 +45,22 @@ returns one of these:
 ```gleam file="examples/live_poll/src/live_poll/raw.gleam#reject-join"
 ```
 
-`poll.room_name` accepts a topic only when it has the form `poll:<room>` and the
-room is not empty and contains no colon. Both raw and typed handlers use this
-parser before they register a member or schedule a timer.
-The code never builds a reference from the topic string or from
-Phoenix wire fields.
+`poll.room_name` accepts a topic only when it has the form `poll:<room>` and
+the room is not empty and contains no colon. Any other topic gets
+`RejectJoin`. The join branch checks the topic before it touches the store.
+Chapter 4's channel handler uses the same check.
 
-This limit is part of the contract. A `JoinReference` holds a unique runtime token.
+Before it accepts the join, the branch calls `store.join(polls, room)`. The
+store records this socket as a member of the room. If the socket is the
+room's first member, the store also creates the room's poll with zero votes.
+Clients can make up any room name, so the store must also delete rooms. The
+[`Closed` branch](#handle-binary-data-closed-topics-and-unknown-messages)
+does that. `store.join` also returns a generation value, which chapter 3 uses
+for timers.
+
+The code passes back the reference that `Join` gave it. It never builds one
+from the topic string or from Phoenix wire fields. This limit is part of the
+contract. A `JoinReference` holds a unique runtime token.
 It is valid only for the one join that is waiting for an answer. Suppose a
 client joins a topic, then joins the same topic again. A late answer for the
 first join cannot accept the second one.
@@ -113,7 +127,10 @@ parameters. Only data from the wire is `Dynamic`.
 
 ## Effects run in list order
 
-The vote branch shows why an update returns a list:
+The vote branch sends the choice to the store with
+`store.vote(polls, room, choice)`. The store updates the room's shared poll
+and returns the new totals. If the poll has closed, the voter gets an error
+reply instead. The success case shows why an update returns a list:
 
 ```gleam file="examples/live_poll/src/live_poll/raw.gleam#vote-reply"
 ```
@@ -145,8 +162,7 @@ the paused socket runs its remaining effects in order.
 ## Handle binary data, closed topics, and unknown messages
 
 The example does not use binary frames. Its update function still matches
-every variant. The `Closed` branch also releases the shared poll after the last
-socket leaves the room:
+every variant. The `Closed` branch undoes the join's `store.join` call:
 
 ```gleam file="examples/live_poll/src/live_poll/raw.gleam#closed-branch"
 ```
@@ -154,9 +170,9 @@ socket leaves the room:
 `Closed` runs each time a topic ends, for any reason. The client can leave.
 The socket can disconnect. The server can kick the client. A heartbeat can
 time out. The server can shut down. In raw dispatch, this is where you remove
-per-topic state. The example's store counts the sockets in each room. When the
-count reaches zero, it deletes the room. Client-chosen room names do not pile
-up forever. In the `Closed` turn, the runtime drops pushes to the closing
+per-topic state. `store.leave` removes this socket from the room's members.
+When the last member leaves, the store deletes the room and its totals, so
+room names that clients make up do not pile up forever. In the `Closed` turn, the runtime drops pushes to the closing
 topic. Broadcasts still reach the other subscribers.
 
 The example ignores `Binary` on purpose. A codec with a binary decoder can
@@ -224,5 +240,9 @@ Open `http://localhost:8102` in two tabs. Join `demo` in both, then vote in
 one tab. The voting tab updates from its `ReplyOk`. The other tab updates
 from `BroadcastFrom`. Vote in each tab in turn and confirm both totals stay
 the same. **Close poll now** is not available in this checkpoint.
+
+Next, change one tab's room to `team-a` and select **Join poll**. That tab
+leaves `demo` and shows a new poll with zero votes. The `demo` tab keeps its
+totals. Switch the tab back to `demo`, and it shows the `demo` totals again.
 
 Next: [Typed messages from your Gleam system](/tutorial/typed-messages-from-your-gleam-system/).
