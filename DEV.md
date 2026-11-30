@@ -522,6 +522,8 @@ One-time steps to perform in the same PR that tags `v1.0.0`:
 - Remove (or rewrite) the "beryl is not yet 1.0" callout.
   - The READMEs use identical wording, so one find-and-replace covers them:
     `README.md` and each `packages/*/README.md`.
+  - `SECURITY.md` uses the same wording except for its last sentence. Also
+    update its "Supported versions" section.
   - The website uses a shorter "Stability" note with a link to the stability
     policy in `website/src/content/docs/`: `index.mdx`, `installation.mdx`,
     and `reference/index.md`. The policy section itself is

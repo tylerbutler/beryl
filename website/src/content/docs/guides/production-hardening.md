@@ -268,79 +268,35 @@ rotating source addresses.
   unexpected origins are rejected before the WebSocket handshake.
 - `with_on_connect` authenticates the connection once, before upgrade. Reject
   unauthenticated clients with a 403 rather than at join time.
-- Authorize each topic in your update's `Join` arm; clients cannot
-  send events to topics they have not joined.
+- Authorize each topic in the channel's `join` callback, or in the `Join` arm
+  of a raw `update`. Clients cannot send events to topics they have not
+  joined.
 
 <a id="erlang-cluster-security-boundary"></a>
 
 ## Secure the Erlang cluster
 
-Before enabling Erlang distribution, restrict its ports to trusted hosts and
-configure mutually verified TLS. Apply these controls even to a single node,
-in development and staging as well as production, whether or not it runs beryl.
-
-beryl PubSub and presence replication use Erlang distribution. Trust every
-connected peer. Erlang peers can run arbitrary code on connected nodes. A
-hostile peer can compromise the full cluster. Topic access, broadcasts,
-internal traffic, and presence state are only part of that access. Channel
-authorization and WebSocket controls do not apply to distribution messages.
-They protect only WebSocket clients.
-
-### Trust for client and cluster traffic
+beryl PubSub and presence replication use Erlang distribution, and beryl
+trusts every connected peer. A peer can run arbitrary code on connected nodes,
+so channel authorization and WebSocket controls do not protect against it.
 
 | Source | Trust level | Protected by |
 |---|---|---|
-| WebSocket clients | Untrusted | `with_on_connect` authentication, `Join` authorization, and `Message` handling in `update` |
-| Erlang distribution peers | Fully trusted | Network isolation + mutually verified TLS distribution (cookies prevent accidental cross-cluster connections only) |
+| WebSocket clients | Untrusted | `with_on_connect` authentication, join authorization, and the client controls on this page |
+| Erlang distribution peers | Fully trusted | Network isolation and mutually verified TLS distribution |
 
-### The Erlang cookie does not secure distribution
+Before you enable distribution, even on a single node and in development and
+staging:
 
-Set a long, randomly generated cookie in `vm.args` or the
-`RELEASE_COOKIE` environment variable. Erlang
-[uses the cookie to distinguish clusters](https://www.erlang.org/doc/system/distributed.html#security)
-and prevent accidental cross-cluster connections; its handshake is not
-cryptographically secure authentication against an adversary. A strong cookie
-prevents accidental matches and makes offline guessing harder, but it must
-never be the security control. Keep distribution ports isolated and use
-mutually verified TLS distribution.
+- Allow EPMD and the distribution ports only from other cluster nodes.
+- Use TLS distribution with mutual certificate verification.
+- Generate a long random Erlang cookie and store it as a secret. The cookie
+  prevents accidental connections between clusters; it does not secure
+  distribution.
+- Connect only nodes you control.
 
-Generate a strong cookie with, for example:
-
-```shell
-openssl rand -base64 48
-```
-
-### Use mutually verified TLS distribution
-
-Use TLS distribution with mutual certificate verification when enabling
-distribution, including on private networks. See the
-[Erlang TLS Distribution guide](https://www.erlang.org/doc/apps/ssl/ssl_distribution.html)
-for setup instructions.
-
-### Restrict EPMD and distribution ports
-
-The EPMD port (default 4369) and the Erlang distribution listen range must
-not be reachable from untrusted networks. Use firewall rules or security
-groups to allow only cluster-internal traffic. You can fix the distribution
-port to a known value for simpler rules:
-
-```shell
-# vm.args
--kernel inet_dist_listen_min 9100
--kernel inet_dist_listen_max 9100
-```
-
-Or set `ERL_DIST_PORT` when using Elixir/Mix releases. Restrict both 4369
-and your chosen distribution port at the network layer.
-
-### Keep untrusted nodes outside the cluster
-
-Adding a node to a cluster lets it run arbitrary code on connected nodes. It
-can also access all `pg` groups and presence state. Do not connect beryl to
-nodes you do not trust.
-
-See [SECURITY.md](https://github.com/tylerbutler/beryl/blob/main/SECURITY.md)
-for the full distribution security reference.
+[SECURITY.md](https://github.com/tylerbutler/beryl/blob/main/SECURITY.md#erlang-distribution-hardening)
+explains the trust boundary and gives the steps for each control.
 
 ## Runtime capacity
 

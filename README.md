@@ -197,14 +197,14 @@ traffic and presence state.
 Read **[SECURITY.md](SECURITY.md)** before you run beryl in production. It
 explains:
 
-- The Erlang distribution **trust boundary** and the effect of a compromised
-  peer.
-- Distribution security: a strong protected cookie, TLS distribution,
-  EPMD and port firewall rules, and closed cluster membership.
+- The Erlang distribution **trust boundary** and what a compromised peer can
+  do.
+- Distribution security: EPMD and port firewall rules, TLS distribution, a
+  protected cookie, and closed cluster membership.
 - Why beryl trusts internal PubSub and presence messages but validates and
   rate-limits client WebSocket messages.
-- The atom-table limit for `pubsub.config_with_scope`. Do not pass values from
-  users to this function.
+- Which functions create atoms. Call them at startup with fixed values, never
+  with values from users or requests.
 
 ### Required: an edge proxy frame-size limit
 
