@@ -3,6 +3,10 @@ title: Supervising beryl
 description: Start beryl under an OTP supervisor and control restarts, shutdown, and process ownership.
 ---
 
+This chapter adds no new code. It explains how the chapter 5 checkpoint
+starts beryl under a supervisor, what restarts after a crash, and where the
+poll's store and timer fit.
+
 `beryl.child_spec` does not start anything. It returns two values. The first is
 a `beryl.Sockets` handle. The second is a child specification. A child
 specification tells an OTP supervisor how to start and restart a process. Your
@@ -90,7 +94,7 @@ channel router built from your handlers. The new router runs the same code.
 The new router does not get the old state back. A restart discards:
 
 - connected socket records and their models;
-- channel instances and their private state;
+- channels and their private state;
 - joined topics, pending joins, and reply references;
 - local subscriber maps and heartbeat timestamps.
 
@@ -100,9 +104,13 @@ WebSockets. Clients must reconnect and join again. The new router then gets
 fresh socket actors, models, and channel state. Phoenix clients already know
 how to reconnect and rejoin.
 
-If state must survive a restart, keep it outside the beryl runtime. The live
-poll keeps room totals in `store.Store`, an actor your application owns. A
-database or another supervised process works the same way.
+If state must survive a restart, keep it outside the beryl runtime, and do not
+tie it to who is connected. The live poll's `store.Store` runs outside beryl,
+but it deletes each room when its last member leaves, so a router restart
+resets every poll.
+[Chapter 5](/tutorial/where-the-analogy-ends/#a-restart-restores-the-service-not-socket-state)
+explains why. A database, or a store that keeps rooms after their members
+leave, keeps the totals.
 
 ## Calls can fail while the router restarts
 
@@ -179,20 +187,42 @@ handle, the system already stopped, or the call happened during a restart
 window. `StopTimeout` means the router did not confirm the drain, or the
 subtree did not end before the deadline.
 
-beryl does not stop processes your application owns. The poll store, the timer,
-the presence actor, and the group actor all belong to the process or supervisor
-that started them. When your root supervisor shuts down, it stops beryl with the
-rest of the tree.
+beryl does not stop processes your application owns. In the live poll, the
+store and the timer belong to `main`, which started them. In your own app, a
+presence or group actor belongs to whatever started it in the same way. When
+your root supervisor shuts down, it stops beryl with the rest of the tree.
+
+## The example's own actors are not supervised
+
+The live poll starts its store and timer from `main` with `actor.start`, which
+links each actor to `main`. Neither has a supervisor. If either one crashes,
+the link stops `main`, and the whole program exits.
+
+Supervising them takes more than adding them to a supervisor. `store.Store`
+wraps a `Subject`, and a `Subject` belongs to one process. A restarted store is
+a new process, so the handlers would still hold the old, dead `Subject`.
+`beryl.Sockets` avoids this by holding registered names, as
+[the restart section](#the-handle-survives-a-restart-socket-state-does-not)
+described. To supervise the store, do the same: create a name with
+`process.new_name`, start the actor with `actor.named`, and give the handlers
+`process.named_subject(name)`. A restarted store still starts empty, so its
+totals reset.
 
 ## Start processes before the WebSocket listener
 
 Start things in this order:
 
-1. Build beryl's handle and child specification.
-2. Start your domain actors from a long-lived application process, or under
+1. Start your domain actors from a long-lived application process, or under
    their own supervisor.
+2. Build beryl's handle and child specification.
 3. Add beryl's specification to your application supervisor and start it.
 4. Start the HTTP/WebSocket listener with the running `Sockets` handle.
+
+The live poll follows this order. `step_05` starts the store and timer first,
+because `channel_handler.handlers(polls, clock, 60_000)` needs them. If a
+domain actor needs the `Sockets` handle instead, for example to broadcast,
+build the handle first. The handle is valid before the runtime starts, and
+calls through it return an error until then.
 
 For a deployed Ewe server, add `ewe.supervised` **after** beryl in a supervisor
 owned by an OTP application. OTP stops children in reverse order: Ewe closes
@@ -200,6 +230,10 @@ its WebSockets with code `1001` (going away) while beryl can still run channel
 callbacks. Starting Ewe from `main` alone does not give it this shutdown path.
 The [showcase deployment](https://github.com/tylerbutler/beryl/tree/main/examples/showcase#startup-and-shutdown)
 does this without starting the listeners of the demos it imports.
+
+The live poll takes the shortcut. `server.run` starts Ewe with `ewe.start`
+from the calling process, not under a supervisor. Use the showcase deployment
+as the model for a real server.
 
 ## Sources and further reading
 
@@ -216,6 +250,7 @@ cd examples/live_poll && gleam run -m live_poll/step_05
 
 The checkpoint creates the `Sockets` handle and specification, starts the
 supervision tree, and then starts Ewe on `http://localhost:8105`. Stop it with
-Ctrl-C to end the application process and its linked tree.
+Ctrl-C. That halts the BEAM at once and skips the graceful shutdown described
+above.
 
 Back to the [tutorial overview](/tutorial/).
