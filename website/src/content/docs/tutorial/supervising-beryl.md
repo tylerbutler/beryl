@@ -192,11 +192,29 @@ store and the timer belong to `main`, which started them. In your own app, a
 presence or group actor belongs to whatever started it in the same way. When
 your root supervisor shuts down, it stops beryl with the rest of the tree.
 
-## The example's own actors are not supervised
+## What the example leaves unsupervised
 
-The live poll starts its store and timer from `main` with `actor.start`, which
-links each actor to `main`. Neither has a supervisor. If either one crashes,
-the link stops `main`, and the whole program exits.
+The example supervises only beryl. `server.run` puts beryl's child
+specification under one root supervisor. Everything else is linked to `main`:
+
+- `main` starts the store and the timer with `actor.start`, which links each
+  actor to `main`.
+- `server.run` starts the Ewe listener with `ewe.start`, which also links it
+  to `main`.
+- The root supervisor is linked to `main` as well.
+
+So in the example, each kind of failure has this result:
+
+| Failure | Result |
+|---|---|
+| A callback crash | beryl closes the affected join, topic, or socket, as chapter 5 described. |
+| A router crash | beryl's supervisor restarts the router. Clients reconnect and rejoin, and every poll starts at zero. |
+| Repeated router crashes | beryl's subtree exits, and the root supervisor starts it again. If the root supervisor gives up too, the program exits. |
+| A store, timer, or Ewe listener crash | The link stops `main`, and the program exits. Every connection drops, the port closes, and nothing restarts the server. Run the checkpoint again. |
+| Ctrl-C | The BEAM halts at once and skips graceful shutdown. |
+
+This keeps the tutorial's startup code short. A deployed server should put
+these processes under supervision too.
 
 Supervising them takes more than adding them to a supervisor. `store.Store`
 wraps a `Subject`, and a `Subject` belongs to one process. A restarted store is
@@ -231,9 +249,9 @@ callbacks. Starting Ewe from `main` alone does not give it this shutdown path.
 The [showcase deployment](https://github.com/tylerbutler/beryl/tree/main/examples/showcase#startup-and-shutdown)
 does this without starting the listeners of the demos it imports.
 
-The live poll takes the shortcut. `server.run` starts Ewe with `ewe.start`
-from the calling process, not under a supervisor. Use the showcase deployment
-as the model for a real server.
+The live poll takes the shortcut and starts Ewe with `ewe.start`, as
+[the previous section](#what-the-example-leaves-unsupervised) described. Use
+the showcase deployment as the model for a real server.
 
 ## Sources and further reading
 
