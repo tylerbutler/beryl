@@ -3,6 +3,11 @@ title: Typed messages from your Gleam system
 description: Send typed server-side events from actors and timers into the socket update loop.
 ---
 
+This chapter makes the poll close. A poll now closes by itself 60 seconds
+after the first tab joins, and **Close poll now** lets a voter close it early.
+The timer needs something the earlier chapters did not have: an event that
+starts on the server, not in a browser.
+
 Client frames are not the only source of socket work. A database worker can
 finish. A timer can expire. An actor in your app can publish an event. beryl
 calls these server-side events. It routes them through a
@@ -23,9 +28,9 @@ opaque type, so callers cannot use the subject directly:
 
 The `Subject(Message)` is the address of the actor's mailbox.
 
-- `Join` and `Leave` track the processes that are members of a room. `Join`
-  replies with the poll's generation, an Erlang reference shared by its
-  members.
+- `Join` and `Leave` track which socket processes are members of a room.
+  `Join` replies with the poll's generation, which
+  [the timer section](#the-timer-stays-outside-the-runtime) explains.
 - `OwnerDown` removes a member whose process exits without calling `Leave`.
 - `Get`, `Vote`, `Close`, and `Expire` carry a `reply` subject. The caller
   waits for an answer on that subject.
@@ -107,10 +112,21 @@ The example has a small timer actor:
 The timer actor runs the callback after the delay. The socket actor does not
 wait 60 seconds. It stays free to handle other work.
 
-When a timed socket accepts a poll topic, it schedules a callback:
+Each checkpoint passes a stage to `raw.update`. Step 1 passes `raw.ReadOnly`,
+step 2 passes `raw.Voting`, and step 3 passes `raw.Timed`. The `Timed` stage
+turns on the timer and the `close_poll` command. In that stage, the join
+branch from chapter 2 also schedules a callback:
 
 ```gleam file="examples/live_poll/src/live_poll/raw.gleam#join-timer"
 ```
+
+The callback sends `ClosePoll(topic, generation)`, where `generation` is the
+value `store.join` returned. Each time the store creates a room, it gives the
+room's poll a new generation, an Erlang reference. Chapter 2 showed that the
+store deletes a room when its last member leaves. A later join with the same
+room name creates a new poll with a new generation. A timer set for the old
+poll can still fire, for example when a socket leaves the room and joins it
+again. Its generation no longer matches, so it cannot close the new poll.
 
 `step_03` sets `duration_ms` to `60_000`. After 60 seconds, the timer actor
 runs the callback. The callback calls `socket.notify`. beryl then calls the
@@ -124,11 +140,10 @@ error. This timer logs the rejection without retrying. See
 
 ## Keep shared poll state in the store actor
 
-The raw `Model` holds the sender and the set of joined topics. It does not hold
-vote counts. Both client events and timer events call the shared
-`store.Store`. The store compares the timer's generation and closes the poll
-in one actor turn. After the last member leaves, a new join creates a new
-generation. A timer from the previous poll cannot close that replacement.
+Client commands and timer events both go through the shared `store.Store`.
+The store handles one message at a time, so a vote and a timer's close for the
+same room cannot interleave. `store.expire` checks the timer's generation and
+closes the poll in the same actor turn.
 
 Each part has one job:
 
@@ -144,20 +159,29 @@ instead. The actor still puts the updates in order. The storage decides if
 the data survives a restart. A real backend also needs a plan for slow I/O and
 failed writes.
 
-The close operation returns a result that says what happened:
+Closing starts in `poll.close`, which returns a result that says what
+happened:
 
 ```gleam file="examples/live_poll/src/live_poll/poll.gleam#close-result,close"
 ```
 
 `ClosedNow` tells the caller to broadcast `poll_closed`. `AlreadyClosed` tells
-the caller not to broadcast again. Each socket join sets its own timer. Two
-tabs on the same room set two timers with the same generation.
-`store.expire` returns `Ok(state)` only for the first closure. It returns
-`Error(Nil)` for an old generation, a missing poll, or an already closed poll.
+the caller not to broadcast again. The store calls `poll.close` and reports
+the outcome as its own `store.CloseResult`. That type also has `ClosedNow` and
+`AlreadyClosed`, plus `RoomNotFound` for a room the store has already deleted.
+
+Each socket that joins sets its own timer, so two tabs in the same room set
+two timers with the same generation. `store.expire` returns `Ok(state)` only
+for the first timer to fire. It returns `Error(Nil)` for an old generation, a
+missing poll, or an already closed poll. So the poll closes 60 seconds after
+the earliest join whose tab is still open. If tab B joins 30 seconds after
+tab A, B sees the poll close 30 seconds later. If A closes before its timer
+fires, that timer's `socket.notify` fails, and B's timer closes the poll 60
+seconds after B joined.
 
 ## Reuse the same close operation
 
-In the timed stage, a client can send `close_poll`. The raw handler calls the
+In the `Timed` stage, a client can send `close_poll`. The raw handler calls the
 `store.close` function, which closes the current poll without a timer token.
 Both store operations use the same close transition. The client command
 returns effects in order:
@@ -177,8 +201,8 @@ own rules. Do not assume they order work the same way.
 
 An `Info(Message)` does not carry a topic. Your message must carry the routing
 data it needs. The example includes the topic in `ClosePoll` because one raw
-socket can join several poll topics. Its generation identifies the poll that
-scheduled the timer, even if a later join reuses the topic.
+socket can join several poll topics. The generation says which poll in that
+room the timer was set for.
 
 This has one effect on crashes. When a `Message` or `Binary` callback crashes,
 beryl knows the topic. It closes only that topic. When an `Info` callback
@@ -223,5 +247,10 @@ to close the poll at once, or wait 60 seconds. In both cases, the client
 receives the closed state and voting stops. If you close the browser before
 the timer fires, the timer's `socket.notify` call returns an error, and the
 timer logs it.
+
+To see that each tab has its own timer, join a new room, such as `later`, in
+one tab. About 30 seconds later, join the same room in a second tab. Both tabs
+show the poll close about 30 seconds after that, when the first tab's timer
+fires.
 
 Next: [Move from raw dispatch to channel handlers](/tutorial/composition-raw-dispatch-and-channels/).
