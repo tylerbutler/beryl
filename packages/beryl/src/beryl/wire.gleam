@@ -50,17 +50,17 @@ const max_decode_error_length = 256
 pub fn phoenix_codec() -> Codec {
   codec.new(
     decode_text: decode_message,
-    encode_reply: fn(join_ref, ref, topic, status, response) {
-      Ok(reply_json(join_ref, ref, topic, status, response))
+    encode_reply: fn(join_reference, reference, topic, status, response) {
+      Ok(reply_json(join_reference, reference, topic, status, response))
     },
     encode_push: fn(topic, event, payload) { Ok(push(topic, event, payload)) },
-    encode_heartbeat_reply: fn(ref) { Ok(heartbeat_reply(ref)) },
+    encode_heartbeat_reply: fn(reference) { Ok(heartbeat_reply(reference)) },
   )
-  |> codec.with_close_encoder(fn(join_ref, topic) {
-    Ok(channel_close(join_ref, topic))
+  |> codec.with_close_encoder(fn(join_reference, topic) {
+    Ok(channel_close(join_reference, topic))
   })
-  |> codec.with_error_encoder(fn(join_ref, topic) {
-    Ok(channel_error(join_ref, topic))
+  |> codec.with_error_encoder(fn(join_reference, topic) {
+    Ok(channel_error(join_reference, topic))
   })
   |> codec.with_binary_decoder(decode_binary_message)
 }
@@ -106,14 +106,14 @@ fn inbound_decoder() -> decode.Decoder(Inbound) {
 
 fn inbound_fields_decoder() -> decode.Decoder(Inbound) {
   {
-    use join_ref <- decode.subfield([0], decode.optional(decode.string))
-    use ref <- decode.subfield([1], decode.optional(decode.string))
+    use join_reference <- decode.subfield([0], decode.optional(decode.string))
+    use reference <- decode.subfield([1], decode.optional(decode.string))
     use topic <- decode.subfield([2], decode.string)
     use event <- decode.subfield([3], decode.string)
     use payload <- decode.subfield([4], decode.dynamic)
     decode.success(codec.inbound(
-      join_ref: join_ref,
-      ref: ref,
+      join_reference: join_reference,
+      reference: reference,
       topic: topic,
       kind: classify_phoenix_event(topic, event),
       payload: payload,
@@ -160,8 +160,8 @@ pub fn encode(message: Inbound) -> Result(String, Nil) {
   use payload_json <- result.try(
     dynamic_to_json(codec.inbound_payload(message)),
   )
-  let join_ref_json = option_to_json(codec.inbound_join_ref(message))
-  let ref_json = option_to_json(codec.inbound_ref(message))
+  let join_ref_json = option_to_json(codec.inbound_join_reference(message))
+  let ref_json = option_to_json(codec.inbound_reference(message))
   let event = phoenix_event_name(codec.inbound_kind(message))
 
   Ok(
@@ -304,8 +304,8 @@ fn within_object_depth(value: Dynamic, remaining_depth: Int) -> Bool {
 
 /// Create a Phoenix `phx_reply` JSON string.
 pub fn reply_json(
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
   topic: String,
   status: ReplyStatus,
   response: json.Json,
@@ -324,8 +324,8 @@ pub fn reply_json(
   TextFrame(
     json.to_string(
       json.preprocessed_array([
-        option_to_json(join_ref),
-        option_to_json(ref),
+        option_to_json(join_reference),
+        option_to_json(reference),
         json.string(topic),
         json.string("phx_reply"),
         payload,
@@ -352,23 +352,23 @@ pub fn push(topic: String, event: String, payload: json.Json) -> Frame {
 /// Create a Phoenix `phx_close` frame for a normal channel termination.
 ///
 /// Phoenix copies the channel's `join_ref` to the `ref` slot.
-pub fn channel_close(join_ref: Option(String), topic: String) -> Frame {
-  terminal_event(join_ref, topic, "phx_close")
+pub fn channel_close(join_reference: Option(String), topic: String) -> Frame {
+  terminal_event(join_reference, topic, "phx_close")
 }
 
 /// Create a Phoenix `phx_error` frame for an abnormal channel termination.
 ///
 /// Phoenix clients respond by scheduling an automatic rejoin.
-pub fn channel_error(join_ref: Option(String), topic: String) -> Frame {
-  terminal_event(join_ref, topic, "phx_error")
+pub fn channel_error(join_reference: Option(String), topic: String) -> Frame {
+  terminal_event(join_reference, topic, "phx_error")
 }
 
 fn terminal_event(
-  join_ref: Option(String),
+  join_reference: Option(String),
   topic: String,
   event: String,
 ) -> Frame {
-  let join_ref_json = option_to_json(join_ref)
+  let join_ref_json = option_to_json(join_reference)
   TextFrame(
     json.to_string(
       json.preprocessed_array([
@@ -383,12 +383,12 @@ fn terminal_event(
 }
 
 /// Create a Phoenix heartbeat reply.
-pub fn heartbeat_reply(ref: Option(String)) -> Frame {
+pub fn heartbeat_reply(reference: Option(String)) -> Frame {
   TextFrame(
     json.to_string(
       json.preprocessed_array([
         json.null(),
-        option_to_json(ref),
+        option_to_json(reference),
         json.string("phoenix"),
         json.string("phx_reply"),
         json.object([
@@ -441,23 +441,23 @@ pub fn decode_binary_message(data: BitArray) -> Result(Inbound, DecodeError) {
   case data {
     <<
       0,
-      join_ref_size,
-      ref_size,
+      join_reference_size,
+      reference_size,
       topic_size,
       event_size,
-      join_ref:bytes-size(join_ref_size),
-      ref:bytes-size(ref_size),
+      join_reference:bytes-size(join_reference_size),
+      reference:bytes-size(reference_size),
       topic:bytes-size(topic_size),
       event:bytes-size(event_size),
       payload:bytes,
     >> -> {
-      use join_ref <- result.try(optional_utf8(join_ref, "join_ref"))
-      use ref <- result.try(optional_utf8(ref, "ref"))
+      use join_reference <- result.try(optional_utf8(join_reference, "join_ref"))
+      use reference <- result.try(optional_utf8(reference, "ref"))
       use topic <- result.try(required_utf8(topic, "topic"))
       use event <- result.try(required_utf8(event, "event"))
       Ok(codec.inbound(
-        join_ref: join_ref,
-        ref: ref,
+        join_reference: join_reference,
+        reference: reference,
         topic: topic,
         kind: classify_phoenix_event(topic, event),
         payload: dynamic.bit_array(payload),
@@ -513,13 +513,13 @@ pub fn binary_encode_error_to_encode_error(
 /// component exceeds the framing's 255-byte limit, or
 /// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
 pub fn binary_push(
-  join_ref join_ref: Option(String),
+  join_reference join_reference: Option(String),
   topic topic: String,
   event event: String,
   payload payload: BitArray,
 ) -> Result(Frame, BinaryEncodeError) {
-  use #(join_ref_size, join_ref_bytes) <- result.try(u8_component(
-    option.unwrap(join_ref, ""),
+  use #(join_reference_size, join_ref_bytes) <- result.try(u8_component(
+    option.unwrap(join_reference, ""),
     "join_ref",
   ))
   use #(topic_size, topic) <- result.try(u8_component(topic, "topic"))
@@ -528,7 +528,7 @@ pub fn binary_push(
   Ok(
     codec.BinaryFrame(<<
       binary_push_kind,
-      join_ref_size,
+      join_reference_size,
       topic_size,
       event_size,
       join_ref_bytes:bits,
@@ -545,8 +545,8 @@ pub fn binary_push(
 /// component exceeds the framing's 255-byte limit, or
 /// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
 pub fn binary_reply(
-  join_ref join_ref: Option(String),
-  ref ref: Option(String),
+  join_reference join_reference: Option(String),
+  reference reference: Option(String),
   topic topic: String,
   status status: ReplyStatus,
   payload payload: BitArray,
@@ -555,23 +555,26 @@ pub fn binary_reply(
     StatusOk -> "ok"
     StatusError -> "error"
   }
-  use #(join_ref_size, join_ref_bytes) <- result.try(u8_component(
-    option.unwrap(join_ref, ""),
+  use #(join_reference_size, join_ref_bytes) <- result.try(u8_component(
+    option.unwrap(join_reference, ""),
     "join_ref",
   ))
-  use #(ref_size, ref) <- result.try(u8_component(option.unwrap(ref, ""), "ref"))
+  use #(reference_size, reference) <- result.try(u8_component(
+    option.unwrap(reference, ""),
+    "ref",
+  ))
   use #(topic_size, topic) <- result.try(u8_component(topic, "topic"))
   use #(status_size, status) <- result.try(u8_component(status_string, "status"))
   use _ <- result.try(validate_binary_payload(payload))
   Ok(
     codec.BinaryFrame(<<
       binary_reply_kind,
-      join_ref_size,
-      ref_size,
+      join_reference_size,
+      reference_size,
       topic_size,
       status_size,
       join_ref_bytes:bits,
-      ref:bits,
+      reference:bits,
       topic:bits,
       status:bits,
       payload:bits,

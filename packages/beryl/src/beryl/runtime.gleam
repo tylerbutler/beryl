@@ -1,11 +1,11 @@
 //// Runtime actors for supervised app-side dispatch systems.
 ////
-//// One router actor indexes every socket started through `beryl.child_spec`,
+//// One router actor indexes every socket started through `beryl.supervised`,
 //// and one socket actor owns each connected socket. Both roles are generic
 //// over the app's `model` and `message` types: each model lives in its socket
 //// actor, typed `Info` messages arrive through that actor's mailbox, and no
 //// value is ever type-erased. Transports reach the actors through monomorphic
-//// closures captured by `beryl.child_spec`, so the frame-level transport SPI
+//// closures captured by `beryl.supervised`, so the frame-level transport SPI
 //// stays unparameterized.
 ////
 //// Transports decode inbound frames before the router forwards them. Socket
@@ -23,7 +23,7 @@ import beryl/log.{type Logger}
 import beryl/overload
 import beryl/presence
 import beryl/presence/wire as presence_wire
-import beryl/pubsub.{type PubSub}
+import beryl/pubsub.{type Pubsub}
 import beryl/rate_limit.{type RateLimitConfig}
 import beryl/socket.{
   type ConnectInfo, type ConnectSeed, type Effect, type Input,
@@ -53,7 +53,7 @@ import gleam/set.{type Set}
 import gleam/string
 import rasa/monotonic
 
-/// Configuration for the runtime actor. Built by `beryl.child_spec` from a
+/// Configuration for the runtime actor. Built by `beryl.supervised` from a
 /// `beryl.Config`; the fields cover per-topic-pattern rate limits.
 pub type Config {
   Config(
@@ -254,7 +254,7 @@ type State(model, message) {
     /// Topic -> set of subscribed socket ids.
     topics: Dict(String, Set(String)),
     config: Config,
-    pubsub: Option(PubSub(Json)),
+    pubsub: Option(Pubsub(Json)),
     /// Typed PubSub subscription owned by this runtime actor, present
     /// whenever `pubsub` is. Joins/leaves topics and folds broadcast
     /// delivery into the actor's selector.
@@ -473,7 +473,7 @@ type Step(message) {
   StepDeliverJoin(
     topic: String,
     payload: Dynamic,
-    join_ref: Option(String),
+    join_reference: Option(String),
     ref: Option(String),
     started_at: Int,
   )
@@ -678,7 +678,7 @@ fn stop_reason_to_disconnect_reason(
 
 /// Start the runtime actor registered under `name`.
 ///
-/// There is deliberately no unsupervised start: `beryl.child_spec` runs
+/// There is deliberately no unsupervised start: `beryl.supervised` runs
 /// the runtime under a supervisor, and a crash restarts it with dispatch
 /// intact because the `init`/`update` closures live in the child
 /// specification. The registered name keeps transport and broadcast
@@ -686,7 +686,7 @@ fn stop_reason_to_disconnect_reason(
 pub fn start_named(
   config: Config,
   name name: process.Name(Message(message)),
-  pubsub pubsub_option: Option(PubSub(Json)),
+  pubsub pubsub_option: Option(Pubsub(Json)),
   init init: fn(ConnectInfo(message)) -> #(model, List(Effect)),
   update update: fn(model, Input(message)) -> Next(model),
 ) -> Result(actor.Started(Subject(Message(message))), actor.StartError) {
@@ -1655,7 +1655,7 @@ fn socket_turn(
             Some(WorkerRan(effects, False, source, credit)),
             reservation,
           )
-        WorkerWait(topic, worker, join_ref, _, continuation),
+        WorkerWait(topic, worker, join_reference, _, continuation),
           WorkerReport(_, _, pid, WorkerCrashed(crash, _), reservation)
           if worker.pid == pid
         -> {
@@ -1670,7 +1670,7 @@ fn socket_turn(
               waiting: WorkerWait(
                 topic,
                 worker,
-                join_ref,
+                join_reference,
                 socket.Errored(crash),
                 continuation,
               ),
@@ -1685,7 +1685,7 @@ fn socket_turn(
             reservation,
           )
         }
-        WorkerWait(topic, worker, join_ref, _, continuation),
+        WorkerWait(topic, worker, join_reference, _, continuation),
           WorkerReport(_, _, pid, WorkerAdmissionFailed(error, _), reservation)
           if worker.pid == pid
         -> {
@@ -1700,7 +1700,7 @@ fn socket_turn(
               waiting: WorkerWait(
                 topic,
                 worker,
-                join_ref,
+                join_reference,
                 socket.AdmissionRejected(error),
                 continuation,
               ),
@@ -2271,7 +2271,7 @@ pub fn protocol_config(
       False -> config.max_joined_topics_per_socket
     },
     max_pending: overload.max_items(config.socket_queue_limits),
-    heartbeat_timeout_ms: config.heartbeat_timeout_ms,
+    heartbeat_timeout_milliseconds: config.heartbeat_timeout_ms,
   )
 }
 
@@ -2394,12 +2394,12 @@ fn execute_protocol_action(
     protocol.DeliverJoin(_, operation, topic_name, payload) -> {
       let metadata = {
         use socket <- result.try(dict.get(state.sockets, socket_id))
-        use #(_, join_ref, ref) <- result.map(protocol.join_wire_key(
+        use #(_, join_reference, ref) <- result.map(protocol.join_wire_key(
           socket.protocol,
           operation,
         ))
         #(
-          join_ref,
+          join_reference,
           ref,
           dict.get(socket.join_started_at, topic_name)
             |> result.unwrap(started_at),
@@ -2407,9 +2407,15 @@ fn execute_protocol_action(
       }
       case metadata {
         Error(Nil) -> Continue(state, [])
-        Ok(#(join_ref, ref, started_at)) ->
+        Ok(#(join_reference, ref, started_at)) ->
           Continue(state, [
-            StepDeliverJoin(topic_name, payload, join_ref, ref, started_at),
+            StepDeliverJoin(
+              topic_name,
+              payload,
+              join_reference,
+              ref,
+              started_at,
+            ),
           ])
       }
     }
@@ -2487,7 +2493,7 @@ fn send_protocol_frame(
     Error(Nil) -> state
     Ok(socket) ->
       case outbound {
-        protocol.ReplyMessage(join_ref, ref, topic_name, status, payload) -> {
+        protocol.ReplyMessage(join_reference, ref, topic_name, status, payload) -> {
           let status = case status {
             protocol.StatusOk -> codec.StatusOk
             protocol.StatusError -> codec.StatusError
@@ -2496,7 +2502,7 @@ fn send_protocol_frame(
             state,
             socket_id,
             topic_name,
-            join_ref,
+            join_reference,
             ref,
             status,
             payload,
@@ -2504,12 +2510,12 @@ fn send_protocol_frame(
         }
         protocol.PushMessage(topic_name, event_name, payload) ->
           send_push_frame(state, socket, topic_name, event_name, payload)
-        protocol.TerminalMessage(join_ref, topic_name, reason) ->
+        protocol.TerminalMessage(join_reference, topic_name, reason) ->
           send_terminal_frame(
             state,
             socket_id,
             topic_name,
-            join_ref,
+            join_reference,
             host_reason(reason),
           )
         protocol.HeartbeatReply(ref) -> {
@@ -3096,7 +3102,7 @@ fn dispatch_inbound(
   message_kind: telemetry.MessageKind,
 ) -> State(model, message) {
   let message_topic = codec.inbound_topic(message)
-  let message_ref = codec.inbound_ref(message)
+  let message_reference = codec.inbound_reference(message)
   case codec.inbound_kind(message) {
     codec.Join -> {
       let started_at = telemetry_start(state)
@@ -3110,8 +3116,8 @@ fn dispatch_inbound(
             socket_id,
             message_topic,
             codec.inbound_payload(message),
-            codec.inbound_join_ref(message),
-            message_ref,
+            codec.inbound_join_reference(message),
+            message_reference,
             started_at,
           )
         False -> reject_invalid_join(state, socket_id, message, started_at)
@@ -3140,8 +3146,8 @@ fn dispatch_inbound(
             state,
             socket_id,
             message_topic,
-            codec.inbound_join_ref(message),
-            message_ref,
+            codec.inbound_join_reference(message),
+            message_reference,
           )
       }
     }
@@ -3154,7 +3160,7 @@ fn dispatch_inbound(
         started_at,
         telemetry.HeartbeatMessage,
       )
-      let state = handle_heartbeat(state, socket_id, message_ref)
+      let state = handle_heartbeat(state, socket_id, message_reference)
       emit_message_stop(
         state,
         started_at,
@@ -3190,8 +3196,8 @@ fn dispatch_inbound(
             resolved,
             event_name,
             codec.inbound_payload(message),
-            codec.inbound_join_ref(message),
-            message_ref,
+            codec.inbound_join_reference(message),
+            message_reference,
             started_at,
             message_kind,
           )
@@ -3316,8 +3322,8 @@ fn reject_invalid_join(
           "reply",
           fn() {
             codec.encode_reply(socket.codec)(
-              codec.inbound_join_ref(message),
-              codec.inbound_ref(message),
+              codec.inbound_join_reference(message),
+              codec.inbound_reference(message),
               codec.inbound_topic(message),
               codec.StatusError,
               error_reason("invalid_topic"),
@@ -3337,7 +3343,7 @@ fn handle_join(
   socket_id: String,
   topic_name: String,
   payload: Dynamic,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   started_at: Int,
 ) -> State(model, message) {
@@ -3356,7 +3362,7 @@ fn handle_join(
           state,
           socket_id,
           topic_name,
-          join_ref,
+          join_reference,
           ref,
           error_reason("rate_limited"),
         )
@@ -3369,7 +3375,7 @@ fn handle_join(
         socket_id,
         topic_name,
         payload,
-        join_ref,
+        join_reference,
         ref,
         started_at,
       )
@@ -3381,7 +3387,7 @@ fn handle_join_inner(
   socket_id: String,
   topic_name: String,
   payload: Dynamic,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   started_at: Int,
 ) -> State(model, message) {
@@ -3416,7 +3422,12 @@ fn handle_join_inner(
         advance_protocol(
           state,
           socket_id,
-          protocol.Receive(protocol.Join(topic_name, payload, join_ref, ref)),
+          protocol.Receive(protocol.Join(
+            topic_name,
+            payload,
+            join_reference,
+            ref,
+          )),
         )
       let state = discard_finished_join_timing(state, socket_id, topic_name)
       let rejection_metadata = fn() {
@@ -3510,7 +3521,7 @@ fn is_stale_join_ref(
   topic_name: String,
   message_join_ref: Option(String),
 ) -> Bool {
-  protocol.stale_join_ref(socket.protocol, topic_name, message_join_ref)
+  protocol.stale_join_reference(socket.protocol, topic_name, message_join_ref)
 }
 
 // ── Client messages ─────────────────────────────────────────────────────────
@@ -3962,13 +3973,13 @@ fn execute_step(
       run_effects(state, socket_id, effects, pending, kicks, continuation)
     StepInput(input, source, continuation) ->
       execute_input(state, socket_id, input, source, continuation)
-    StepDeliverJoin(topic_name, payload, join_ref, ref, started_at) ->
+    StepDeliverJoin(topic_name, payload, join_reference, ref, started_at) ->
       execute_deliver_join(
         state,
         socket_id,
         topic_name,
         payload,
-        join_ref,
+        join_reference,
         ref,
         started_at,
       )
@@ -4696,7 +4707,7 @@ fn execute_deliver_join(
   socket_id: String,
   topic_name: String,
   payload: Dynamic,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   started_at: Int,
 ) -> Execution(model, message) {
@@ -4713,13 +4724,13 @@ fn execute_deliver_join(
     #("socket_id", socket_id),
     #("topic", topic_name),
     #("ref", option_to_log_string(ref)),
-    #("join_ref", option_to_log_string(join_ref)),
+    #("join_ref", option_to_log_string(join_reference)),
   ])
   let pending_reference =
     socket.make_join_reference(
       topic: topic_name,
-      join_ref: join_ref,
-      message_ref: ref,
+      join_reference: join_reference,
+      message_reference: ref,
     )
   let state = case dict.get(state.sockets, socket_id) {
     Error(Nil) -> state
@@ -4853,7 +4864,7 @@ fn execute_close_topic(
             #("reason", stop_reason_to_string(reason)),
           ])
           let close_join_ref =
-            protocol.instance_ref(socket.protocol, topic_name)
+            protocol.instance_reference(socket.protocol, topic_name)
           let worker = dict.get(socket.workers, topic_name)
           // Host cleanup runs once. Draining workers keep their reply
           // reservations until all committed reports have been interpreted.
@@ -5715,15 +5726,15 @@ fn register_reply_reference(
   case dict.get(state.sockets, socket_id) {
     Error(Nil) -> Error(overload.Closed)
     Ok(socket) -> {
-      use #(_, join_ref, message_ref) <- result.try(
+      use #(_, join_reference, message_reference) <- result.try(
         protocol.reply_wire_key(socket.protocol, operation)
         |> result.replace_error(overload.Closed),
       )
       let reference =
         socket.make_reply_reference(
           topic: topic_name,
-          join_ref: join_ref,
-          message_ref: message_ref,
+          join_reference: join_reference,
+          message_reference: message_reference,
         )
       use reservation <- result.map(work_queue.retain_output(
         state.inbox,
@@ -5944,7 +5955,7 @@ fn fail_presence_admission(
       |> list.map(fn(topic_name) {
         StepCloseCleanup(
           topic_name,
-          protocol.instance_ref(socket.protocol, topic_name),
+          protocol.instance_reference(socket.protocol, topic_name),
           socket.AdmissionRejected(error),
           [],
           None,
@@ -5994,7 +6005,13 @@ fn finish_presence_operation(
       broadcast_presence_diff(
         state,
         topic_name,
-        [presence.PresenceEntry(session_id: socket_id, key: key, meta: meta)],
+        [
+          presence.PresenceEntry(
+            session_id: socket_id,
+            key: key,
+            metadata: meta,
+          ),
+        ],
         replaced,
       )
     }
@@ -6033,7 +6050,14 @@ fn finish_presence_operation(
       ])
       case previous_ref, replaced {
         Some(ref), [entry] ->
-          store_presence_ref(state, socket_id, topic_name, key, ref, entry.meta)
+          store_presence_ref(
+            state,
+            socket_id,
+            topic_name,
+            key,
+            ref,
+            entry.metadata,
+          )
         None, _ | Some(_), _ -> state
       }
     }
@@ -6194,7 +6218,7 @@ fn handle_presence_acknowledgement(
       state.logger
       |> log.debug("Presence acknowledgement ignored: no socket waiting", [
         #("socket_id", acknowledgement.tag),
-        #("op_id", int.to_string(acknowledgement.operation_id)),
+        #("operation_id", int.to_string(acknowledgement.operation_id)),
       ])
       compensate_stale_acknowledgement(state, acknowledgement)
     }
@@ -6216,7 +6240,7 @@ fn handle_presence_acknowledgement(
           state.logger
           |> log.debug("Presence acknowledgement ignored: stale operation", [
             #("socket_id", acknowledgement.tag),
-            #("op_id", int.to_string(acknowledgement.operation_id)),
+            #("operation_id", int.to_string(acknowledgement.operation_id)),
           ])
           compensate_stale_acknowledgement(state, acknowledgement)
         }
@@ -6281,7 +6305,7 @@ fn untrack_stale_ref(
       let admission =
         presence.untrack_async(
           presence: handle,
-          refs: [ref],
+          references: [ref],
           tag: socket_id,
           operation_id: operation_id,
           reply: state.presence_acknowledgement,
@@ -6317,7 +6341,7 @@ fn handle_presence_timeout(
           |> log.error("Presence mutation timed out", [
             #("socket_id", socket_id),
             #("topic", presence_operation_topic(operation)),
-            #("op_id", int.to_string(operation_id)),
+            #("operation_id", int.to_string(operation_id)),
             #("timeout_ms", int.to_string(state.config.presence_op_timeout_ms)),
           ])
           resume_socket(
@@ -6420,7 +6444,7 @@ fn start_presence_track(
               presence.PresenceEntry(
                 session_id: socket_id,
                 key: key,
-                meta: old_meta,
+                metadata: old_meta,
               ),
             ]
             Error(Nil), False -> []
@@ -6437,7 +6461,7 @@ fn start_presence_track(
             topic: topic_name,
             key: key,
             session_id: socket_id,
-            meta: meta,
+            metadata: meta,
             replace: option.from_result(
               result.map(previous, fn(entry) { entry.0 }),
             ),
@@ -6527,14 +6551,14 @@ fn begin_key_untrack(
     UntrackOperation(
       topic: topic_name,
       leaves: [
-        presence.PresenceEntry(session_id: socket_id, key: key, meta: meta),
+        presence.PresenceEntry(session_id: socket_id, key: key, metadata: meta),
       ],
       automatic: False,
     ),
     fn(operation_id, reply) {
       presence.untrack_async(
         presence: handle,
-        refs: [ref],
+        references: [ref],
         tag: socket_id,
         operation_id: operation_id,
         reply: reply,
@@ -6622,7 +6646,7 @@ fn begin_topic_cleanup(
       presence.PresenceEntry(
         session_id: socket_id,
         key: entry.0,
-        meta: entry.1.1,
+        metadata: entry.1.1,
       )
     })
   begin_presence_operation(
@@ -6633,7 +6657,7 @@ fn begin_topic_cleanup(
     fn(operation_id, reply) {
       presence.untrack_async(
         presence: handle,
-        refs: refs,
+        references: refs,
         tag: socket_id,
         operation_id: operation_id,
         reply: reply,
@@ -6936,12 +6960,12 @@ fn broadcast_from_router(
 }
 
 fn publish_broadcast(
-  instance: PubSub(Json),
+  instance: Pubsub(Json),
   topic_name: String,
   event_name: String,
   payload: Json,
   except: Option(String),
-) -> Result(Nil, pubsub.PubSubError) {
+) -> Result(Nil, pubsub.PubsubError) {
   case except {
     None ->
       pubsub.broadcast_from(
@@ -6966,7 +6990,7 @@ fn publish_broadcast(
 fn forward_pubsub(
   state: State(model, message),
   topic_name: String,
-  send: fn() -> Result(Nil, pubsub.PubSubError),
+  send: fn() -> Result(Nil, pubsub.PubsubError),
 ) -> Nil {
   case send() {
     Ok(Nil) -> Nil
@@ -7169,16 +7193,16 @@ fn send_error_reply(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
-  join_ref: Option(String),
-  message_ref: Option(String),
+  join_reference: Option(String),
+  message_reference: Option(String),
   reason: Json,
 ) -> State(model, message) {
   send_status_reply(
     state,
     socket_id,
     topic_name,
-    join_ref,
-    message_ref,
+    join_reference,
+    message_reference,
     codec.StatusError,
     reason,
   )
@@ -7188,8 +7212,8 @@ fn send_status_reply(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
-  join_ref: Option(String),
-  message_ref: Option(String),
+  join_reference: Option(String),
+  message_reference: Option(String),
   status: codec.ReplyStatus,
   payload: Json,
 ) -> State(model, message) {
@@ -7198,8 +7222,8 @@ fn send_status_reply(
     Ok(socket) ->
       send_encoded_frame(state, socket, topic_name, "reply", fn() {
         codec.encode_reply(socket.codec)(
-          join_ref,
-          message_ref,
+          join_reference,
+          message_reference,
           topic_name,
           status,
           payload,

@@ -51,9 +51,9 @@ Different topics in that scope do not provide type isolation.
 Give incompatible payload types distinct, bounded configuration scopes:
 
 ```gleam
-let assert Ok(numbers): Result(pubsub.PubSub(Int), pubsub.PubSubError) =
+let assert Ok(numbers): Result(pubsub.Pubsub(Int), pubsub.PubsubError) =
   pubsub.start(pubsub.config_with_scope("my_app_numbers"))
-let assert Ok(text): Result(pubsub.PubSub(String), pubsub.PubSubError) =
+let assert Ok(text): Result(pubsub.Pubsub(String), pubsub.PubsubError) =
   pubsub.start(pubsub.config_with_scope("my_app_text"))
 ```
 
@@ -134,7 +134,7 @@ separate recovery notification. Service and node failures do not preserve
 subscriptions.
 
 Supervised presence manages this step itself: `presence.with_pubsub` accepts
-the scope's `PubSubConfig` and reacquires the scope when its actor restarts.
+the scope's `PubsubConfig` and reacquires the scope when its actor restarts.
 Keep its original `Presence` handle, but re-track local entries after a restart.
 This does not make stale application-held PubSub handles valid again.
 
@@ -148,11 +148,11 @@ pub type Message(payload) {
     topic: String,
     event: String,
     payload: payload,
-    from: PubSubFrom,
+    from: PubsubFrom,
   )
 }
 
-pub type PubSubFrom {
+pub type PubsubFrom {
   System                    // Broadcast with no sender
   FromPid(Pid)              // Broadcast from a specific process
   FromSocket(Pid, String)   // Broadcast from a process, excluding a socket ID
@@ -245,7 +245,7 @@ let config =
   beryl.config(wire.phoenix_codec())
   |> beryl.with_pubsub(pubsub_handle)
 let assert Ok(#(channels, runtime_specification)) =
-  beryl.child_spec(config, init: init, update: update)
+  beryl.supervised(config, init: init, update: update)
 // Add `runtime_specification` to your application supervisor before using
 // `channels`.
 

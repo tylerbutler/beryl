@@ -40,7 +40,7 @@ pub fn actor_call_retains_down_reason_and_cleans_up_test() -> Nil {
 }
 
 pub fn group_start_test() -> Nil {
-  let #(groups, spec) = group.child_spec()
+  let #(groups, spec) = group.supervised()
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -49,7 +49,7 @@ pub fn group_start_test() -> Nil {
 }
 
 pub fn group_handle_survives_supervised_restart_test() -> Nil {
-  let #(groups, spec) = group.child_spec()
+  let #(groups, spec) = group.supervised()
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -77,7 +77,7 @@ pub fn configured_call_timeout_is_used_test() -> Nil {
   let config =
     group.default_config()
     |> group.with_call_timeout(20)
-  let #(groups, spec) = group.child_spec_with_config(config)
+  let #(groups, spec) = group.supervised_with_config(config)
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -93,7 +93,7 @@ pub fn configured_call_timeout_is_used_test() -> Nil {
 pub fn group_timeouts_drop_monitors_and_late_replies_test() -> Nil {
   use <- unitest.tag("serial")
   let config = group.default_config() |> group.with_call_timeout(10)
-  let #(groups, spec) = group.child_spec_with_config(config)
+  let #(groups, spec) = group.supervised_with_config(config)
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -223,7 +223,7 @@ pub fn group_empty_on_start_test() -> Nil {
 }
 
 pub fn unavailable_group_operations_return_call_errors_test() -> Nil {
-  let #(groups, _spec) = group.child_spec()
+  let #(groups, _spec) = group.supervised()
   let unavailable = group.GroupCallFailed(error.CallUnavailable)
   group.list_groups(groups) |> should.equal(Error(unavailable))
   group.create(groups, "missing") |> should.equal(Error(unavailable))

@@ -85,11 +85,11 @@ pub fn main() {
     beryl.config(wire.phoenix_codec())
     |> beryl.with_frame_rate(per_second: 35, burst: 70)
     |> beryl.with_message_rate(per_second: 30, burst: 60)
-  let assert Ok(#(channels, spec)) =
-    channel.child_spec(config, handlers: [room_channel()])
+  let assert Ok(#(channels, child_specification)) =
+    channel.supervised(config, handlers: [room_channel()])
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
-    |> static_supervisor.add(spec)
+    |> static_supervisor.add(child_specification)
     |> static_supervisor.start()
 
   let assert Ok(_) =
@@ -156,7 +156,7 @@ flowchart TD
 
 ## Interface
 
-`beryl.child_spec` and `beryl/channel.child_spec` construct supervised
+`beryl.supervised` and `beryl/channel.supervised` construct supervised
 application specifications. The Ewe and Mist adapters expose `upgrade` and `handler`;
 both use `beryl/transport/server.TransportConfig`. The portable
 `beryl_protocol.step` returns state and ordered actions for a host to execute.

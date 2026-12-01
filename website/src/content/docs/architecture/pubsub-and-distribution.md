@@ -55,10 +55,10 @@ old four-element format cannot communicate with nodes that use the current
 format during an upgrade. Applications must also version payload changes that
 cross nodes.
 
-The `PubSubFrom` type tags each message with its origin so downstream receivers can inspect whether a message came from the system, a specific process, or a process with an associated socket:
+The `PubsubFrom` type tags each message with its origin so downstream receivers can inspect whether a message came from the system, a specific process, or a process with an associated socket:
 
 ```gleam
-pub type PubSubFrom {
+pub type PubsubFrom {
   System
   FromPid(Pid)
   FromSocket(Pid, String)

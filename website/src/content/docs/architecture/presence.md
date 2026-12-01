@@ -18,7 +18,7 @@ name to identify remote state.
 
 ## Add presence to an app
 
-The application builds the presence actor with `presence.child_spec`. Add the
+The application builds the presence actor with `presence.supervised`. Add the
 child to the supervision tree. Then pass its handle to `beryl.Config` with
 `with_presence_handle`.
 
@@ -31,7 +31,7 @@ heartbeats, and shutdown work continue.
 Snapshot effects read the actor-owned ETS model directly, so they do not wait
 on the actor mailbox. Re-tracking a runtime-owned key is one atomic
 leave-plus-join transition, and topic close cleans up that socket's remaining
-runtime refs in one batch. Tracking refs resolve to exact local CRDT tags, so a
+runtime references in one batch. Tracking references resolve to exact local CRDT tags, so a
 late runtime acknowledgement cannot remove an independently owned public
 `presence.track` entry with the same session, topic, and key.
 
@@ -69,11 +69,11 @@ pre-receipt admission bound. See [overload handling](/guides/overload/).
 
 | Function | Description |
 |---|---|
-| `child_spec(config)` | Return a stable presence handle and its supervised child specification |
+| `supervised(config)` | Return a stable presence handle and its supervised child specification |
 
 The handle keeps working after an actor restart on the same node. The process
 and ETS read model use stable names. The replacement actor starts with empty
-in-memory CRDT state and tracking refs. The handle works only on its node.
+in-memory CRDT state and tracking references. The handle works only on its node.
 PubSub copies presence state between nodes.
 
 ### Configuration builders
@@ -82,7 +82,7 @@ PubSub copies presence state between nodes.
 |---|---|
 | `default_config(replica)` | Create a config with no PubSub and a 1500 ms interval that remains unused until PubSub is attached |
 | `with_pubsub(config, pubsub_config)` | Configure a PubSub scope reacquired on each presence actor start |
-| `with_broadcast_interval(config, ms)` | Set the snapshot repair cadence in ms; `0` disables periodic requests |
+| `with_broadcast_interval(config, interval_milliseconds)` | Set the snapshot repair cadence in milliseconds; `0` disables periodic requests |
 | `with_on_diff(config, callback)` | Register a callback invoked whenever a local change or merge produces a non-empty diff |
 | `with_queue_limits(config, limits)` | Set positive local mutation and cleanup budgets |
 | `with_telemetry(config)` | Enable queue occupancy events |
@@ -91,8 +91,8 @@ PubSub copies presence state between nodes.
 
 | Function | Description |
 |---|---|
-| `track(presence, topic, key, session_id, meta)` | Add a presence entry; returns a server-generated tracking ref for later `untrack` |
-| `untrack(presence, ref)` | Remove one tracked entry by the ref returned from `track` |
+| `track(presence, topic, key, session_id, metadata)` | Add a presence entry; returns a server-generated tracking reference for later `untrack` |
+| `untrack(presence, reference)` | Remove one tracked entry by the reference returned from `track` |
 | `untrack_all(presence, session_id)` | Remove all entries for a session id |
 
 ### Querying
@@ -100,7 +100,7 @@ PubSub copies presence state between nodes.
 | Function | Description |
 |---|---|
 | `list(presence, topic)` | Return all `PresenceEntry` values for a topic |
-| `get_by_key(presence, topic, key)` | Return `{session_id, meta}` pairs for a specific key within a topic |
+| `get_by_key(presence, topic, key)` | Return `{session_id, metadata}` pairs for a specific key within a topic |
 
 ### Diff helpers
 
@@ -116,7 +116,7 @@ PubSub copies presence state between nodes.
 
 ## Sync between nodes
 
-Each presence actor owns its local tracked entries and refs. A successful
+Each presence actor owns its local tracked entries and references. A successful
 mutation commits that actor's CRDT and ETS read model before it returns.
 Remote entries form an eventually convergent view of other actors' state;
 a local read does not certify a cluster-wide snapshot or a remote session's
@@ -127,8 +127,8 @@ When you configure `with_pubsub`, the presence actor requests snapshots once
 at startup and then at the configured interval, which defaults to 1500 ms:
 
 1. Each tick reads the current `pg` membership of `"beryl:presence:sync"`.
-   The actor sends each other member a request with a unique ref and a reply
-   subject. It keeps one outstanding ref per member and retries unanswered
+   The actor sends each other member a request with a unique reference and a reply
+   subject. It keeps one outstanding reference per member and retries unanswered
    requests, so a slow reply can span multiple ticks.
 2. Each member replies with its own entries and causal context, even when it
    has no new mutations. The requester accepts only a reply to that member's
@@ -192,7 +192,7 @@ then restores its current entries with join diffs. This favors local
 availability over a single cluster-wide online/offline decision.
 
 Actor restart creates a new incarnation with empty local state and new
-tracking refs. Clients must re-track their local presence. Failure detection
+tracking references. Clients must re-track their local presence. Failure detection
 depends on Erlang process/distribution signals and actor progress; the repair
 interval does not bound node-failure detection time.
 

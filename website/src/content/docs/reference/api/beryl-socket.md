@@ -1,6 +1,6 @@
 ---
 title: "beryl/socket"
-description: "Types for building app-side dispatch systems with `beryl.child_spec`."
+description: "Types for building app-side dispatch systems with `beryl.supervised`."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,7 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Types for building app-side dispatch systems with `beryl.child_spec`.
+Types for building app-side dispatch systems with `beryl.supervised`.
 
  With app-side dispatch the application owns routing: beryl delivers
  every wire event for a socket to one `update` function, and the
@@ -152,7 +152,7 @@ pub type Effect {
   PresenceTrack(
     topic: String,
     key: String,
-    meta: json.Json
+    metadata: json.Json
   )
   PresenceUntrack(
     topic: String,
@@ -281,7 +281,7 @@ Broadcast to every subscriber of a topic except this socket.
 PresenceTrack(
   topic: String,
   key: String,
-  meta: json.Json
+  metadata: json.Json
 )
 ```
 

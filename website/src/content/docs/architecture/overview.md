@@ -5,8 +5,8 @@ description: Follow data through beryl, find each process, and locate its source
 
 beryl provides a socket runtime on OTP actors and Erlang `pg`, with a built-in
 Phoenix-compatible codec. It supports pluggable wire codecs and WebSocket
-transports. An app can pass an `init` and `update` pair to `beryl.child_spec`.
-It can also pass a typed handler table to `channel.child_spec`. The runtime
+transports. An app can pass an `init` and `update` pair to `beryl.supervised`.
+It can also pass a typed handler table to `channel.supervised`. The runtime
 dispatches decoded messages and applies the returned effects. Separate actors
 manage presence and groups. Only PubSub sends data across nodes.
 
@@ -50,7 +50,7 @@ flowchart TB
 
 | Module | Responsibility | Page |
 |---|---|---|
-| `beryl` | Public entry-point: `config/1`, `child_spec/3`, `broadcast/4`, `broadcast_from/5`, `stop/1` | — |
+| `beryl` | Public entry-point: `config/1`, `supervised/3`, `broadcast/4`, `broadcast_from/5`, `stop/1` | — |
 | `beryl/channel` | Recommended channel layer: supervised startup, handler validation, typed per-topic state, join and close callbacks, senders, and ordered actions | [Channels](/guides/channels/) |
 | `beryl/socket` | The app-facing dispatch types: `Input`, `Next`, `Effect`, `JoinReference`/`ReplyReference`, `ConnectInfo`/`ConnectSeed`, typed `Sender`/`notify` | [Runtime](/architecture/runtime) |
 | `beryl/runtime` | Router, socket actors, and topic workers: subscriber index, per-socket models, per-topic channel processes, event delivery, returned effects, and heartbeat enforcement | [Runtime](/architecture/runtime) |
@@ -88,7 +88,7 @@ flowchart TB
   SA -. "async mutation" .-> PR
 ```
 
-`child_spec` supervises the router and socket factory. Transport connections
+`supervised` supervises the router and socket factory. Transport connections
 request temporary socket children from the factory. Socket actors preserve
 protocol/effect order; transport connection processes perform network writes.
 Channel workers own per-topic state and callbacks.

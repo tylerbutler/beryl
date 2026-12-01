@@ -54,7 +54,7 @@ Find public types, functions, and constants by package and module.
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-socket/"><code>beryl/socket</code></a>
-  <p>Types for building app-side dispatch systems with <code>beryl.child_spec</code>.</p>
+  <p>Types for building app-side dispatch systems with <code>beryl.supervised</code>.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-topic/"><code>beryl/topic</code></a>

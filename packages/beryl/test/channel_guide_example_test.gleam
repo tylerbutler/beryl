@@ -1,6 +1,6 @@
 //// Compiles the flagship channel-layer guide example from
 //// `website/src/content/docs/guides/channels.md` — the room channel from
-//// "The shape", the `child_spec` from "Starting a channel system", and the
+//// "The shape", the `supervised` from "Starting a channel system", and the
 //// handler-table check from "Routing rules" —
 //// so the guide's supervised start shape cannot drift from the real API.
 ////
@@ -69,7 +69,7 @@ pub fn handlers() -> List(channel.Handler) {
   [room()]
 }
 
-/// The guide's `child_spec` call and config, compiled and run.
+/// The guide's `supervised` call and config, compiled and run.
 pub fn documented_guide_child_spec_example_compiles_and_starts_test() -> Nil {
   let config =
     beryl.config(wire.phoenix_codec())
@@ -77,7 +77,7 @@ pub fn documented_guide_child_spec_example_compiles_and_starts_test() -> Nil {
     |> beryl.with_message_rate(per_second: 30, burst: 60)
 
   let assert Ok(#(sockets, child_specification)) =
-    channel.child_spec(config, handlers: handlers())
+    channel.supervised(config, handlers: handlers())
     as "the guide's handler table builds"
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)

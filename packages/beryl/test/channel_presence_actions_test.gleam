@@ -16,7 +16,7 @@ import gleeunit/should
 import test_helper
 
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
-  json.object(list.map(entries, fn(entry) { #(entry.key, entry.meta) }))
+  json.object(list.map(entries, fn(entry) { #(entry.key, entry.metadata) }))
 }
 
 /// A channel that tracks presence from its own `on_info` (right after the
@@ -160,7 +160,7 @@ fn managed_presence_handler() -> channel.Handler {
     channel.accept(Nil)
     |> channel.with_reply(json.string("accepted"))
     |> channel.with_actions([channel.push("before", json.null())])
-    |> channel.with_presence(key: "alice", meta: metadata("online"))
+    |> channel.with_presence(key: "alice", metadata: metadata("online"))
     |> channel.with_actions([channel.push("after", json.null())])
     |> channel.on_message(fn(state, message) {
       channel.next(state, [
@@ -214,7 +214,7 @@ pub fn with_presence_preserves_join_actions_and_callbacks_test() -> Nil {
   let _diff = recv_payload(frames, "room:a", "presence_diff")
   let _reply = recv_payload(frames, "room:a", "phx_reply")
   let assert Ok([updated]) = presence.list(handle, "room:a")
-  updated.meta
+  updated.metadata
   |> json.to_string
   |> string.contains("\"away\"")
   |> should.be_true
@@ -272,7 +272,7 @@ pub fn with_presence_leaves_rejected_joins_unchanged_test() -> Nil {
   let handler =
     channel.handler("room:*", fn(_context) {
       channel.reject(json.string("denied"))
-      |> channel.with_presence(key: "alice", meta: metadata("online"))
+      |> channel.with_presence(key: "alice", metadata: metadata("online"))
     })
   let channels =
     helper.start(

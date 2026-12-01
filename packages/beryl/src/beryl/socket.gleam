@@ -1,4 +1,4 @@
-//// Types for building app-side dispatch systems with `beryl.child_spec`.
+//// Types for building app-side dispatch systems with `beryl.supervised`.
 ////
 //// With app-side dispatch the application owns routing: beryl delivers
 //// every wire event for a socket to one `update` function, and the
@@ -48,8 +48,8 @@ import gleam/option.{type Option, None, Some}
 pub opaque type JoinReference {
   JoinReference(
     topic: String,
-    join_ref: Option(String),
-    message_ref: Option(String),
+    join_reference: Option(String),
+    message_reference: Option(String),
     token: Reference,
   )
 }
@@ -67,8 +67,8 @@ pub opaque type JoinReference {
 pub opaque type ReplyReference {
   ReplyReference(
     topic: String,
-    join_ref: Option(String),
-    message_ref: Option(String),
+    join_reference: Option(String),
+    message_reference: Option(String),
     token: Reference,
   )
 }
@@ -76,13 +76,13 @@ pub opaque type ReplyReference {
 @internal
 pub fn make_join_reference(
   topic topic: String,
-  join_ref join_ref: Option(String),
-  message_ref message_ref: Option(String),
+  join_reference join_reference: Option(String),
+  message_reference message_reference: Option(String),
 ) -> JoinReference {
   JoinReference(
     topic: topic,
-    join_ref: join_ref,
-    message_ref: message_ref,
+    join_reference: join_reference,
+    message_reference: message_reference,
     token: reference.new(),
   )
 }
@@ -90,13 +90,13 @@ pub fn make_join_reference(
 @internal
 pub fn make_reply_reference(
   topic topic: String,
-  join_ref join_ref: Option(String),
-  message_ref message_ref: Option(String),
+  join_reference join_reference: Option(String),
+  message_reference message_reference: Option(String),
 ) -> ReplyReference {
   ReplyReference(
     topic: topic,
-    join_ref: join_ref,
-    message_ref: message_ref,
+    join_reference: join_reference,
+    message_reference: message_reference,
     token: reference.new(),
   )
 }
@@ -212,7 +212,7 @@ pub type Effect {
   /// key is never absent during the replacement. One `presence_diff` contains
   /// both the leave and the join. Later effects wait for the mutation, as
   /// described in the module documentation. Other sockets do not wait.
-  PresenceTrack(topic: String, key: String, meta: Json)
+  PresenceTrack(topic: String, key: String, metadata: Json)
   /// Untrack a presence previously tracked with `PresenceTrack` and
   /// broadcast the corresponding `presence_diff` leave. When the topic
   /// closes, the runtime removes the remaining tracked keys in one batch and
@@ -376,7 +376,7 @@ pub type ConnectInfo(message) {
 // These package-internal types connect the runtime to `beryl/channel`. The
 // runtime starts one worker for each accepted join. The worker owns one topic
 // and runs its callbacks. The socket actor applies the effects from the
-// worker. Raw dispatch (`beryl.child_spec`) does not use these types because
+// worker. Raw dispatch (`beryl.supervised`) does not use these types because
 // its model contains all topics for one socket.
 // ---------------------------------------------------------------------------
 

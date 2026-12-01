@@ -90,11 +90,11 @@ fn update(model: Model, ev: socket.Input(msg)) -> socket.Next(Model) {
 }
 
 pub fn main() {
-  let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(beryl.config(wire.phoenix_codec()), init:, update:)
+  let assert Ok(#(sockets, child_specification)) =
+    beryl.supervised(beryl.config(wire.phoenix_codec()), init:, update:)
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
-    |> static_supervisor.add(spec)
+    |> static_supervisor.add(child_specification)
     |> static_supervisor.start()
 
   let assert Ok(_) =

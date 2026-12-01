@@ -101,7 +101,7 @@ fn admit(
 pub fn stop_shuts_down_only_beryl_subtree_test() -> Nil {
   let sibling_name = process.new_name("sibling_worker")
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -213,7 +213,7 @@ pub fn timed_out_stop_drops_late_completion_and_monitors_test() -> Nil {
       False -> config
     }
     let assert Ok(#(sockets, specification)) =
-      beryl.child_spec(
+      beryl.supervised(
         config,
         init: app_test_helper.accepting_init,
         update: app_test_helper.accepting_update,
@@ -442,7 +442,7 @@ pub fn replacement_subtree_owns_a_fresh_checkpoint_test() -> Nil {
   use <- unitest.tag("serial")
   use <- test_helper.with_isolated_caller(10_000)
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(1),
       init: app_test_helper.accepting_init,
@@ -649,7 +649,7 @@ pub fn unresponsive_socket_stop_returns_timeout_test() -> Nil {
 pub fn runtime_crash_during_stop_does_not_hide_later_exhaustion_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -733,7 +733,7 @@ fn crash_runtime_during_stop(sockets: beryl.Sockets) -> process.Pid {
 pub fn restart_intensity_exhaustion_restarts_outer_subtree_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -1066,7 +1066,7 @@ pub fn runtime_pid_reports_alive_when_running_test() -> Nil {
 
 pub fn runtime_pid_unavailable_before_start_test() -> Nil {
   let assert Ok(#(sockets, _spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
@@ -1081,7 +1081,7 @@ pub fn runtime_pid_unavailable_before_start_test() -> Nil {
 
 pub fn application_root_shutdown_tears_down_beryl_subtree_test() -> Nil {
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -1119,7 +1119,7 @@ pub fn application_root_shutdown_tears_down_beryl_subtree_test() -> Nil {
 pub fn partial_startup_failure_tears_down_beryl_subtree_test() -> Nil {
   use <- test_helper.with_isolated_caller(5000)
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,

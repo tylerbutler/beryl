@@ -14,7 +14,7 @@ fn start() -> presence.Presence {
 }
 
 fn start_distributed(
-  pubsub_instance: pubsub.PubSubConfig,
+  pubsub_instance: pubsub.PubsubConfig,
   replica: String,
 ) -> presence.Presence {
   let assert Ok(handle) =
@@ -108,7 +108,7 @@ pub fn subscription_updates_are_one_change_and_credit_is_single_use_test() -> Ni
   let assert presence.Delivery(1, presence.Changed([joined], [left])) =
     receive_event(events)
   joined.key |> should.equal(left.key)
-  { json.to_string(joined.meta) == json.to_string(left.meta) }
+  { json.to_string(joined.metadata) == json.to_string(left.metadata) }
   |> should.be_false
   presence.acknowledge(subscription, 0)
   process.receive(events, 50) |> should.be_error

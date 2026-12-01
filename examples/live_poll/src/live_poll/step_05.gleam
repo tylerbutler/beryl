@@ -11,7 +11,7 @@ pub fn main() -> Nil {
   let assert Ok(clock) = timer.start()
   let config =
     beryl.config(wire.phoenix_codec())
-    |> beryl.with_heartbeat(timeout_ms: 45_000)
+    |> beryl.with_heartbeat(timeout_milliseconds: 45_000)
     |> beryl.with_max_connections(500)
     |> beryl.with_max_connections_per_ip(20)
     |> beryl.with_max_inbound_frame_bytes(16_384)
@@ -21,7 +21,7 @@ pub fn main() -> Nil {
     |> beryl.with_topic_rate(pattern: "poll:*", per_second: 5, burst: 10)
 
   let assert Ok(#(sockets, child_specification)) =
-    channel.child_spec(
+    channel.supervised(
       config,
       handlers: channel_handler.handlers(polls, clock, 60_000),
     )

@@ -39,13 +39,13 @@ custom codec with total encoders, wrap its existing frames in `Ok`:
 let codec =
   codec.new(
     decode_text: wire.decode_message,
-    encode_reply: fn(join_ref, ref, topic, status, response) {
-      Ok(wire.reply_json(join_ref, ref, topic, status, response))
+    encode_reply: fn(join_reference, reference, topic, status, response) {
+      Ok(wire.reply_json(join_reference, reference, topic, status, response))
     },
     encode_push: fn(topic, event, payload) {
       Ok(wire.push(topic, event, payload))
     },
-    encode_heartbeat_reply: fn(ref) { Ok(wire.heartbeat_reply(ref)) },
+    encode_heartbeat_reply: fn(reference) { Ok(wire.heartbeat_reply(reference)) },
   )
 ```
 
@@ -112,14 +112,14 @@ It returns `InvalidJson` or `InvalidFormat` for malformed input.
 
 **`encode(msg)`** converts an `Inbound` to a Phoenix wire JSON string.
 
-**`reply_json(join_ref, ref, topic, status, response)`** creates a `phx_reply`
+**`reply_json(join_reference, reference, topic, status, response)`** creates a `phx_reply`
 frame. The `payload` field is
 `{"status": "ok"|"error", "response": <payload>}`.
 
 **`push(topic, event, payload)`** creates a server push. Server pushes use
 `null` for `join_ref` and `ref` because they do not answer a client message.
 
-**`heartbeat_reply(ref)`** creates the heartbeat acknowledgment. It uses topic
+**`heartbeat_reply(reference)`** creates the heartbeat acknowledgment. It uses topic
 `"phoenix"`, event `"phx_reply"`, status `"ok"`, and an empty response object.
 The client sends heartbeats with topic `"phoenix"` and event `"heartbeat"`.
 

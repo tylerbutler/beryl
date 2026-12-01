@@ -69,6 +69,6 @@ fn group_metas_by_key(
     let existing =
       dict.get(grouped, entry.key)
       |> result.unwrap([])
-    dict.insert(grouped, entry.key, [entry.meta, ..existing])
+    dict.insert(grouped, entry.key, [entry.metadata, ..existing])
   })
 }

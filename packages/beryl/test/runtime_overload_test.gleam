@@ -1468,7 +1468,7 @@ pub fn saturated_worker_rejects_notify_while_sibling_progresses_test() -> Nil {
   test_helper.wait_until(
     fn() {
       let assert Ok(snapshot) = channel.queue_snapshot(hot)
-      snapshot.oldest_age_ms > 0
+      snapshot.oldest_age_milliseconds > 0
     },
     1000,
     1,

@@ -103,8 +103,8 @@ pub fn optional_reply_helpers_preserve_exact_reference_test() -> Nil {
   let reference =
     socket.make_reply_reference(
       topic: "room:a",
-      join_ref: Some("jr-1"),
-      message_ref: Some("r-2"),
+      join_reference: Some("jr-1"),
+      message_reference: Some("r-2"),
     )
   let payload = json.object([#("reason", json.string("denied"))])
 

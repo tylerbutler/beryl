@@ -82,7 +82,7 @@ For apps with many topic families, or apps shaped like Phoenix Channels, use
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
-  channel.child_spec(
+  channel.supervised(
     beryl.config(wire.phoenix_codec()),
     handlers: channel_handler.handlers(polls, clock, 60_000),
   )
@@ -90,7 +90,7 @@ let assert Ok(#(sockets, child_specification)) =
 
 This excerpt comes from
 [`step_04.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/step_04.gleam).
-`channel.child_spec` takes the same `beryl.Config` as `beryl.child_spec`. It
+`channel.supervised` takes the same `beryl.Config` as `beryl.supervised`. It
 returns the same two values: a `beryl.Sockets` handle and a child specification
 for your supervisor.
 
@@ -214,7 +214,7 @@ beryl does not turn your state or info messages into `Dynamic`. Only the
 client payload is `Dynamic`, because it comes from the wire. That is true for
 both APIs.
 
-The channel layer is built on the public core API. It gives `beryl.child_spec`
+The channel layer is built on the public core API. It gives `beryl.supervised`
 its own raw `init` and `update` pair. It does not go around the runtime.
 
 ## Add a handler with different types

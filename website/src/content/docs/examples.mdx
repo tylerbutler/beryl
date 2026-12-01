@@ -41,7 +41,7 @@ gleam run
 
 | beryl feature | How it's used |
 |---|---|
-| **Channel composition** | One `channel.child_spec` handler table owns `cursor:*`, `room:*`, and the `document:` prefix |
+| **Channel composition** | One `channel.supervised` handler table owns `cursor:*`, `room:*`, and the `document:` prefix |
 | **Per-channel state** | Each joined topic keeps its own private state; the layer prunes it on close |
 | **Join and close actions** | Join and termination callbacks return actions that beryl runs in list order |
 | **Per-pattern rate limits** | `with_topic_rate` gives cursor traffic a higher limit than chat and document traffic |
@@ -142,7 +142,7 @@ This example uses parts of the beryl API that the cursor example does not use:
 | **Groups** | Three rooms (`general`, `random`, `help`) organised in a named group |
 | **Session presence (ETS)** | The example-local `session_presence` tracker stores online users and typing metadata in ETS |
 | **System messages** | "user joined" / "user left" broadcasts from join and termination actions |
-| **Multiple topics** | `lobby` and `room:*` handlers compose in one `channel.child_spec` table |
+| **Multiple topics** | `lobby` and `room:*` handlers compose in one `channel.supervised` table |
 | **Rate limiting** | `with_join_rate` (5/sec) and `with_channel_rate` (10/sec/channel) |
 
 ### How it fits together

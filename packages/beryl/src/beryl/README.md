@@ -20,14 +20,14 @@ internal module remains an implementation detail.
   `socket.gleam:ConnectInfo`, `socket.gleam:Sender`, `socket.gleam:empty_seed`,
   `socket.gleam:reply_ok`, `socket.gleam:notify`, `socket.gleam:queue_snapshot`).
 - `channel` provides typed `Handler`, `JoinContext`, `Message`, `Sender`,
-  phase-indexed `Action`, `JoinResult`, and `Next`. `handler` and `child_spec`
+  phase-indexed `Action`, `JoinResult`, and `Next`. `handler` and `supervised`
   register routes; `accept`/`reject` decide joins; `next`/`stay`/`close` decide
   updates. `on_message`, `on_info`, `on_presence`, and `on_terminate` install
   callbacks. Builders attach replies, actions, and presence. Action helpers
   cover pushes, broadcasts, replies/discard, and presence operations
   (`channel.gleam:Handler`, `channel.gleam:JoinContext`, `channel.gleam:Message`,
   `channel.gleam:Sender`, `channel.gleam:Action`, `channel.gleam:JoinResult`,
-  `channel.gleam:Next`, `channel.gleam:handler`, `channel.gleam:child_spec`,
+  `channel.gleam:Next`, `channel.gleam:handler`, `channel.gleam:supervised`,
   `channel.gleam:accept`, `channel.gleam:reject`, `channel.gleam:next`,
   `channel.gleam:stay`, `channel.gleam:close`, `channel.gleam:on_message`,
   `channel.gleam:on_info`, `channel.gleam:on_presence`,
@@ -52,7 +52,7 @@ internal module remains an implementation detail.
 - `presence` defines opaque `Presence`, `Config`, `Diff`, and subscriptions,
   plus entries/events, `DiffScope`, and mutation errors. Configuration builders
   select PubSub, queue limits, telemetry, intervals, timeouts, and `on_diff`.
-  `child_spec`, `track`, `update`, `untrack`, `untrack_all`, `list`, `get_by_key`,
+  `supervised`, `track`, `update`, `untrack`, `untrack_all`, `list`, `get_by_key`,
   `count`, and `queue_snapshot` operate on the handle. Diff construction and
   accessors expose scope, topics, joins, and leaves
   (`presence.gleam:Presence`, `presence.gleam:Config`, `presence.gleam:Diff`,
@@ -62,7 +62,7 @@ internal module remains an implementation detail.
   `presence.gleam:with_pubsub`, `presence.gleam:with_queue_limits`,
   `presence.gleam:with_telemetry`, `presence.gleam:with_broadcast_interval`,
   `presence.gleam:with_call_timeout`, `presence.gleam:with_on_diff`,
-  `presence.gleam:child_spec`, `presence.gleam:track`, `presence.gleam:update`,
+  `presence.gleam:supervised`, `presence.gleam:track`, `presence.gleam:update`,
   `presence.gleam:untrack`, `presence.gleam:untrack_all`, `presence.gleam:list`,
   `presence.gleam:get_by_key`, `presence.gleam:count`,
   `presence.gleam:queue_snapshot`, `presence.gleam:diff`,
@@ -70,25 +70,25 @@ internal module remains an implementation detail.
   `presence.gleam:diff_joins`, `presence.gleam:diff_leaves`).
 - [Presence wire encoding](./presence/README.md) exposes `encode_diff` and
   `encode_state`, including the scope obligation for publishers.
-- `pubsub` exposes `PubSub`, `PubSubConfig`, `Message`, `PubSubFrom`,
-  `Subscriber`, and `PubSubError`; configuration/startup, join/leave/selecting,
+- `pubsub` exposes `Pubsub`, `PubsubConfig`, `Message`, `PubsubFrom`,
+  `Subscriber`, and `PubsubError`; configuration/startup, join/leave/selecting,
   cluster/local broadcasts, sender exclusion, and subscriber queries
-  (`pubsub.gleam:PubSub`, `pubsub.gleam:PubSubConfig`, `pubsub.gleam:Message`,
-  `pubsub.gleam:PubSubFrom`, `pubsub.gleam:Subscriber`,
-  `pubsub.gleam:PubSubError`, `pubsub.gleam:describe_error`,
+  (`pubsub.gleam:Pubsub`, `pubsub.gleam:PubsubConfig`, `pubsub.gleam:Message`,
+  `pubsub.gleam:PubsubFrom`, `pubsub.gleam:Subscriber`,
+  `pubsub.gleam:PubsubError`, `pubsub.gleam:describe_error`,
   `pubsub.gleam:default_config`, `pubsub.gleam:config_with_scope`,
   `pubsub.gleam:start`, `pubsub.gleam:subscriber`, `pubsub.gleam:join`,
   `pubsub.gleam:leave`, `pubsub.gleam:selecting`, `pubsub.gleam:broadcast`,
   `pubsub.gleam:broadcast_from`, `pubsub.gleam:broadcast_from_socket`,
   `pubsub.gleam:local_broadcast`, `pubsub.gleam:subscribers`,
   `pubsub.gleam:subscriber_count`).
-- `group` exposes in-memory `Groups`, configuration, and errors; `child_spec`,
-  `child_spec_with_config`, `create`, `delete`, `add`, `remove`, `topics`,
+- `group` exposes in-memory `Groups`, configuration, and errors; `supervised`,
+  `supervised_with_config`, `create`, `delete`, `add`, `remove`, `topics`,
   `list_groups`, and `broadcast` manage named sets of topics
   (`group.gleam:Groups`, `group.gleam:Config`, `group.gleam:GroupError`,
   `group.gleam:BroadcastError`, `group.gleam:default_config`,
-  `group.gleam:with_call_timeout`, `group.gleam:child_spec`,
-  `group.gleam:child_spec_with_config`, `group.gleam:create`,
+  `group.gleam:with_call_timeout`, `group.gleam:supervised`,
+  `group.gleam:supervised_with_config`, `group.gleam:create`,
   `group.gleam:delete`, `group.gleam:add`, `group.gleam:remove`,
   `group.gleam:topics`, `group.gleam:list_groups`, `group.gleam:broadcast`).
 - `snapshot` exposes `Snapshot`, `SnapshotError`, `get`, queue occupancy, and

@@ -1,4 +1,4 @@
-//// Shared helpers for supervised app-side dispatch (`beryl.child_spec`) tests.
+//// Shared helpers for supervised app-side dispatch (`beryl.supervised`) tests.
 ////
 //// Sockets are driven through the public transport SPI so the tests
 //// exercise the same path a real transport uses. Outbound frames are
@@ -43,7 +43,7 @@ pub fn start_app(
   init init: fn(socket.ConnectInfo(message)) -> #(model, List(socket.Effect)),
   update update: fn(model, socket.Input(message)) -> socket.Next(model),
 ) -> Result(beryl.Sockets, beryl.ConfigError) {
-  use #(sockets, spec) <- result.try(beryl.child_spec(config, init:, update:))
+  use #(sockets, spec) <- result.try(beryl.supervised(config, init:, update:))
   let assert Ok(_) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -129,14 +129,14 @@ pub fn join(
   channels: beryl.Sockets,
   socket_id: String,
   topic_name: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
 ) -> Nil {
   route(
     channels,
     socket_id,
     "[\""
-      <> join_ref
+      <> join_reference
       <> "\",\""
       <> ref
       <> "\",\""
@@ -172,10 +172,10 @@ pub fn join_ok(
   frames: process.Subject(String),
   socket_id: String,
   topic_name: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
 ) -> Nil {
-  join(channels, socket_id, topic_name, join_ref, ref)
+  join(channels, socket_id, topic_name, join_reference, ref)
   recv(frames) |> string.contains("\"status\":\"ok\"") |> should.be_true
 }
 

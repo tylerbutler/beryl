@@ -1,4 +1,4 @@
-//// Integration coverage for the dispatch adapter: `child_spec` compiles
+//// Integration coverage for the dispatch adapter: `supervised` compiles
 //// a handler table into beryl's `init`/`update` pair, and every
 //// assertion below is made through beryl's public transport SPI, on real
 //// wire frames, against a real running system.

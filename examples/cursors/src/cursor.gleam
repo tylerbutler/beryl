@@ -27,7 +27,7 @@ pub fn main() -> Nil {
     |> beryl.with_message_rate(per_second: 30, burst: 60)
 
   let assert Ok(#(channels, beryl_specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       config,
       init: cursor_app.cursor_rooms_init,
       update: cursor_app.cursor_rooms_update(context),

@@ -25,7 +25,7 @@ Topic groups
  ## Example
 
  ```gleam
- let #(groups, groups_specification) = group.child_spec()
+ let #(groups, groups_specification) = group.supervised()
  let assert Ok(_root) =
    static_supervisor.new(static_supervisor.OneForOne)
    |> static_supervisor.add(groups_specification)
@@ -52,13 +52,13 @@ Topic groups
   <ul>
 <li><a href="#api-function-add"><code>add</code></a></li>
 <li><a href="#api-function-broadcast"><code>broadcast</code></a></li>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
-<li><a href="#api-function-child_spec_with_config"><code>child_spec_with_config</code></a></li>
 <li><a href="#api-function-create"><code>create</code></a></li>
 <li><a href="#api-function-default_config"><code>default_config</code></a></li>
 <li><a href="#api-function-delete"><code>delete</code></a></li>
 <li><a href="#api-function-list_groups"><code>list_groups</code></a></li>
 <li><a href="#api-function-remove"><code>remove</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
+<li><a href="#api-function-supervised_with_config"><code>supervised_with_config</code></a></li>
 <li><a href="#api-function-topics"><code>topics</code></a></li>
 <li><a href="#api-function-with_call_timeout"><code>with_call_timeout</code></a></li>
   </ul>
@@ -234,31 +234,6 @@ Broadcast a message to all topics in a group.
 
  Actor-call failures are returned inside `GroupLookupFailed`.
 
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
-
-### `child_spec`
-
-```gleam
-pub fn child_spec() -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
-```
-
-Build the supervised groups actor with the default configuration.
-
- Add the returned child specification to your application's supervisor.
- The returned handle is name-backed, so it reaches the replacement actor
- after a supervised restart. Group definitions are in-memory state and are
- reset by a restart.
-
-<div class="api-entry-anchor" id="api-function-child_spec_with_config" aria-hidden="true"></div>
-
-### `child_spec_with_config`
-
-```gleam
-pub fn child_spec_with_config(Config) -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
-```
-
-Build the supervised groups actor with a custom configuration.
-
 <div class="api-entry-anchor" id="api-function-create" aria-hidden="true"></div>
 
 ### `create`
@@ -330,6 +305,31 @@ Remove a topic from a group.
 
  Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
  configured call timeout (5 seconds by default).
+
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised() -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
+```
+
+Build the supervised groups actor with the default configuration.
+
+ Add the returned child specification to your application's supervisor.
+ The returned handle is name-backed, so it reaches the replacement actor
+ after a supervised restart. Group definitions are in-memory state and are
+ reset by a restart.
+
+<div class="api-entry-anchor" id="api-function-supervised_with_config" aria-hidden="true"></div>
+
+### `supervised_with_config`
+
+```gleam
+pub fn supervised_with_config(Config) -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
+```
+
+Build the supervised groups actor with a custom configuration.
 
 <div class="api-entry-anchor" id="api-function-topics" aria-hidden="true"></div>
 

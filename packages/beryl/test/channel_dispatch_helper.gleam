@@ -27,7 +27,7 @@ pub fn start(
   handlers handlers: List(channel.Handler),
 ) -> beryl.Sockets {
   let assert Ok(#(sockets, child_specification)) =
-    channel.child_spec(config, handlers: handlers)
+    channel.supervised(config, handlers: handlers)
     as "the handler table and config are valid"
   let assert Ok(_) =
     static_supervisor.new(static_supervisor.OneForOne)
@@ -76,11 +76,11 @@ pub fn text_only_codec() -> codec.Codec {
     encode_push: codec.encode_push(phoenix),
     encode_heartbeat_reply: codec.encode_heartbeat_reply(phoenix),
   )
-  |> codec.with_close_encoder(fn(join_ref, topic) {
-    Ok(wire.channel_close(join_ref, topic))
+  |> codec.with_close_encoder(fn(join_reference, topic) {
+    Ok(wire.channel_close(join_reference, topic))
   })
-  |> codec.with_error_encoder(fn(join_ref, topic) {
-    Ok(wire.channel_error(join_ref, topic))
+  |> codec.with_error_encoder(fn(join_reference, topic) {
+    Ok(wire.channel_error(join_reference, topic))
   })
 }
 
@@ -128,10 +128,10 @@ pub fn join(
   channels: beryl.Sockets,
   socket_id: String,
   topic_name: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
 ) -> Nil {
-  join_with(channels, socket_id, topic_name, join_ref, ref, "{}")
+  join_with(channels, socket_id, topic_name, join_reference, ref, "{}")
 }
 
 /// Send a `phx_join` carrying a raw JSON payload.
@@ -139,7 +139,7 @@ pub fn join_with(
   channels: beryl.Sockets,
   socket_id: String,
   topic_name: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
   payload: String,
 ) -> Nil {
@@ -147,7 +147,7 @@ pub fn join_with(
     channels,
     socket_id,
     "[\""
-      <> join_ref
+      <> join_reference
       <> "\",\""
       <> ref
       <> "\",\""
@@ -163,14 +163,14 @@ pub fn leave(
   channels: beryl.Sockets,
   socket_id: String,
   topic_name: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
 ) -> Nil {
   route(
     channels,
     socket_id,
     "[\""
-      <> join_ref
+      <> join_reference
       <> "\",\""
       <> ref
       <> "\",\""

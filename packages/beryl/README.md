@@ -34,10 +34,10 @@ JavaScript target.
 
 ## Interface
 
-- `beryl.config(codec)` and `beryl.child_spec` build typed app dispatch;
+- `beryl.config(codec)` and `beryl.supervised` build typed app dispatch;
   configuration builders set limits, PubSub, presence, logging, and telemetry.
   `stop`, `broadcast`, `broadcast_from`, and `broadcast_presence_diff` operate
-  on opaque `Sockets` (`src/beryl.gleam:config`, `src/beryl.gleam:child_spec`,
+  on opaque `Sockets` (`src/beryl.gleam:config`, `src/beryl.gleam:supervised`,
   `src/beryl.gleam:stop`, `src/beryl.gleam:broadcast`,
   `src/beryl.gleam:broadcast_from`, `src/beryl.gleam:broadcast_presence_diff`).
 - [Source contracts](./src/README.md) index the entry module, native support,

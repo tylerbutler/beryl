@@ -1,0 +1,24 @@
+package = "beryl"
+kind = "Changed"
+body = '''
+#### Reference and metadata names are spelled out.
+
+  Labels, fields, and functions that used `ref` now use `reference`, and names
+  that used `join_ref` now use `join_reference`. This changes the
+  `beryl/wire/codec.inbound` and `apply_encode_*` labels, the
+  `beryl/wire.binary_push` and `binary_reply` labels, and the
+  `beryl_protocol` message fields. `codec.inbound_ref` and
+  `codec.inbound_join_ref` are now `inbound_reference` and
+  `inbound_join_reference`. `beryl_protocol.joined_ref`, `instance_ref`, and
+  `stale_join_ref` are now `joined_reference`, `instance_reference`, and
+  `stale_join_reference`. `presence.UnknownRef(ref:)` is now
+  `presence.UnknownReference(reference:)`.
+
+  Presence metadata uses `metadata` in place of `meta`. Update
+  `presence.PresenceEntry(metadata:)`, `socket.PresenceTrack(metadata:)`, and
+  `channel.with_presence(metadata:)`.
+
+  The wire format does not change. Phoenix clients still receive `join_ref`,
+  `ref`, and `metas`, and `beryl_protocol.export` snapshots keep their keys.
+
+'''

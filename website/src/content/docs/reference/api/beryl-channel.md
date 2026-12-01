@@ -105,7 +105,7 @@ The channel composition surface: a channel is a topic pattern paired
   <ul>
 <li><a href="#api-type-action"><code>Action</code></a></li>
 <li><a href="#api-type-active"><code>Active</code></a></li>
-<li><a href="#api-type-childspecerror"><code>ChildSpecError</code></a></li>
+<li><a href="#api-type-childspecificationerror"><code>ChildSpecificationError</code></a></li>
 <li><a href="#api-type-closing"><code>Closing</code></a></li>
 <li><a href="#api-type-handler"><code>Handler</code></a></li>
 <li><a href="#api-type-joincontext"><code>JoinContext</code></a></li>
@@ -122,7 +122,6 @@ The channel composition surface: a channel is a topic pattern paired
 <li><a href="#api-function-broadcast"><code>broadcast</code></a></li>
 <li><a href="#api-function-broadcast_from"><code>broadcast_from</code></a></li>
 <li><a href="#api-function-broadcast_presence"><code>broadcast_presence</code></a></li>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
 <li><a href="#api-function-close"><code>close</code></a></li>
 <li><a href="#api-function-discard_reply"><code>discard_reply</code></a></li>
 <li><a href="#api-function-handler"><code>handler</code></a></li>
@@ -142,6 +141,7 @@ The channel composition surface: a channel is a topic pattern paired
 <li><a href="#api-function-reply_error"><code>reply_error</code></a></li>
 <li><a href="#api-function-reply_ok"><code>reply_ok</code></a></li>
 <li><a href="#api-function-stay"><code>stay</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
 <li><a href="#api-function-with_actions"><code>with_actions</code></a></li>
 <li><a href="#api-function-with_presence"><code>with_presence</code></a></li>
 <li><a href="#api-function-with_reply"><code>with_reply</code></a></li>
@@ -175,12 +175,12 @@ pub type Active
 
 Marker for actions valid while a channel is active.
 
-<div class="api-entry-anchor" id="api-type-childspecerror" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-type-childspecificationerror" aria-hidden="true"></div>
 
-### `ChildSpecError`
+### `ChildSpecificationError`
 
 ```gleam
-pub type ChildSpecError {
+pub type ChildSpecificationError {
   InvalidPattern(
     pattern: String,
     reason: topic.TopicError
@@ -415,50 +415,6 @@ Broadcast a presence snapshot for this channel's topic to every
  subscriber, with the same apply-time `encode` semantics as
  [`push_presence`](#push_presence).
 
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
-
-### `child_spec`
-
-```gleam
-pub fn child_spec(
-  beryl.Config,
-  handlers: List(Handler)
-) -> Result(#(beryl.Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ChildSpecError)
-```
-
-Build a channel system's supervision child specification for embedding
- in an application's supervision tree.
-
- Like `beryl.child_spec`, this function reports only errors that it can
- detect before the tree starts. It validates the handler table first and
- then validates `beryl.Config`. You can use the returned `beryl.Sockets`
- after the owning tree starts.
-
- A successful call permanently allocates three Erlang registered-name
- atoms, or five when the connection limiter is enabled, before the
- supervisor starts. Dropping the specification does not reclaim them.
- Construct it once per long-lived system and reuse it across supervised
- restarts; restarting from the same specification allocates no new names.
-
- For config-only checks, use `beryl.validate_config`, which allocates no
- names. It validates only the core configuration, not handler patterns or
- duplicate registrations. This constructor validates both.
-
- #### Example
-
- ```gleam
- let assert Ok(#(sockets, child_specification)) =
-   channel.child_spec(
-     beryl.config(wire.phoenix_codec()),
-     handlers: [room.channel()],
-   )
-
- let assert Ok(_root) =
-   static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(child_specification)
-   |> static_supervisor.start()
- ```
-
 <div class="api-entry-anchor" id="api-function-close" aria-hidden="true"></div>
 
 ### `close`
@@ -506,7 +462,7 @@ Register a channel for every topic matching `pattern`.
 
  `pattern` uses beryl's topic pattern syntax (`"room:lobby"`,
  `"room:*"`, `"document:*:ops"`, `"*"`) and is validated when the
- handler table is used by `channel.child_spec`.
+ handler table is used by `channel.supervised`.
 
  `join` receives one [`JoinContext`](#joincontext) containing connection
  data, the concrete topic, wildcard captures, and the payload.
@@ -848,6 +804,50 @@ Stay joined with the given state and no actions.
  This does not release a message's reply reference. Use
  `next(state, [discard_reply(message.reply)])` to ignore a client message.
 
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised(
+  beryl.Config,
+  handlers: List(Handler)
+) -> Result(#(beryl.Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ChildSpecificationError)
+```
+
+Build a channel system's supervision child specification for embedding
+ in an application's supervision tree.
+
+ Like `beryl.supervised`, this function reports only errors that it can
+ detect before the tree starts. It validates the handler table first and
+ then validates `beryl.Config`. You can use the returned `beryl.Sockets`
+ after the owning tree starts.
+
+ A successful call permanently allocates three Erlang registered-name
+ atoms, or five when the connection limiter is enabled, before the
+ supervisor starts. Dropping the specification does not reclaim them.
+ Construct it once per long-lived system and reuse it across supervised
+ restarts; restarting from the same specification allocates no new names.
+
+ For config-only checks, use `beryl.validate_config`, which allocates no
+ names. It validates only the core configuration, not handler patterns or
+ duplicate registrations. This constructor validates both.
+
+ #### Example
+
+ ```gleam
+ let assert Ok(#(sockets, child_specification)) =
+   channel.supervised(
+     beryl.config(wire.phoenix_codec()),
+     handlers: [room.channel()],
+   )
+
+ let assert Ok(_root) =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(child_specification)
+   |> static_supervisor.start()
+ ```
+
 <div class="api-entry-anchor" id="api-function-with_actions" aria-hidden="true"></div>
 
 ### `with_actions`
@@ -884,7 +884,7 @@ Add ordered actions to an accepted join.
 pub fn with_presence(
   JoinResult(a, b),
   key: String,
-  meta: json.Json
+  metadata: json.Json
 ) -> JoinResult(a, b)
 ```
 
@@ -921,7 +921,7 @@ Track this connection and send a Phoenix-compatible presence snapshot
  channel.accept(state)
  |> channel.with_presence(
    key: "user:alice",
-   meta: json.object([#("status", json.string("online"))]),
+   metadata: json.object([#("status", json.string("online"))]),
  )
  ```
 

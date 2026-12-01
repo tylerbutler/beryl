@@ -18,14 +18,14 @@ Clients do not receive group information.
 import beryl/group
 import gleam/otp/static_supervisor
 
-let #(groups, groups_specification) = group.child_spec()
+let #(groups, groups_specification) = group.supervised()
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
   |> static_supervisor.add(groups_specification)
   |> static_supervisor.start()
 ```
 
-`group.child_spec()` returns a stable `Groups` handle. Add its child
+`group.supervised()` returns a stable `Groups` handle. Add its child
 specification to the application supervisor before you use the handle.
 
 Synchronous group operations wait up to 5 seconds for the actor by default.
@@ -35,7 +35,7 @@ Configure a different timeout when starting the actor:
 let config =
   group.default_config()
   |> group.with_call_timeout(10_000)
-let #(groups, groups_specification) = group.child_spec_with_config(config)
+let #(groups, groups_specification) = group.supervised_with_config(config)
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
   |> static_supervisor.add(groups_specification)
@@ -163,7 +163,7 @@ import gleam/json
 import gleam/otp/static_supervisor
 
 // At startup
-let #(groups, groups_specification) = group.child_spec()
+let #(groups, groups_specification) = group.supervised()
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
   |> static_supervisor.add(groups_specification)
@@ -190,7 +190,7 @@ let assert Ok(Nil) = group.delete(groups, "team:eng")
 
 ## Restarts and node limits
 
-Start the groups actor with `group.child_spec`. Its handle uses a stable
+Start the groups actor with `group.supervised`. Its handle uses a stable
 registered name and reaches the replacement actor after a supervised restart.
 The actor keeps group definitions and topic memberships in memory. A restart
 clears them.

@@ -123,7 +123,7 @@ pub type Model {
   Anonymous
 }
 
-beryl.child_spec(
+beryl.supervised(
   config,
   init: fn(info: socket.ConnectInfo(Message)) {
     #(model_from_metadata(info.seed.metadata), [])

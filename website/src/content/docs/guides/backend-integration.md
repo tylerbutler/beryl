@@ -21,7 +21,7 @@ Browser ──WebSocket──► beryl ◄──HTTP POST /internal/publish─�
 ```
 
 Either API can provide the `beryl.Sockets` handle.
-`beryl.child_spec` and `channel.child_spec` return the same handle type.
+`beryl.supervised` and `channel.supervised` return the same handle type.
 `beryl.broadcast` works the same with both APIs.
 
 ## Add a private publish endpoint

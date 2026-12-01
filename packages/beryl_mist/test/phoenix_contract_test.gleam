@@ -45,7 +45,7 @@ fn stop_supervisor(pid: process.Pid) -> Nil
 
 type Frame {
   Frame(
-    join_ref: Option(String),
+    join_reference: Option(String),
     ref: Option(String),
     topic: String,
     event: String,
@@ -65,14 +65,26 @@ type Serializer {
 
 fn json_serializer() -> Serializer {
   Serializer(
-    join: fn(join_ref, ref, topic, payload) {
-      encode_json_frame(Some(join_ref), Some(ref), topic, "phx_join", payload)
+    join: fn(join_reference, ref, topic, payload) {
+      encode_json_frame(
+        Some(join_reference),
+        Some(ref),
+        topic,
+        "phx_join",
+        payload,
+      )
     },
-    leave: fn(join_ref, ref, topic, payload) {
-      encode_json_frame(Some(join_ref), Some(ref), topic, "phx_leave", payload)
+    leave: fn(join_reference, ref, topic, payload) {
+      encode_json_frame(
+        Some(join_reference),
+        Some(ref),
+        topic,
+        "phx_leave",
+        payload,
+      )
     },
-    event: fn(join_ref, ref, topic, event, payload) {
-      encode_json_frame(Some(join_ref), Some(ref), topic, event, payload)
+    event: fn(join_reference, ref, topic, event, payload) {
+      encode_json_frame(Some(join_reference), Some(ref), topic, event, payload)
     },
     heartbeat: fn(ref) {
       encode_json_frame(
@@ -88,7 +100,7 @@ fn json_serializer() -> Serializer {
 }
 
 fn encode_json_frame(
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   topic: String,
   event: String,
@@ -96,7 +108,7 @@ fn encode_json_frame(
 ) -> String {
   json.to_string(
     json.preprocessed_array([
-      option_to_json(join_ref),
+      option_to_json(join_reference),
       option_to_json(ref),
       json.string(topic),
       json.string(event),
@@ -114,13 +126,13 @@ fn option_to_json(value: Option(String)) -> Json {
 
 fn decode_json_frame(raw: String) -> Result(Frame, Nil) {
   let decoder = {
-    use join_ref <- decode.subfield([0], decode.optional(decode.string))
+    use join_reference <- decode.subfield([0], decode.optional(decode.string))
     use ref <- decode.subfield([1], decode.optional(decode.string))
     use topic <- decode.subfield([2], decode.string)
     use event <- decode.subfield([3], decode.string)
     use payload <- decode.subfield([4], decode.dynamic)
     decode.success(Frame(
-      join_ref: join_ref,
+      join_reference: join_reference,
       ref: ref,
       topic: topic,
       event: event,
@@ -170,12 +182,12 @@ fn dynamic_field(payload: dynamic.Dynamic, field: String) -> dynamic.Dynamic {
 fn assert_reply(
   serializer: Serializer,
   raw: String,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: String,
   topic: String,
 ) -> Frame {
   let assert Ok(frame) = serializer.decode(raw)
-  frame.join_ref |> should.equal(join_ref)
+  frame.join_reference |> should.equal(join_reference)
   frame.ref |> should.equal(Some(ref))
   frame.topic |> should.equal(topic)
   frame.event |> should.equal("phx_reply")
@@ -349,7 +361,7 @@ pub fn json_contract_join_custom_broadcast_heartbeat_leave_test() -> Nil {
     )
   let pushed = latest_text_message(client)
   let assert Ok(push_frame) = serializer.decode(pushed)
-  push_frame.join_ref |> should.equal(None)
+  push_frame.join_reference |> should.equal(None)
   push_frame.ref |> should.equal(None)
   push_frame.topic |> should.equal("room:lobby")
   push_frame.event |> should.equal("pushed")
@@ -366,7 +378,7 @@ pub fn json_contract_join_custom_broadcast_heartbeat_leave_test() -> Nil {
     )
   let broadcast = latest_text_message(client)
   let assert Ok(broadcast_frame) = serializer.decode(broadcast)
-  broadcast_frame.join_ref |> should.equal(None)
+  broadcast_frame.join_reference |> should.equal(None)
   broadcast_frame.ref |> should.equal(None)
   broadcast_frame.topic |> should.equal("room:lobby")
   broadcast_frame.event |> should.equal("announcement")

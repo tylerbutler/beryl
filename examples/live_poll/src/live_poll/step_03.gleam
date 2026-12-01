@@ -9,7 +9,7 @@ pub fn main() -> Nil {
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
   let assert Ok(#(sockets, child_specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: raw.init,
       update: raw.update(raw.Timed, polls, clock, 60_000),

@@ -43,7 +43,7 @@ pub fn tampered_session_is_rejected_test() {
 
 pub fn dashboard_join_requires_authenticated_metadata_test() {
   let assert Ok(#(channels, specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       dashboard.channel(),
     ])
   let assert Ok(_) =

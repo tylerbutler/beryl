@@ -1,0 +1,14 @@
+package = "beryl"
+kind = "Changed"
+body = '''
+#### Telemetry and log labels are spelled out.
+
+  The transport upgrade `outcome` value `auth_rejected` is now
+  `authentication_rejected`. The `[:beryl, :queue, :occupancy]` measurement
+  `oldest_age_ms` is now `oldest_age_milliseconds`. Presence log metadata uses
+  `operation_id` in place of `op_id`.
+
+  Update telemetry handlers, dashboards, and log queries that match the old
+  values. Event names and the other labels do not change.
+
+'''

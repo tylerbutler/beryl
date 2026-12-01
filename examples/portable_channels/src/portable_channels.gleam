@@ -58,7 +58,7 @@ pub fn new_connection(
       max_event_bytes: 64,
       max_channels: 1,
       max_pending: 64,
-      heartbeat_timeout_ms: heartbeat_timeout_ms,
+      heartbeat_timeout_milliseconds: heartbeat_timeout_ms,
     )
     |> result.map_error(Protocol),
   )
@@ -95,18 +95,18 @@ fn receive(
       protocol.Join(
         incoming.topic,
         incoming.payload,
-        incoming.join_ref,
+        incoming.join_reference,
         incoming.ref,
       )
     "phx_leave", _ ->
-      protocol.Leave(incoming.topic, incoming.join_ref, incoming.ref)
+      protocol.Leave(incoming.topic, incoming.join_reference, incoming.ref)
     "heartbeat", "phoenix" -> protocol.Heartbeat(incoming.ref)
     event, topic ->
       protocol.Message(
         topic,
         event,
         incoming.payload,
-        incoming.join_ref,
+        incoming.join_reference,
         incoming.ref,
       )
   }
@@ -312,17 +312,29 @@ fn convert(
 
 fn encode(outbound: protocol.Outbound) -> Result(frame.WireData, HostError) {
   case outbound {
-    protocol.ReplyMessage(join_ref, ref, topic, status, payload) ->
-      phoenix.reply(join_ref, ref, topic, status == protocol.StatusOk, payload)
+    protocol.ReplyMessage(join_reference, ref, topic, status, payload) ->
+      phoenix.reply(
+        join_reference,
+        ref,
+        topic,
+        status == protocol.StatusOk,
+        payload,
+      )
     protocol.PushMessage(topic, event, payload) ->
       phoenix.encode(None, None, topic, event, payload)
-    protocol.TerminalMessage(join_ref, topic, reason) -> {
+    protocol.TerminalMessage(join_reference, topic, reason) -> {
       let event = case reason {
         protocol.Normal | protocol.Shutdown | protocol.HeartbeatTimeout ->
           frame.close_event
         protocol.Fault(_) -> frame.error_event
       }
-      phoenix.encode(join_ref, join_ref, topic, event, json.object([]))
+      phoenix.encode(
+        join_reference,
+        join_reference,
+        topic,
+        event,
+        json.object([]),
+      )
     }
     protocol.HeartbeatReply(ref) ->
       phoenix.reply(None, ref, frame.heartbeat_topic, True, json.object([]))

@@ -54,7 +54,7 @@ state. It does not receive `phx_reply`.
    layer rejects an unclaimed topic with `{"reason": "unmatched topic"}`.
 
 2. **Is `beryl.Sockets` passed to the transport?** Pass the `channels` value
-   from `beryl.child_spec` or `channel.child_spec` to the selected transport
+   from `beryl.supervised` or `channel.supervised` to the selected transport
    after its child specification starts:
    ```gleam
    beryl_ewe.handler(channels, config, http_fallback)
@@ -100,7 +100,7 @@ receive a reply or push.
 
 ## Channel handler problems
 
-### `child_spec` returns a handler error
+### `supervised` returns a handler error
 
 - `InvalidPattern(pattern, reason)` means the pattern is not valid
   `beryl/topic` syntax. `reason` is the nested `TopicError` (`EmptyTopic` or
@@ -280,7 +280,7 @@ recent joins or leaves.
 1. **Client heartbeat interval vs. server timeout.** The Phoenix JS client
    sends heartbeats every 30 s by default. The beryl default server timeout is
    60 s, which leaves time for a delayed heartbeat reply. If you lower
-   `heartbeat_timeout_ms`, keep the client interval at or below half the server
+   the `with_heartbeat` timeout, keep the client interval at or below half the server
    timeout.
 
 2. **Load balancer idle timeout.** Some load balancers (AWS ALB, nginx) have their own WebSocket idle timeouts. Set the load balancer timeout to be longer than the client heartbeat interval, or configure load-balancer-level keepalives.
@@ -353,7 +353,7 @@ This prevents proxy idle disconnects.
 
 1. **Check the restart budget.** The supervised runtime restarts after a crash.
    After 3 restarts in 5 seconds, the supervisor stops and sends the failure to
-   the process that called `child_spec`. Check the logs for the first crash.
+   the process that called `supervised`. Check the logs for the first crash.
 
 2. **Check the failure scope.** beryl catches crashes in `init` and `update`
    and limits them to one socket or topic. A fault elsewhere in a socket actor
