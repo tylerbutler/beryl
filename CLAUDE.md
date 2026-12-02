@@ -78,7 +78,7 @@ packages/
 ├── beryl/                         # Core library package
 │   ├── gleam.toml
 │   ├── src/
-│   │   ├── beryl.gleam            # Main public API (config, child_spec, stop, broadcast)
+│   │   ├── beryl.gleam            # Main public API (config, supervised, stop, broadcast)
 │   │   ├── beryl_ffi.erl          # Erlang FFI (timing, admission atomics, validated PubSub coercion)
 │   │   ├── beryl_pubsub_ffi.erl   # Small PubSub startup and OTP compatibility FFI
 │   │   └── beryl/

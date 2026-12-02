@@ -22,7 +22,7 @@ pub fn main() -> Nil {
   let assert Ok(static_directory) = static.priv_static("chatroom")
   let assert Ok(presence_tracker) = session_presence.start()
 
-  let #(groups, groups_specification) = group.child_spec()
+  let #(groups, groups_specification) = group.supervised()
   let assert Ok(hub) = broadcast_hub.start()
 
   let context =
@@ -39,9 +39,9 @@ pub fn main() -> Nil {
     |> beryl.with_channel_rate(per_second: 10, burst: 20)
 
   let assert Ok(#(channels, beryl_specification)) =
-    channel.child_spec(config, handlers: chat_app.handlers(context))
+    channel.supervised(config, handlers: chat_app.handlers(context))
   let assert Ok(#(tutorial_channels, tutorial_specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       phoenix_tutorial.room(),
     ])
   session_presence.configure(presence_tracker, channels)

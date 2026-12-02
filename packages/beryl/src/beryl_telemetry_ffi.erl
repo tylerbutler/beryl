@@ -6,7 +6,7 @@ execute({queue_occupancy,
           HighItems, HighBytes, Rejected, Cancelled, Age}, Outcome}) ->
     telemetry:execute([beryl, queue, occupancy],
         #{items => Items, bytes => Bytes, high_items => HighItems,
-          high_bytes => HighBytes, oldest_age_ms => Age,
+          high_bytes => HighBytes, oldest_age_milliseconds => Age,
           rejected => Rejected, cancelled => Cancelled,
           max_items => MaxItems, max_bytes => MaxBytes},
         #{boundary => Boundary, outcome => queue_outcome(Outcome)}),
@@ -95,7 +95,7 @@ queue_outcome(queue_rejected) -> rejected.
 outcome(upgrade_succeeded) -> success;
 outcome(origin_rejected) -> origin_rejected;
 outcome(version_rejected) -> version_rejected;
-outcome(auth_rejected) -> auth_rejected;
+outcome(authentication_rejected) -> authentication_rejected;
 outcome(capacity_rejected) -> capacity_rejected;
 outcome(handshake_failed) -> handshake_failed;
 outcome(client_ip_unavailable) -> client_ip_unavailable;

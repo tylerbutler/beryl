@@ -109,7 +109,7 @@ import gleam/set
 /// checks each pattern's syntax in registration order. It then checks for
 /// exact duplicates in the same order. Overlapping patterns are allowed when
 /// they are not identical because routing uses the first match.
-pub type ChildSpecError {
+pub type ChildSpecificationError {
   /// A handler used an invalid topic pattern.
   InvalidPattern(pattern: String, reason: topic.TopicError)
   /// Two handlers registered the same pattern string.
@@ -121,7 +121,7 @@ pub type ChildSpecError {
 /// Build a channel system's supervision child specification for embedding
 /// in an application's supervision tree.
 ///
-/// Like `beryl.child_spec`, this function reports only errors that it can
+/// Like `beryl.supervised`, this function reports only errors that it can
 /// detect before the tree starts. It validates the handler table first and
 /// then validates `beryl.Config`. You can use the returned `beryl.Sockets`
 /// after the owning tree starts.
@@ -140,7 +140,7 @@ pub type ChildSpecError {
 ///
 /// ```gleam
 /// let assert Ok(#(sockets, child_specification)) =
-///   channel.child_spec(
+///   channel.supervised(
 ///     beryl.config(wire.phoenix_codec()),
 ///     handlers: [room.channel()],
 ///   )
@@ -150,12 +150,12 @@ pub type ChildSpecError {
 ///   |> static_supervisor.add(child_specification)
 ///   |> static_supervisor.start()
 /// ```
-pub fn child_spec(
+pub fn supervised(
   config: beryl.Config,
   handlers handlers: List(Handler),
 ) -> Result(
   #(beryl.Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)),
-  ChildSpecError,
+  ChildSpecificationError,
 ) {
   use table <- result.try(compile(handlers))
 
@@ -169,14 +169,16 @@ pub fn child_spec(
 
 fn compile(
   handlers: List(Handler),
-) -> Result(List(Registered), ChildSpecError) {
+) -> Result(List(Registered), ChildSpecificationError) {
   let patterns = list.map(handlers, fn(handler) { handler.pattern })
   use _ <- result.try(list.try_each(patterns, validate_pattern))
   use _ <- result.try(check_duplicates(patterns, set.new()))
   Ok(table(handlers))
 }
 
-fn validate_pattern(pattern: String) -> Result(String, ChildSpecError) {
+fn validate_pattern(
+  pattern: String,
+) -> Result(String, ChildSpecificationError) {
   topic.validate_pattern(pattern)
   |> result.map_error(fn(error) {
     InvalidPattern(pattern: pattern, reason: error)
@@ -186,7 +188,7 @@ fn validate_pattern(pattern: String) -> Result(String, ChildSpecError) {
 fn check_duplicates(
   patterns: List(String),
   seen: set.Set(String),
-) -> Result(Nil, ChildSpecError) {
+) -> Result(Nil, ChildSpecificationError) {
   case patterns {
     [] -> Ok(Nil)
     [pattern, ..rest] ->
@@ -332,7 +334,7 @@ pub opaque type Action(phase) {
     payload: json.Json,
   )
   DiscardReplyAction(phase: phase, reply: option.Option(socket.ReplyReference))
-  PresenceTrackAction(phase: phase, key: String, meta: json.Json)
+  PresenceTrackAction(phase: phase, key: String, metadata: json.Json)
   PresenceUntrackAction(key: String)
   PushPresenceAction(
     phase: phase,
@@ -414,8 +416,8 @@ pub fn discard_reply(
 /// broadcast the matching `presence_diff` join.
 ///
 /// Requires a presence handle on the `Config` (`beryl.with_presence_handle`).
-pub fn presence_track(key: String, meta: json.Json) -> Action(Active) {
-  PresenceTrackAction(Active, key, meta)
+pub fn presence_track(key: String, metadata: json.Json) -> Action(Active) {
+  PresenceTrackAction(Active, key, metadata)
 }
 
 /// Untrack a presence previously tracked with
@@ -850,16 +852,16 @@ pub fn with_actions(
 /// channel.accept(state)
 /// |> channel.with_presence(
 ///   key: "user:alice",
-///   meta: json.object([#("status", json.string("online"))]),
+///   metadata: json.object([#("status", json.string("online"))]),
 /// )
 /// ```
 pub fn with_presence(
   result: JoinResult(state, info),
   key key: String,
-  meta meta: json.Json,
+  metadata metadata: json.Json,
 ) -> JoinResult(state, info) {
   with_actions(result, [
-    presence_track(key, meta),
+    presence_track(key, metadata),
     push_presence("presence_state", presence_wire.encode_state),
   ])
 }
@@ -889,7 +891,7 @@ pub opaque type Handler {
 ///
 /// `pattern` uses beryl's topic pattern syntax (`"room:lobby"`,
 /// `"room:*"`, `"document:*:ops"`, `"*"`) and is validated when the
-/// handler table is used by `channel.child_spec`.
+/// handler table is used by `channel.supervised`.
 ///
 /// `join` receives one [`JoinContext`](#joincontext) containing connection
 /// data, the concrete topic, wildcard captures, and the payload.
@@ -1034,8 +1036,8 @@ fn effect(topic: String, action: Action(phase)) -> List(socket.Effect) {
     DiscardReplyAction(reply: option.Some(reply), ..) -> [
       socket.DiscardReply(reference: reply),
     ]
-    PresenceTrackAction(key: key, meta: meta, ..) -> [
-      socket.PresenceTrack(topic: topic, key: key, meta: meta),
+    PresenceTrackAction(key: key, metadata: metadata, ..) -> [
+      socket.PresenceTrack(topic: topic, key: key, metadata: metadata),
     ]
     PresenceUntrackAction(key: key) -> [
       socket.PresenceUntrack(topic: topic, key: key),

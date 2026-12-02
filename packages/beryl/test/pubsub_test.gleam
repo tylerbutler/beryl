@@ -55,7 +55,7 @@ fn drain_messages(
   topic: String,
   event: String,
   payload: String,
-  from: pubsub.PubSubFrom,
+  from: pubsub.PubsubFrom,
 ) -> Int
 
 @external(erlang, "beryl_pubsub_test_ffi", "with_malformed_messages")
@@ -164,7 +164,7 @@ pub fn startup_conflict_returns_original_failure_test() -> Nil {
     |> string.contains("already_started")
     |> should.be_true
   })
-  let _: pubsub.PubSub(String) =
+  let _: pubsub.Pubsub(String) =
     pubsub.start(pubsub.config_with_scope(scope)) |> should.be_ok
   Nil
 }
@@ -398,18 +398,18 @@ pub fn presence_recovers_after_pubsub_registry_loss_test() -> Nil {
   use <- test_helper.with_isolated_caller(15_000)
   let scope = atom.create("test_presence_pubsub_registry_loss")
   let config = pubsub.config_with_scope(atom.to_string(scope))
-  let old_pubsub: pubsub.PubSub(presence.SyncPayload) =
+  let old_pubsub: pubsub.Pubsub(presence.SyncPayload) =
     pubsub.start(config) |> should.be_ok
   let #(tracker, spec) =
     presence.default_config("registry-recovery-local")
     |> presence.with_pubsub(config)
     |> presence.with_broadcast_interval(30)
-    |> presence.child_spec
+    |> presence.supervised
   let #(peer, peer_spec) =
     presence.default_config("registry-recovery-peer")
     |> presence.with_pubsub(config)
     |> presence.with_broadcast_interval(30)
-    |> presence.child_spec
+    |> presence.supervised
   let root =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -721,20 +721,20 @@ pub fn pubsub_repeated_leave_preserves_other_memberships_test() -> Nil {
 
 pub fn pubsub_start_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_start")
-  let _pubsub_instance: pubsub.PubSub(String) =
+  let _pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
   should.be_true(True)
 }
 
 pub fn pubsub_start_default_config_test() -> Nil {
-  let _pubsub_instance: pubsub.PubSub(String) =
+  let _pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(pubsub.default_config()) |> should.be_ok
   should.be_true(True)
 }
 
 pub fn pubsub_subscribe_and_count_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_sub")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   let subscriber = pubsub.subscriber(pubsub_instance)
@@ -747,7 +747,7 @@ pub fn pubsub_subscribe_and_count_test() -> Nil {
 
 pub fn pubsub_unsubscribe_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_unsub")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   let subscriber = pubsub.subscriber(pubsub_instance)
@@ -760,7 +760,7 @@ pub fn pubsub_unsubscribe_test() -> Nil {
 
 pub fn pubsub_subscribers_returns_pids_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_pids")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   let subscriber = pubsub.subscriber(pubsub_instance)
@@ -775,7 +775,7 @@ pub fn pubsub_subscribers_returns_pids_test() -> Nil {
 
 pub fn pubsub_broadcast_delivers_message_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_bcast")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   let subscriber = pubsub.subscriber(pubsub_instance)
@@ -802,7 +802,7 @@ pub fn pubsub_broadcast_delivers_message_test() -> Nil {
 pub fn pubsub_broadcast_uses_scope_tagged_wire_shape_test() -> Nil {
   let scope = "test_pubsub_scoped_wire_shape"
   let config = pubsub.config_with_scope(scope)
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
   let topic = "wire:raw"
   let event = "shape"
@@ -820,8 +820,8 @@ pub fn pubsub_broadcast_uses_scope_tagged_wire_shape_test() -> Nil {
 
 pub fn pubsub_same_scope_handles_share_typed_delivery_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_same_scope_contract")
-  let first: pubsub.PubSub(String) = pubsub.start(config) |> should.be_ok
-  let second: pubsub.PubSub(String) = pubsub.start(config) |> should.be_ok
+  let first: pubsub.Pubsub(String) = pubsub.start(config) |> should.be_ok
+  let second: pubsub.Pubsub(String) = pubsub.start(config) |> should.be_ok
   let first_subscriber = pubsub.subscriber(first)
   let second_subscriber = pubsub.subscriber(second)
   let topic = "scope:shared-handles"
@@ -852,7 +852,7 @@ pub fn pubsub_same_scope_handles_share_typed_delivery_test() -> Nil {
 
 pub fn pubsub_selecting_ignores_malformed_outer_tuples_test() -> Nil {
   let scope = atom.create("test_pubsub_malformed_outer_tuples")
-  let instance: pubsub.PubSub(String) =
+  let instance: pubsub.Pubsub(String) =
     pubsub.start(pubsub.config_with_scope(atom.to_string(scope)))
     |> should.be_ok
   let subscriber = pubsub.subscriber(instance)
@@ -876,10 +876,10 @@ pub fn pubsub_selecting_ignores_malformed_outer_tuples_test() -> Nil {
 }
 
 pub fn pubsub_selecting_discriminates_scopes_test() -> Nil {
-  let text_pubsub: pubsub.PubSub(String) =
+  let text_pubsub: pubsub.Pubsub(String) =
     pubsub.start(pubsub.config_with_scope("test_pubsub_scope_text"))
     |> should.be_ok
-  let number_pubsub: pubsub.PubSub(Int) =
+  let number_pubsub: pubsub.Pubsub(Int) =
     pubsub.start(pubsub.config_with_scope("test_pubsub_scope_number"))
     |> should.be_ok
   let topic = "scope:shared-mailbox"
@@ -911,7 +911,7 @@ pub fn pubsub_selecting_discriminates_scopes_test() -> Nil {
 
 pub fn pubsub_broadcast_from_excludes_sender_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_bcast_from")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   let subscriber = pubsub.subscriber(pubsub_instance)
@@ -941,7 +941,7 @@ pub fn pubsub_broadcast_from_excludes_sender_test() -> Nil {
 
 pub fn pubsub_no_subscribers_is_noop_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_nosubs")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   // Broadcast to topic with no subscribers - should not crash
@@ -951,7 +951,7 @@ pub fn pubsub_no_subscribers_is_noop_test() -> Nil {
 
 pub fn pubsub_multiple_topics_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_multi")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   let subscriber = pubsub.subscriber(pubsub_instance)
@@ -969,7 +969,7 @@ pub fn pubsub_multiple_topics_test() -> Nil {
 
 pub fn pubsub_one_subscriber_receives_from_multiple_topics_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_multi_recv")
-  let pubsub_instance: pubsub.PubSub(String) =
+  let pubsub_instance: pubsub.Pubsub(String) =
     pubsub.start(config) |> should.be_ok
 
   // A single subscriber joined to two topics receives both topics' messages

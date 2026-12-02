@@ -516,8 +516,8 @@ fn send_inbound(
     channels,
     "drops",
     codec.inbound(
-      join_ref: option.None,
-      ref: option.None,
+      join_reference: option.None,
+      reference: option.None,
       topic: topic,
       kind: kind,
       payload: dynamic.nil(),

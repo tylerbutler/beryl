@@ -6,8 +6,8 @@ description: Follow data through beryl, find each process, and locate its source
 beryl is a socket runtime built on OTP actors and Erlang `pg`.
 
 - **Your app** plugs in either an `init` and `update` pair (raw dispatch,
-  through `beryl.child_spec`) or a typed table of channel handlers (through
-  `channel.child_spec`).
+  through `beryl.supervised`) or a typed table of channel handlers (through
+  `channel.supervised`).
 - **The runtime** dispatches each decoded message to your code and applies
   the effects it returns.
 - **Codecs and transports** are pluggable. beryl includes a Phoenix-compatible
@@ -81,7 +81,7 @@ flowchart TB
   SA -. "async mutation" .-> PR
 ```
 
-`child_spec` supervises the router and the socket factory. Each transport
+`supervised` supervises the router and the socket factory. Each transport
 connection asks the factory for a temporary socket actor.
 
 | Process | Responsibility |
@@ -125,7 +125,7 @@ Core modules are in `packages/beryl/src/beryl/`. Transports are in
 
 | Module | Responsibility | Page |
 |---|---|---|
-| `beryl` | Public entry point: `config/1`, `child_spec/3`, `broadcast/4`, `broadcast_from/5`, `stop/1` | — |
+| `beryl` | Public entry point: `config/1`, `supervised/3`, `broadcast/4`, `broadcast_from/5`, `stop/1` | — |
 | `beryl/channel` | Recommended channel layer: supervised startup, handler validation, typed per-topic state, join and close callbacks, senders, and ordered actions | [Channels](/guides/channels/) |
 | `beryl/socket` | App-facing dispatch types: `Input`, `Next`, `Effect`, `JoinReference` and `ReplyReference`, `ConnectInfo` and `ConnectSeed`, and the typed `Sender` and `notify` | [Socket processes & restarts](/architecture/runtime) |
 | `beryl/runtime` | Router, socket actors, and topic workers: subscriber index, per-socket models, per-topic channel processes, event delivery, effects, and heartbeats | [Socket processes & restarts](/architecture/runtime) |

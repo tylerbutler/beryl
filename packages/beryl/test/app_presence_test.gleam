@@ -28,7 +28,9 @@ pub fn main() -> Nil {
 /// Encode presence entries as `{session_id: meta}` — the examples'
 /// `presence_list` format.
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
-  json.object(list.map(entries, fn(entry) { #(entry.session_id, entry.meta) }))
+  json.object(
+    list.map(entries, fn(entry) { #(entry.session_id, entry.metadata) }),
+  )
 }
 
 /// Joins track the socket under "user:1" and broadcast an apply-time
@@ -126,7 +128,7 @@ pub fn presence_untrack_broadcasts_leave_and_empty_snapshot_test() -> Nil {
   let assert [entry] = presence_entries(presence_handle, "room:a")
   let assert Ok(runtime_ref) =
     json.parse(
-      json.to_string(entry.meta),
+      json.to_string(entry.metadata),
       decode.field("phx_ref", decode.string, decode.success),
     )
   presence.untrack(presence_handle, runtime_ref) |> should.equal(Ok(Nil))

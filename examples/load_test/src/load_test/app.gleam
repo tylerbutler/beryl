@@ -19,13 +19,13 @@ pub fn start() -> Result(App, session_presence.StartError) {
   let callback_elapsed_us = bench.callback_elapsed_us()
   let assert Ok(#(channels, specification)) = case bench.use_channel_layer() {
     True ->
-      beryl_channel.child_spec(
+      beryl_channel.supervised(
         environment_config(),
         handlers: channel.handlers(presence_tracker, callback_elapsed_us),
       )
       |> result.map_error(fn(error) { string.inspect(error) })
     False ->
-      beryl.child_spec(
+      beryl.supervised(
         environment_config(),
         init: channel.init,
         update: fn(model, input) {
@@ -53,7 +53,7 @@ pub fn bind_address() -> String {
 fn environment_config() -> beryl.Config {
   let configured =
     beryl.config(wire.phoenix_codec())
-    |> beryl.with_heartbeat(timeout_ms: bench.environment_integer(
+    |> beryl.with_heartbeat(timeout_milliseconds: bench.environment_integer(
       "BERYL_HEARTBEAT_TIMEOUT_MS",
       60_000,
     ))

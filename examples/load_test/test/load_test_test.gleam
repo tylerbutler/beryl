@@ -33,7 +33,7 @@ pub fn main() -> Nil {
 fn start_system() -> beryl.Sockets {
   let assert Ok(presence_tracker) = session_presence.start()
   let assert Ok(#(sockets, specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: channel.init,
       update: fn(model, input) {

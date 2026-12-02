@@ -89,7 +89,7 @@ fn room() -> channel.Handler {
 
 pub fn main() -> Nil {
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [room()])
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [room()])
   let assert Ok(_supervisor) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(specification)

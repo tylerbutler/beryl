@@ -61,10 +61,10 @@ Pluggable wire codec for beryl.
 <li><a href="#api-function-format_decode_error"><code>format_decode_error</code></a></li>
 <li><a href="#api-function-format_encode_error"><code>format_encode_error</code></a></li>
 <li><a href="#api-function-inbound"><code>inbound</code></a></li>
-<li><a href="#api-function-inbound_join_ref"><code>inbound_join_ref</code></a></li>
+<li><a href="#api-function-inbound_join_reference"><code>inbound_join_reference</code></a></li>
 <li><a href="#api-function-inbound_kind"><code>inbound_kind</code></a></li>
 <li><a href="#api-function-inbound_payload"><code>inbound_payload</code></a></li>
-<li><a href="#api-function-inbound_ref"><code>inbound_ref</code></a></li>
+<li><a href="#api-function-inbound_reference"><code>inbound_reference</code></a></li>
 <li><a href="#api-function-inbound_topic"><code>inbound_topic</code></a></li>
 <li><a href="#api-function-new"><code>new</code></a></li>
 <li><a href="#api-function-uses_topicless_events"><code>uses_topicless_events</code></a></li>
@@ -343,7 +343,7 @@ Decode a text frame with a codec.
 ```gleam
 pub fn apply_encode_close(
   Codec,
-  join_ref: option.Option(String),
+  join_reference: option.Option(String),
   topic: String
 ) -> option.Option(Result(Frame, EncodeError))
 ```
@@ -361,7 +361,7 @@ Encode a graceful topic close with a codec, if it has a close encoder.
 ```gleam
 pub fn apply_encode_error(
   Codec,
-  join_ref: option.Option(String),
+  join_reference: option.Option(String),
   topic: String
 ) -> option.Option(Result(Frame, EncodeError))
 ```
@@ -380,7 +380,7 @@ Encode an abnormal topic termination with a codec, if it has an error
 ```gleam
 pub fn apply_encode_heartbeat_reply(
   Codec,
-  ref: option.Option(String)
+  reference: option.Option(String)
 ) -> Result(Frame, EncodeError)
 ```
 
@@ -412,8 +412,8 @@ Encode a server-initiated push with a codec.
 ```gleam
 pub fn apply_encode_reply(
   Codec,
-  join_ref: option.Option(String),
-  ref: option.Option(String),
+  join_reference: option.Option(String),
+  reference: option.Option(String),
   topic: String,
   status: ReplyStatus,
   response: json.Json
@@ -452,8 +452,8 @@ Format an `EncodeError` as human-readable text.
 
 ```gleam
 pub fn inbound(
-  join_ref: option.Option(String),
-  ref: option.Option(String),
+  join_reference: option.Option(String),
+  reference: option.Option(String),
   topic: String,
   kind: InboundKind,
   payload: dynamic.Dynamic
@@ -462,20 +462,20 @@ pub fn inbound(
 
 Construct a normalized inbound message.
 
- - `join_ref`: optional client-side reference assigned at join time
+ - `join_reference`: optional client-side reference assigned at join time
    (used by some Phoenix replies; codecs without this concept should
    pass `None`)
- - `ref`: optional per-message reference for reply correlation
+ - `reference`: optional per-message reference for reply correlation
  - `topic`: subscription topic (e.g. `"room:lobby"`, `"doc:abc"`)
  - `kind`: structural protocol event or user event
  - `payload`: message body as a `Dynamic` for the app to decode
 
-<div class="api-entry-anchor" id="api-function-inbound_join_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-inbound_join_reference" aria-hidden="true"></div>
 
-### `inbound_join_ref`
+### `inbound_join_reference`
 
 ```gleam
-pub fn inbound_join_ref(Inbound) -> option.Option(String)
+pub fn inbound_join_reference(Inbound) -> option.Option(String)
 ```
 
 Return the inbound message's join-time client reference, if any.
@@ -500,12 +500,12 @@ pub fn inbound_payload(Inbound) -> dynamic.Dynamic
 
 Return the inbound message body for the app to decode.
 
-<div class="api-entry-anchor" id="api-function-inbound_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-inbound_reference" aria-hidden="true"></div>
 
-### `inbound_ref`
+### `inbound_reference`
 
 ```gleam
-pub fn inbound_ref(Inbound) -> option.Option(String)
+pub fn inbound_reference(Inbound) -> option.Option(String)
 ```
 
 Return the inbound message's per-message reply reference, if any.

@@ -1,5 +1,5 @@
 //// Core lifecycle contract for app-side dispatch systems (ADR 0002 phase 2,
-//// task 1): eager config validation shared by `start` and `child_spec`,
+//// task 1): eager config validation shared by `start` and `supervised`,
 //// a stable non-generic handle usable before startup, name-backed pre-start
 //// admission/dispatch that degrades to no-ops rather than crashing, and
 //// idempotent `stop`.
@@ -32,7 +32,7 @@ pub fn validate_config_accepts_default_test() -> Nil {
 
 pub fn validate_config_rejects_low_heartbeat_test() -> Nil {
   beryl.config(wire.phoenix_codec())
-  |> beryl.with_heartbeat(timeout_ms: 1)
+  |> beryl.with_heartbeat(timeout_milliseconds: 1)
   |> beryl.validate_config
   |> should.equal(Error(beryl.HeartbeatTimeoutTooLow(2)))
 }
@@ -79,7 +79,7 @@ pub fn translated_protocol_limit_validation_boundaries_test() -> Nil {
       #(with_pending_limit, protocol.MaxPending, 9_007_199_254_740_991),
       #(
         beryl.with_heartbeat,
-        protocol.HeartbeatTimeoutMs,
+        protocol.HeartbeatTimeoutMilliseconds,
         9_007_199_254_740_990,
       ),
     ],
@@ -96,7 +96,7 @@ pub fn translated_protocol_limit_validation_boundaries_test() -> Nil {
     },
   )
   beryl.config(wire.phoenix_codec())
-  |> beryl.with_heartbeat(timeout_ms: 2)
+  |> beryl.with_heartbeat(timeout_milliseconds: 2)
   |> beryl.with_max_topic_length(0)
   |> beryl.with_max_event_length(0)
   |> beryl.validate_config
@@ -114,7 +114,7 @@ fn assert_invalid_config(
 ) -> Nil {
   beryl.validate_config(config) |> should.equal(Error(expected))
   let assert Error(error) =
-    beryl.child_spec(
+    beryl.supervised(
       config,
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
@@ -224,7 +224,7 @@ fn assert_burst_boundaries(
     |> should.equal(Error(beryl.InvalidRateLimitBurst(burst)))
 
     let assert Error(error) =
-      beryl.child_spec(
+      beryl.supervised(
         config,
         init: app_test_helper.accepting_init,
         update: app_test_helper.accepting_update,
@@ -270,12 +270,12 @@ pub fn validate_config_rejects_empty_topic_pattern_test() -> Nil {
   |> should.equal(Error(beryl.InvalidTopicPattern("", topic.EmptyTopic)))
 }
 
-// ── start / child_spec config validation parity ────────────────────────
+// ── start / supervised config validation parity ────────────────────────
 
 pub fn start_rejects_invalid_config_test() -> Nil {
   app_test_helper.start_app(
     beryl.config(wire.phoenix_codec())
-      |> beryl.with_heartbeat(timeout_ms: 1),
+      |> beryl.with_heartbeat(timeout_milliseconds: 1),
     init: app_test_helper.accepting_init,
     update: app_test_helper.accepting_update,
   )
@@ -298,7 +298,7 @@ pub fn validate_config_rejects_invalid_disabled_topic_pattern_test() -> Nil {
 
 pub fn child_spec_rejects_invalid_config_test() -> Nil {
   let result =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_topic_rate(
           pattern: "room:" <> control_char,
@@ -315,11 +315,11 @@ pub fn child_spec_rejects_invalid_config_test() -> Nil {
   }
 }
 
-// ── child_spec handle lifecycle ────────────────────────────────────────────
+// ── supervised handle lifecycle ────────────────────────────────────────────
 
 pub fn child_spec_handle_is_usable_before_and_after_start_test() -> Nil {
   let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
@@ -384,7 +384,7 @@ pub fn stop_is_idempotent_test() -> Nil {
 
 pub fn stop_before_start_returns_not_running_test() -> Nil {
   let assert Ok(#(sockets, _spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
@@ -400,7 +400,7 @@ pub fn stop_before_start_returns_not_running_test() -> Nil {
 
 pub fn child_spec_admission_fails_before_start_test() -> Nil {
   let assert Ok(#(sockets, _spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(1),
       init: app_test_helper.accepting_init,

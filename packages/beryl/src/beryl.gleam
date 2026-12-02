@@ -38,7 +38,7 @@
 ////     beryl.config(wire.phoenix_codec())
 ////     |> beryl.with_pubsub(pubsub_handle)
 ////   let assert Ok(#(sockets, child_specification)) =
-////     beryl.child_spec(
+////     beryl.supervised(
 ////       config,
 ////       init: fn(_info) { #(Nil, []) },
 ////       update: fn(model, event) {
@@ -97,7 +97,7 @@ import beryl/log
 import beryl/overload
 import beryl/presence.{type Diff}
 import beryl/presence/wire as presence_wire
-import beryl/pubsub.{type PubSub}
+import beryl/pubsub.{type Pubsub}
 import beryl/pubsub_native
 import beryl/rate_limit
 import beryl/runtime
@@ -124,7 +124,7 @@ import gleam/result
 pub type LogLevel {
   DebugLevel
   InfoLevel
-  WarnLevel
+  WarningLevel
   ErrorLevel
 }
 
@@ -179,7 +179,7 @@ pub opaque type Config {
     /// Per-IP connection attempt burst capacity (0 = defaults to rate)
     connection_burst_per_ip: Int,
     /// Optional PubSub for distributed broadcasts across nodes
-    pubsub: Option(PubSub(json.Json)),
+    pubsub: Option(Pubsub(json.Json)),
     /// Per-connection inbound frame rate limit (frames/sec, 0 = unlimited).
     /// Enforced at the transport edge before decoding; every complete text
     /// or binary frame consumes a token, including malformed frames and joins.
@@ -345,7 +345,7 @@ pub fn with_effect_limits(config: Config, limits: overload.Limits) -> Config {
 }
 
 /// Configure a per-topic-pattern message rate limit for an app-dispatch
-/// runtime built with `child_spec`.
+/// runtime built with `supervised`.
 ///
 /// Patterns use the same syntax as topic routing (`"room:*"`,
 /// `"document:*:ops"`, `"*"`). The runtime checks limits in the order they
@@ -380,7 +380,7 @@ pub fn with_topic_rate(
 /// recovery. Reconciliation uses the latest active topics, not a backlog of
 /// join and leave operations. Registry loss invalidates this handle: start
 /// PubSub again and rebuild the beryl system with the replacement handle.
-pub fn with_pubsub(config: Config, pubsub: PubSub(json.Json)) -> Config {
+pub fn with_pubsub(config: Config, pubsub: Pubsub(json.Json)) -> Config {
   Config(..config, pubsub: Some(pubsub))
 }
 
@@ -413,11 +413,15 @@ pub fn with_telemetry(config: Config) -> Config {
 
 /// Configure the server-side heartbeat staleness window.
 ///
-/// The runtime evicts a socket that sends no heartbeat within `timeout_ms`.
+/// The runtime evicts a socket that sends no heartbeat within
+/// `timeout_milliseconds`.
 /// It checks at half this window, so values below 2 are rejected by
 /// `validate_config` with `HeartbeatTimeoutTooLow`. The default is 60000 ms.
-pub fn with_heartbeat(config: Config, timeout_ms timeout_ms: Int) -> Config {
-  Config(..config, heartbeat_timeout_ms: timeout_ms)
+pub fn with_heartbeat(
+  config: Config,
+  timeout_milliseconds timeout_milliseconds: Int,
+) -> Config {
+  Config(..config, heartbeat_timeout_ms: timeout_milliseconds)
 }
 
 /// Configure the maximum number of concurrent connections allowed per client
@@ -697,7 +701,7 @@ pub fn with_max_joined_topics_per_socket(
 /// beryl ships with rate and connection limits off (like Phoenix) because
 /// no default is right for every deployment — but running that way in
 /// production leaves the server open to trivial floods, so the choice
-/// should be a visible one. Called while building the `child_spec` subtree.
+/// should be a visible one. Called while building the `supervised` subtree.
 @internal
 pub fn warn_if_unprotected(config: Config) -> Nil {
   let unprotected =
@@ -737,7 +741,7 @@ pub fn frame_limits(sockets: Sockets) -> Option(rate_limit.RateLimitConfig) {
 
 /// A runtime system handle.
 ///
-/// `child_spec` returns this opaque handle with the supervised subtree. Pass
+/// `supervised` returns this opaque handle with the supervised subtree. Pass
 /// it to broadcast, group, and transport functions. beryl hides its internals
 /// so they can change without breaking application code.
 ///
@@ -758,7 +762,7 @@ pub opaque type Sockets {
 }
 
 /// Monomorphic closures over a generic runtime actor, captured by
-/// `child_spec`. `beryl/transport` reads these fields through `app_dispatch`
+/// `supervised`. `beryl/transport` reads these fields through `app_dispatch`
 /// while the application-facing `Sockets` handle remains opaque.
 @internal
 pub type AppHandle {
@@ -835,12 +839,12 @@ pub fn configured_max_inbound_frame_bytes(sockets: Sockets) -> Int {
 
 /// Why an eagerly validated `Config` was rejected before any process started.
 ///
-/// `child_spec` validates the configuration before it allocates names or
+/// `supervised` validates the configuration before it allocates names or
 /// starts the runtime. It returns an invalid configuration instead of
 /// crashing a supervised child during initialization.
 pub type ConfigError {
-  /// `heartbeat_timeout_ms` was below the minimum. The server derives its
-  /// staleness check interval as `heartbeat_timeout_ms / 2` (integer
+  /// The heartbeat timeout was below the minimum. The server derives its
+  /// staleness check interval as half the timeout (integer
   /// division). A timeout of 1 would round down to a check interval of 0 and
   /// disable heartbeat eviction. The wrapped `Int` is the
   /// smallest accepted timeout.
@@ -880,7 +884,7 @@ pub type ConnectionLimit {
 /// Errors when stopping a beryl system with [`stop`](#stop).
 pub type StopError {
   /// The handle referred to a system that was not running: it was never
-  /// started (for example, a `child_spec` handle whose supervisor was never
+  /// started (for example, a `supervised` handle whose supervisor was never
   /// added to a running tree) or it has already been stopped. `stop` is safe
   /// to call in these cases; it reports `NotRunning` rather than crashing.
   NotRunning
@@ -892,7 +896,7 @@ pub type StopError {
 /// Validate a [`Config`](#config) without starting processes or allocating
 /// registered-name atoms.
 ///
-/// This checks that `heartbeat_timeout_ms` is at least 2, that every
+/// This checks that the heartbeat timeout is at least 2, that every
 /// enabled rate limit is representable and has a non-negative burst, and
 /// that every per-topic rate-limit pattern is valid. A burst of 0 defaults
 /// to the per-second rate. Non-positive rates disable limiting and ignore
@@ -901,7 +905,7 @@ pub type StopError {
 /// Concurrent connection ceilings must be non-negative; 0 means unlimited.
 /// The translated topic, event, channel, pending-operation, and heartbeat
 /// limits must also pass the portable protocol's validation. This does not
-/// validate a `channel.child_spec` handler table.
+/// validate a `channel.supervised` handler table.
 pub fn validate_config(config: Config) -> Result(Nil, ConfigError) {
   use <- bool.guard(
     when: config.heartbeat_timeout_ms < 2,
@@ -1028,7 +1032,7 @@ fn await_down(monitor: process.Monitor) -> Result(Nil, Nil) {
 ///
 /// ```gleam
 /// let assert Ok(#(sockets, child_specification)) =
-///   beryl.child_spec(beryl.config(wire.phoenix_codec()), init:, update:)
+///   beryl.supervised(beryl.config(wire.phoenix_codec()), init:, update:)
 ///
 /// let assert Ok(_root) =
 ///   static_supervisor.new(static_supervisor.OneForOne)
@@ -1037,7 +1041,7 @@ fn await_down(monitor: process.Monitor) -> Result(Nil, Nil) {
 ///
 /// // `sockets` is usable once the tree above is running.
 /// ```
-pub fn child_spec(
+pub fn supervised(
   config: Config,
   init init: fn(socket.ConnectInfo(message)) -> #(model, List(socket.Effect)),
   update update: fn(model, socket.Input(message)) -> socket.Next(model),
@@ -1050,7 +1054,7 @@ pub fn child_spec(
 
 /// Build a socket system that runs one process per accepted topic.
 ///
-/// This is the package-internal entry point for `channel.child_spec`. The
+/// This is the package-internal entry point for `channel.supervised`. The
 /// socket actor calls `accepts` with the topic name before it starts a
 /// worker for a join: `Error(reason)` rejects the join with that reason and
 /// spawns no process. Each new topic worker runs `open` during
@@ -1148,7 +1152,7 @@ fn build_app_subtree(
   }
   let limiter_child =
     option.map(limiter_name, fn(name) {
-      connection_limit.child_spec(
+      connection_limit.supervised(
         config.max_connections_per_ip,
         config.max_connections,
         config.connection_rate_per_ip,
@@ -1590,7 +1594,7 @@ fn internal_logging_config(logging: LoggingConfig) -> internal.LoggingConfig {
     level: case logging.level {
       DebugLevel -> log.Debug
       InfoLevel -> log.Info
-      WarnLevel -> log.Warn
+      WarningLevel -> log.Warn
       ErrorLevel -> log.ErrorLevel
     },
     include_payloads: logging.include_payloads,
@@ -1612,7 +1616,7 @@ pub fn configured_logging(sockets: Sockets) -> internal.LoggingConfig {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Transport dispatch — forward the frame-level SPI in `beryl/transport` to the
-// app runtime closures captured by `child_spec`.
+// app runtime closures captured by `supervised`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 @internal

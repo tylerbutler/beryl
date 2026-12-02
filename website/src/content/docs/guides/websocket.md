@@ -91,8 +91,8 @@ pub fn start_mist(sockets: beryl.Sockets) -> Nil {
 ```
 
 Both transports work with both beryl APIs. A handle from
-`channel.child_spec` is the same `beryl.Sockets` type as one from
-`beryl.child_spec`, so the setup is identical for both.
+`channel.supervised` is the same `beryl.Sockets` type as one from
+`beryl.supervised`, so the setup is identical for both.
 
 :::tip[Phoenix JS clients]
 The Phoenix JS client (`new Socket("/socket", ...)`) adds `/websocket` to the
@@ -251,7 +251,7 @@ Configure heartbeat timing in the beryl config:
 let config =
   beryl.config(wire.phoenix_codec())
   |> beryl.with_heartbeat(
-    timeout_ms: 60_000,  // Server evicts after 60s silence (must be >= 2)
+    timeout_milliseconds: 60_000,  // Server evicts after 60s silence (must be >= 2)
   )
 ```
 

@@ -24,7 +24,7 @@ Your backend stays the source of truth for authentication and database
 writes. Trusted HTTP handlers, workers, and webhook consumers can publish
 updates. With PubSub, one `beryl.broadcast` reaches subscribers on every
 connected node. Either API can provide the `beryl.Sockets` handle:
-`beryl.child_spec` and `channel.child_spec` return the same type.
+`beryl.supervised` and `channel.supervised` return the same type.
 
 ## Add a private publish endpoint
 

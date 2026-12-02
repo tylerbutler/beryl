@@ -35,7 +35,7 @@ import gleam/option.{Some}
 
 pub fn main() -> Nil {
   let assert Ok(table): Result(heirloom.Table(String, Int), _) =
-    heirloom.spec("scores", heirloom.Set)
+    heirloom.new("scores", heirloom.Set)
     |> heirloom.with_read_concurrency(True)
     |> heirloom.create
 
@@ -46,9 +46,9 @@ pub fn main() -> Nil {
 }
 ```
 
-`spec` makes an unnamed table with `Protected` access and no heir. The table
+`new` starts a builder for an unnamed table with `Protected` access and no heir. The table
 type is `Set`, `OrderedSet`, `Bag`, or `DuplicateBag`. Use these functions to
-change the specification before you call `create`:
+change the builder before you call `create`:
 
 | Function                 | Effect                                                        |
 | ------------------------ | ------------------------------------------------------------- |
@@ -74,7 +74,7 @@ import gleam/erlang/process
 
 fn create_sessions(keeper: process.Pid) -> heirloom.Table(String, Int) {
   let assert Ok(table) =
-    heirloom.spec("sessions", heirloom.Set)
+    heirloom.new("sessions", heirloom.Set)
     |> heirloom.with_heir(keeper, "sessions")
     |> heirloom.create
   table

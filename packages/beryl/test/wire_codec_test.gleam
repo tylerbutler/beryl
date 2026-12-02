@@ -124,26 +124,26 @@ pub fn inbound_record_holds_normalized_fields_test() -> Nil {
   let payload = dynamic.string("body")
   let inbound =
     codec.inbound(
-      join_ref: Some("j"),
-      ref: Some("r"),
+      join_reference: Some("j"),
+      reference: Some("r"),
       topic: "room:1",
       kind: codec.Event("evt"),
       payload: payload,
     )
   codec.inbound_topic(inbound) |> should.equal("room:1")
-  codec.inbound_join_ref(inbound) |> should.equal(Some("j"))
+  codec.inbound_join_reference(inbound) |> should.equal(Some("j"))
 }
 
 pub fn inbound_supports_optional_refs_test() -> Nil {
   let inbound =
     codec.inbound(
-      join_ref: None,
-      ref: None,
+      join_reference: None,
+      reference: None,
       topic: "t",
       kind: codec.Event("e"),
       payload: dynamic.nil(),
     )
-  codec.inbound_ref(inbound) |> should.equal(None)
+  codec.inbound_reference(inbound) |> should.equal(None)
 }
 
 pub fn public_codec_operations_apply_configured_behaviour_test() -> Nil {
@@ -151,8 +151,8 @@ pub fn public_codec_operations_apply_configured_behaviour_test() -> Nil {
     codec.new(
       decode_text: fn(text) {
         Ok(codec.inbound(
-          join_ref: None,
-          ref: None,
+          join_reference: None,
+          reference: None,
           topic: "text",
           kind: codec.Event(text),
           payload: dynamic.nil(),
@@ -170,8 +170,8 @@ pub fn public_codec_operations_apply_configured_behaviour_test() -> Nil {
   codec.apply_decode_binary(base, data: <<1>>) |> should.equal(None)
   codec.apply_encode_reply(
     base,
-    join_ref: None,
-    ref: None,
+    join_reference: None,
+    reference: None,
     topic: "room:1",
     status: codec.StatusOk,
     response: json.null(),
@@ -184,11 +184,11 @@ pub fn public_codec_operations_apply_configured_behaviour_test() -> Nil {
     payload: json.null(),
   )
   |> should.equal(Ok(codec.TextFrame("room:1:updated")))
-  codec.apply_encode_heartbeat_reply(base, ref: None)
+  codec.apply_encode_heartbeat_reply(base, reference: None)
   |> should.equal(Ok(codec.TextFrame("heartbeat")))
-  codec.apply_encode_close(base, join_ref: None, topic: "room:1")
+  codec.apply_encode_close(base, join_reference: None, topic: "room:1")
   |> should.equal(None)
-  codec.apply_encode_error(base, join_ref: None, topic: "room:1")
+  codec.apply_encode_error(base, join_reference: None, topic: "room:1")
   |> should.equal(None)
   codec.uses_topicless_events(base) |> should.be_false()
 
@@ -196,8 +196,8 @@ pub fn public_codec_operations_apply_configured_behaviour_test() -> Nil {
     base
     |> codec.with_binary_decoder(fn(_) {
       Ok(codec.inbound(
-        join_ref: None,
-        ref: None,
+        join_reference: None,
+        reference: None,
         topic: "binary",
         kind: codec.Event("decoded"),
         payload: dynamic.nil(),
@@ -214,9 +214,9 @@ pub fn public_codec_operations_apply_configured_behaviour_test() -> Nil {
   let assert Some(Ok(binary_inbound)) =
     codec.apply_decode_binary(configured, data: <<1>>)
   codec.inbound_topic(binary_inbound) |> should.equal("binary")
-  codec.apply_encode_close(configured, join_ref: None, topic: "room:1")
+  codec.apply_encode_close(configured, join_reference: None, topic: "room:1")
   |> should.equal(Some(Ok(codec.TextFrame("close:room:1"))))
-  codec.apply_encode_error(configured, join_ref: None, topic: "room:1")
+  codec.apply_encode_error(configured, join_reference: None, topic: "room:1")
   |> should.equal(Some(Ok(codec.TextFrame("error:room:1"))))
   codec.uses_topicless_events(configured) |> should.be_true()
 }
@@ -238,8 +238,8 @@ pub fn public_encode_operations_preserve_structured_errors_test() -> Nil {
 
     codec.apply_encode_reply(
       rejecting,
-      join_ref: Some("join"),
-      ref: Some("ref"),
+      join_reference: Some("join"),
+      reference: Some("ref"),
       topic: "room:1",
       status: codec.StatusOk,
       response: json.null(),
@@ -252,22 +252,22 @@ pub fn public_encode_operations_preserve_structured_errors_test() -> Nil {
       payload: json.null(),
     )
     |> should.equal(Error(error))
-    codec.apply_encode_heartbeat_reply(rejecting, ref: Some("ref"))
+    codec.apply_encode_heartbeat_reply(rejecting, reference: Some("ref"))
     |> should.equal(Error(error))
 
     // Missing optional callbacks and callbacks that failed are distinct states.
-    codec.apply_encode_close(rejecting, join_ref: None, topic: "room:1")
+    codec.apply_encode_close(rejecting, join_reference: None, topic: "room:1")
     |> should.equal(None)
-    codec.apply_encode_error(rejecting, join_ref: None, topic: "room:1")
+    codec.apply_encode_error(rejecting, join_reference: None, topic: "room:1")
     |> should.equal(None)
 
     let configured =
       rejecting
       |> codec.with_close_encoder(fn(_, _) { Error(error) })
       |> codec.with_error_encoder(fn(_, _) { Error(error) })
-    codec.apply_encode_close(configured, join_ref: None, topic: "room:1")
+    codec.apply_encode_close(configured, join_reference: None, topic: "room:1")
     |> should.equal(Some(Error(error)))
-    codec.apply_encode_error(configured, join_ref: None, topic: "room:1")
+    codec.apply_encode_error(configured, join_reference: None, topic: "room:1")
     |> should.equal(Some(Error(error)))
   })
 }
@@ -310,8 +310,8 @@ pub fn public_encode_operations_only_invoke_selected_callback_test() -> Nil {
 
   codec.apply_encode_reply(
     rejecting,
-    join_ref: None,
-    ref: None,
+    join_reference: None,
+    reference: None,
     topic: "room:1",
     status: codec.StatusOk,
     response: json.null(),
@@ -330,17 +330,17 @@ pub fn public_encode_operations_only_invoke_selected_callback_test() -> Nil {
   process.receive(calls, 0) |> should.equal(Ok("push"))
   process.receive(calls, 0) |> should.equal(Error(Nil))
 
-  codec.apply_encode_heartbeat_reply(rejecting, ref: None)
+  codec.apply_encode_heartbeat_reply(rejecting, reference: None)
   |> should.equal(Error(error))
   process.receive(calls, 0) |> should.equal(Ok("heartbeat"))
   process.receive(calls, 0) |> should.equal(Error(Nil))
 
-  codec.apply_encode_close(rejecting, join_ref: None, topic: "room:1")
+  codec.apply_encode_close(rejecting, join_reference: None, topic: "room:1")
   |> should.equal(Some(Error(error)))
   process.receive(calls, 0) |> should.equal(Ok("close"))
   process.receive(calls, 0) |> should.equal(Error(Nil))
 
-  codec.apply_encode_error(rejecting, join_ref: None, topic: "room:1")
+  codec.apply_encode_error(rejecting, join_reference: None, topic: "room:1")
   |> should.equal(Some(Error(error)))
   process.receive(calls, 0) |> should.equal(Ok("error"))
   process.receive(calls, 0) |> should.equal(Error(Nil))
@@ -521,8 +521,8 @@ pub fn phoenix_codec_decodes_shared_inbound_fixtures_test() -> Nil {
   fixtures.inbound_common()
   |> list.each(fn(case_) {
     let assert Ok(inbound) = codec.decode_text(phoenix)(case_.encoded)
-    codec.inbound_join_ref(inbound) |> should.equal(case_.join_ref)
-    codec.inbound_ref(inbound) |> should.equal(case_.ref)
+    codec.inbound_join_reference(inbound) |> should.equal(case_.join_ref)
+    codec.inbound_reference(inbound) |> should.equal(case_.ref)
     codec.inbound_topic(inbound) |> should.equal(case_.topic)
     codec.inbound_kind(inbound) |> should.equal(phoenix_kind(case_.event))
     let assert Ok(expected_payload) =

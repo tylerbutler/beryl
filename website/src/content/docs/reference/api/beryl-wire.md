@@ -135,7 +135,7 @@ Adapt a standalone Phoenix binary encoding error for a codec callback.
 
 ```gleam
 pub fn binary_push(
-  join_ref: option.Option(String),
+  join_reference: option.Option(String),
   topic: String,
   event: String,
   payload: BitArray
@@ -154,8 +154,8 @@ Encode a Phoenix V2 binary server push: `(join_ref, topic, event, payload)`.
 
 ```gleam
 pub fn binary_reply(
-  join_ref: option.Option(String),
-  ref: option.Option(String),
+  join_reference: option.Option(String),
+  reference: option.Option(String),
   topic: String,
   status: codec.ReplyStatus,
   payload: BitArray

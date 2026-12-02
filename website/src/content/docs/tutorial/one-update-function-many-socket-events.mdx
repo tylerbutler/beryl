@@ -121,7 +121,7 @@ reaches the store actor. The wire payload is `Dynamic`. The domain command is
 not.
 
 This does not mean beryl loses your types. The core runtime is generic over
-your `model` and `message` types. `beryl.child_spec` keeps your typed
+your `model` and `message` types. `beryl.supervised` keeps your typed
 functions inside closures. The transport handle it returns has no type
 parameters. Only data from the wire is `Dynamic`.
 

@@ -29,7 +29,7 @@ fn only_active_child(supervisor: process.Pid) -> Result(process.Pid, Nil)
 fn start_system(events: process.Subject(socket.Input(Nil))) -> beryl.Sockets {
   app_test_helper.start_observed(
     beryl.config(wire.phoenix_codec())
-      |> beryl.with_heartbeat(timeout_ms: 40),
+      |> beryl.with_heartbeat(timeout_milliseconds: 40),
     events,
   )
 }
@@ -39,7 +39,7 @@ fn start_message_limited_system(
 ) -> beryl.Sockets {
   app_test_helper.start_observed(
     beryl.config(wire.phoenix_codec())
-      |> beryl.with_heartbeat(timeout_ms: 40)
+      |> beryl.with_heartbeat(timeout_milliseconds: 40)
       |> beryl.with_message_rate(per_second: 1, burst: 1),
     events,
   )
@@ -137,7 +137,7 @@ pub fn channel_heartbeat_timeout_stops_socket_actor_test() -> Nil {
   let channels =
     channel_dispatch_helper.start(
       beryl.config(wire.phoenix_codec())
-        |> beryl.with_heartbeat(timeout_ms: 40),
+        |> beryl.with_heartbeat(timeout_milliseconds: 40),
       handlers: [handler],
     )
   let closed = process.new_subject()

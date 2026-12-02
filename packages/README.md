@@ -17,8 +17,8 @@ the root workspace controls release bundling and test tasks.
   `beryl_protocol/src/beryl_protocol.gleam:restore`).
 - [beryl](./beryl/README.md): typed socket/channel dispatch, supervision,
   presence, PubSub, topic groups, Phoenix codecs, and the transport SPI
-  (`beryl/src/beryl.gleam:child_spec`, `beryl/src/beryl/channel.gleam:child_spec`,
-  `beryl/src/beryl/presence.gleam:child_spec`,
+  (`beryl/src/beryl.gleam:supervised`, `beryl/src/beryl/channel.gleam:supervised`,
+  `beryl/src/beryl/presence.gleam:supervised`,
   `beryl/src/beryl/pubsub.gleam:start`, `beryl/src/beryl/transport.gleam:admit_socket`).
 - [beryl_mist](./beryl_mist/README.md): Mist `upgrade` and combined HTTP/socket
   `handler` (`beryl_mist/src/beryl_mist.gleam:upgrade`,

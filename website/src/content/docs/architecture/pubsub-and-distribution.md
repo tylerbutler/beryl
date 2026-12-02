@@ -50,7 +50,7 @@ version it yourself, because nodes exchange payloads as native terms.
 The `from` field records where the message came from:
 
 ```gleam
-pub type PubSubFrom {
+pub type PubsubFrom {
   System
   FromPid(Pid)
   FromSocket(Pid, String)

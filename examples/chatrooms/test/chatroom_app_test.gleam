@@ -16,11 +16,11 @@ import gleeunit/should
 
 fn start() -> #(beryl.Sockets, session_presence.Tracker) {
   let assert Ok(presence) = session_presence.start()
-  let #(groups, groups_specification) = group.child_spec()
+  let #(groups, groups_specification) = group.supervised()
   let assert Ok(hub) = broadcast_hub.start()
   let context = app.Context(presence: presence, groups: groups, hub: hub)
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: app.handlers(context),
     )
@@ -141,12 +141,12 @@ pub fn missing_room_is_rejected_test() -> Nil {
 }
 
 pub fn unavailable_groups_reject_join_as_service_failure_test() -> Nil {
-  let #(groups, _unstarted_specification) = group.child_spec()
+  let #(groups, _unstarted_specification) = group.supervised()
   let assert Ok(presence) = session_presence.start()
   let assert Ok(hub) = broadcast_hub.start()
   let context = app.Context(presence: presence, groups: groups, hub: hub)
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: app.handlers(context),
     )

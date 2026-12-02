@@ -38,14 +38,14 @@ module depends on `gleam_stdlib` and `gleam_json`, without BEAM process APIs.
   `beryl_protocol.gleam:topic_allowed`, `beryl_protocol.gleam:reserved_topic`,
   `beryl_protocol.gleam:valid_event`, `beryl_protocol.gleam:event_allowed`).
 - Queries expose `connection`, `close_reason`, `next_deadline`, `channel`,
-  `can_join`, `joined_ref`, `instance_ref`, `push_channel`, `topics`,
-  `resolve_topic`, `stale_join_ref`, and `can_push`
+  `can_join`, `joined_reference`, `instance_reference`, `push_channel`, `topics`,
+  `resolve_topic`, `stale_join_reference`, and `can_push`
   (`beryl_protocol.gleam:connection`, `beryl_protocol.gleam:close_reason`,
   `beryl_protocol.gleam:next_deadline`, `beryl_protocol.gleam:channel`,
-  `beryl_protocol.gleam:can_join`, `beryl_protocol.gleam:joined_ref`,
-  `beryl_protocol.gleam:instance_ref`, `beryl_protocol.gleam:push_channel`,
+  `beryl_protocol.gleam:can_join`, `beryl_protocol.gleam:joined_reference`,
+  `beryl_protocol.gleam:instance_reference`, `beryl_protocol.gleam:push_channel`,
   `beryl_protocol.gleam:topics`, `beryl_protocol.gleam:resolve_topic`,
-  `beryl_protocol.gleam:stale_join_ref`, `beryl_protocol.gleam:can_push`).
+  `beryl_protocol.gleam:stale_join_reference`, `beryl_protocol.gleam:can_push`).
 - Pending-work queries expose `pending_join`, `join_wire_key`,
   `pending_cleanup`, `pending_count`, `reply_pending`, and `reply_wire_key`
   (`beryl_protocol.gleam:pending_join`, `beryl_protocol.gleam:join_wire_key`,

@@ -24,7 +24,7 @@ pub opaque type Fixture {
     presence: presence.Presence,
     groups: group.Groups,
     sockets: beryl.Sockets,
-    pubsub: pubsub.PubSub(String),
+    pubsub: pubsub.Pubsub(String),
     subscriber: pubsub.Subscriber(String),
     owner: process.Pid,
     names: List(atom.Atom),

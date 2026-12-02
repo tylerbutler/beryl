@@ -51,8 +51,8 @@ pub type InboundKind {
 /// defaults without breaking custom codecs.
 pub opaque type Inbound {
   Inbound(
-    join_ref: Option(String),
-    ref: Option(String),
+    join_reference: Option(String),
+    reference: Option(String),
     topic: String,
     kind: InboundKind,
     payload: Dynamic,
@@ -61,31 +61,31 @@ pub opaque type Inbound {
 
 /// Construct a normalized inbound message.
 ///
-/// - `join_ref`: optional client-side reference assigned at join time
+/// - `join_reference`: optional client-side reference assigned at join time
 ///   (used by some Phoenix replies; codecs without this concept should
 ///   pass `None`)
-/// - `ref`: optional per-message reference for reply correlation
+/// - `reference`: optional per-message reference for reply correlation
 /// - `topic`: subscription topic (e.g. `"room:lobby"`, `"doc:abc"`)
 /// - `kind`: structural protocol event or user event
 /// - `payload`: message body as a `Dynamic` for the app to decode
 pub fn inbound(
-  join_ref join_ref: Option(String),
-  ref ref: Option(String),
+  join_reference join_reference: Option(String),
+  reference reference: Option(String),
   topic topic: String,
   kind kind: InboundKind,
   payload payload: Dynamic,
 ) -> Inbound {
-  Inbound(join_ref:, ref:, topic:, kind:, payload:)
+  Inbound(join_reference:, reference:, topic:, kind:, payload:)
 }
 
 /// Return the inbound message's join-time client reference, if any.
-pub fn inbound_join_ref(inbound: Inbound) -> Option(String) {
-  inbound.join_ref
+pub fn inbound_join_reference(inbound: Inbound) -> Option(String) {
+  inbound.join_reference
 }
 
 /// Return the inbound message's per-message reply reference, if any.
-pub fn inbound_ref(inbound: Inbound) -> Option(String) {
-  inbound.ref
+pub fn inbound_reference(inbound: Inbound) -> Option(String) {
+  inbound.reference
 }
 
 /// Return the inbound message's subscription topic.
@@ -298,13 +298,13 @@ pub fn apply_decode_binary(
 /// Returns the callback's result unchanged; does not send a frame.
 pub fn apply_encode_reply(
   codec: Codec,
-  join_ref join_ref: Option(String),
-  ref ref: Option(String),
+  join_reference join_reference: Option(String),
+  reference reference: Option(String),
   topic topic: String,
   status status: ReplyStatus,
   response response: json.Json,
 ) -> Result(Frame, EncodeError) {
-  codec.encode_reply(join_ref, ref, topic, status, response)
+  codec.encode_reply(join_reference, reference, topic, status, response)
 }
 
 /// Encode a server-initiated push with a codec.
@@ -324,9 +324,9 @@ pub fn apply_encode_push(
 /// Returns the callback's result unchanged; does not send a frame.
 pub fn apply_encode_heartbeat_reply(
   codec: Codec,
-  ref ref: Option(String),
+  reference reference: Option(String),
 ) -> Result(Frame, EncodeError) {
-  codec.encode_heartbeat_reply(ref)
+  codec.encode_heartbeat_reply(reference)
 }
 
 /// Encode a graceful topic close with a codec, if it has a close encoder.
@@ -336,11 +336,11 @@ pub fn apply_encode_heartbeat_reply(
 /// not `None`. Does not send a frame.
 pub fn apply_encode_close(
   codec: Codec,
-  join_ref join_ref: Option(String),
+  join_reference join_reference: Option(String),
   topic topic: String,
 ) -> Option(Result(Frame, EncodeError)) {
   case codec.encode_close {
-    Some(encode) -> Some(encode(join_ref, topic))
+    Some(encode) -> Some(encode(join_reference, topic))
     None -> None
   }
 }
@@ -353,11 +353,11 @@ pub fn apply_encode_close(
 /// not `None`. Does not send a frame.
 pub fn apply_encode_error(
   codec: Codec,
-  join_ref join_ref: Option(String),
+  join_reference join_reference: Option(String),
   topic topic: String,
 ) -> Option(Result(Frame, EncodeError)) {
   case codec.encode_error {
-    Some(encode) -> Some(encode(join_ref, topic))
+    Some(encode) -> Some(encode(join_reference, topic))
     None -> None
   }
 }

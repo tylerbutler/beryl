@@ -129,7 +129,8 @@ fn quick(
 }
 
 fn config() -> beryl.Config {
-  beryl.config(wire.phoenix_codec()) |> beryl.with_heartbeat(timeout_ms: 60_000)
+  beryl.config(wire.phoenix_codec())
+  |> beryl.with_heartbeat(timeout_milliseconds: 60_000)
 }
 
 fn next_report(reports: process.Subject(Report)) -> Report {

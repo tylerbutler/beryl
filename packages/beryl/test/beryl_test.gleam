@@ -297,8 +297,8 @@ pub fn decode_valid_message_test() -> Nil {
   let assert Ok(message) =
     wire.decode_message("[\"j1\",\"r1\",\"room:lobby\",\"phx_join\",{}]")
 
-  codec.inbound_join_ref(message) |> should.equal(option.Some("j1"))
-  codec.inbound_ref(message) |> should.equal(option.Some("r1"))
+  codec.inbound_join_reference(message) |> should.equal(option.Some("j1"))
+  codec.inbound_reference(message) |> should.equal(option.Some("r1"))
   codec.inbound_topic(message) |> should.equal("room:lobby")
   codec.inbound_kind(message) |> should.equal(codec.Join)
 }
@@ -307,8 +307,8 @@ pub fn decode_message_with_null_refs_test() -> Nil {
   let assert Ok(message) =
     wire.decode_message("[null,\"ref\",\"topic\",\"event\",{}]")
 
-  codec.inbound_join_ref(message) |> should.equal(option.None)
-  codec.inbound_ref(message) |> should.equal(option.Some("ref"))
+  codec.inbound_join_reference(message) |> should.equal(option.None)
+  codec.inbound_reference(message) |> should.equal(option.Some("ref"))
   codec.inbound_topic(message) |> should.equal("topic")
   codec.inbound_kind(message) |> should.equal(codec.Event("event"))
 }
@@ -319,8 +319,8 @@ pub fn decode_message_both_refs_null_test() -> Nil {
       "[null,null,\"room:lobby\",\"new_msg\",{\"text\":\"hi\"}]",
     )
 
-  codec.inbound_join_ref(message) |> should.equal(option.None)
-  codec.inbound_ref(message) |> should.equal(option.None)
+  codec.inbound_join_reference(message) |> should.equal(option.None)
+  codec.inbound_reference(message) |> should.equal(option.None)
   codec.inbound_topic(message) |> should.equal("room:lobby")
   codec.inbound_kind(message) |> should.equal(codec.Event("new_msg"))
 }
@@ -370,8 +370,8 @@ pub fn encode_with_object_payload_roundtrip_test() -> Nil {
 pub fn encode_rejects_unsupported_dynamic_payload_test() -> Nil {
   let message =
     codec.inbound(
-      join_ref: option.None,
-      ref: option.None,
+      join_reference: option.None,
+      reference: option.None,
       topic: "room:lobby",
       kind: codec.Event("unsupported"),
       payload: dynamic.bit_array(<<1:size(1)>>),
@@ -387,8 +387,8 @@ pub fn encode_rejects_excessively_nested_payload_test() -> Nil {
     json.parse(from: nested_payload, using: decode.dynamic)
   let message =
     codec.inbound(
-      join_ref: option.None,
-      ref: option.None,
+      join_reference: option.None,
+      reference: option.None,
       topic: "room:lobby",
       kind: codec.Event("nested"),
       payload: payload,

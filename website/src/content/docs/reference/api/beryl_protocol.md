@@ -62,9 +62,9 @@ A deterministic channel protocol. Hosts supply time, decoded messages and
 <li><a href="#api-function-describe_error"><code>describe_error</code></a></li>
 <li><a href="#api-function-event_allowed"><code>event_allowed</code></a></li>
 <li><a href="#api-function-export"><code>export</code></a></li>
-<li><a href="#api-function-instance_ref"><code>instance_ref</code></a></li>
+<li><a href="#api-function-instance_reference"><code>instance_reference</code></a></li>
 <li><a href="#api-function-join_wire_key"><code>join_wire_key</code></a></li>
-<li><a href="#api-function-joined_ref"><code>joined_ref</code></a></li>
+<li><a href="#api-function-joined_reference"><code>joined_reference</code></a></li>
 <li><a href="#api-function-new"><code>new</code></a></li>
 <li><a href="#api-function-next_deadline"><code>next_deadline</code></a></li>
 <li><a href="#api-function-pending_cleanup"><code>pending_cleanup</code></a></li>
@@ -76,7 +76,7 @@ A deterministic channel protocol. Hosts supply time, decoded messages and
 <li><a href="#api-function-reserved_topic"><code>reserved_topic</code></a></li>
 <li><a href="#api-function-resolve_topic"><code>resolve_topic</code></a></li>
 <li><a href="#api-function-restore"><code>restore</code></a></li>
-<li><a href="#api-function-stale_join_ref"><code>stale_join_ref</code></a></li>
+<li><a href="#api-function-stale_join_reference"><code>stale_join_reference</code></a></li>
 <li><a href="#api-function-step"><code>step</code></a></li>
 <li><a href="#api-function-topic_allowed"><code>topic_allowed</code></a></li>
 <li><a href="#api-function-topics"><code>topics</code></a></li>
@@ -134,7 +134,7 @@ pub type Action {
   )
   Send(Outbound)
   CloseConnection(reason: CloseReason)
-  Deadline(deadline_ms: option.Option(Int))
+  Deadline(deadline_milliseconds: option.Option(Int))
 }
 ```
 
@@ -222,7 +222,7 @@ pub type ConfigLimit {
   MaxEventBytes
   MaxChannels
   MaxPending
-  HeartbeatTimeoutMs
+  HeartbeatTimeoutMilliseconds
 }
 ```
 
@@ -247,22 +247,22 @@ pub type Decoded {
   Join(
     topic: String,
     payload: dynamic.Dynamic,
-    join_ref: option.Option(String),
-    ref: option.Option(String)
+    join_reference: option.Option(String),
+    reference: option.Option(String)
   )
   Message(
     topic: String,
     event: String,
     payload: dynamic.Dynamic,
-    join_ref: option.Option(String),
-    ref: option.Option(String)
+    join_reference: option.Option(String),
+    reference: option.Option(String)
   )
   Leave(
     topic: String,
-    join_ref: option.Option(String),
-    ref: option.Option(String)
+    join_reference: option.Option(String),
+    reference: option.Option(String)
   )
-  Heartbeat(ref: option.Option(String))
+  Heartbeat(reference: option.Option(String))
 }
 ```
 
@@ -394,8 +394,8 @@ Single-use capability. The kind limits which inputs and queries accept it.
 ```gleam
 pub type Outbound {
   ReplyMessage(
-    join_ref: option.Option(String),
-    ref: option.Option(String),
+    join_reference: option.Option(String),
+    reference: option.Option(String),
     topic: String,
     status: Status,
     payload: json.Json
@@ -406,11 +406,11 @@ pub type Outbound {
     payload: json.Json
   )
   TerminalMessage(
-    join_ref: option.Option(String),
+    join_reference: option.Option(String),
     topic: String,
     reason: CloseReason
   )
-  HeartbeatReply(ref: option.Option(String))
+  HeartbeatReply(reference: option.Option(String))
 }
 ```
 
@@ -574,12 +574,12 @@ Export size-limited version-1 JSON, without callbacks, application payloads or
  clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
  string in the host attachment envelope.
 
-<div class="api-entry-anchor" id="api-function-instance_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-instance_reference" aria-hidden="true"></div>
 
-### `instance_ref`
+### `instance_reference`
 
 ```gleam
-pub fn instance_ref(
+pub fn instance_reference(
   State,
   String
 ) -> option.Option(String)
@@ -600,12 +600,12 @@ pub fn join_wire_key(
 
 Wire metadata for a host's join-handle wrapper, never for capability lookup.
 
-<div class="api-entry-anchor" id="api-function-joined_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-joined_reference" aria-hidden="true"></div>
 
-### `joined_ref`
+### `joined_reference`
 
 ```gleam
-pub fn joined_ref(
+pub fn joined_reference(
   State,
   String
 ) -> option.Option(String)
@@ -760,12 +760,12 @@ Restore using elapsed wall-clock milliseconds validated by the host. A
  receive `phx_error`, requiring fresh authorization on rejoin. Counters never
  rewind. Rehydrate host authority before delivering another command.
 
-<div class="api-entry-anchor" id="api-function-stale_join_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-stale_join_reference" aria-hidden="true"></div>
 
-### `stale_join_ref`
+### `stale_join_reference`
 
 ```gleam
-pub fn stale_join_ref(
+pub fn stale_join_reference(
   State,
   String,
   option.Option(String)
@@ -875,7 +875,7 @@ Validate the syntax shared with beryl's public topic helper.
 ```gleam
 pub fn with_heartbeat_timeout(
   Config,
-  timeout_ms: Int
+  timeout_milliseconds: Int
 ) -> Result(Config, Error)
 ```
 
@@ -894,7 +894,7 @@ pub fn with_limits(
   max_event_bytes: Int,
   max_channels: Int,
   max_pending: Int,
-  heartbeat_timeout_ms: Int
+  heartbeat_timeout_milliseconds: Int
 ) -> Result(Config, Error)
 ```
 

@@ -216,7 +216,7 @@ fn server_tree() -> static_supervisor.Builder {
     )
 
   let assert Ok(#(channels, beryl_specification)) =
-    channel.child_spec(config, handlers: handlers(dependencies))
+    channel.supervised(config, handlers: handlers(dependencies))
 
   session_presence.configure(presence_tracker, channels)
   hub.bind(hub, channels)
@@ -290,7 +290,7 @@ pub fn public_rooms() -> #(
   group.Groups,
   supervision.ChildSpecification(process.Subject(group.Message)),
 ) {
-  let #(groups, specification) = group.child_spec()
+  let #(groups, specification) = group.supervised()
   let seeded =
     supervision.map_data(specification, fn(subject) {
       let assert Ok(Nil) = group.create(groups, "public")

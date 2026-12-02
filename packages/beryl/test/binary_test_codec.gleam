@@ -21,8 +21,8 @@ import gleam/string
 pub fn new() -> codec.Codec {
   codec.new(
     decode_text: fn(_) { Error(codec.InvalidFormat("text unsupported")) },
-    encode_reply: fn(join_ref, ref, topic, status, response) {
-      Ok(encode_reply(join_ref, ref, topic, status, response))
+    encode_reply: fn(join_reference, ref, topic, status, response) {
+      Ok(encode_reply(join_reference, ref, topic, status, response))
     },
     encode_push: fn(topic, event, payload) {
       Ok(encode_push(topic, event, payload))
@@ -43,11 +43,11 @@ fn decode_binary_frame(
 
 fn decode_binary_text(raw: String) -> Result(codec.Inbound, codec.DecodeError) {
   case string.split(raw, "|") {
-    ["J", join_ref, ref, topic, payload_json] -> {
+    ["J", join_reference, ref, topic, payload_json] -> {
       use payload <- result.try(decode_payload(payload_json))
       Ok(codec.inbound(
-        join_ref: Some(join_ref),
-        ref: Some(ref),
+        join_reference: Some(join_reference),
+        reference: Some(ref),
         topic: topic,
         kind: codec.Join,
         payload: payload,
@@ -55,16 +55,16 @@ fn decode_binary_text(raw: String) -> Result(codec.Inbound, codec.DecodeError) {
     }
     ["L", ref, topic] ->
       Ok(codec.inbound(
-        join_ref: None,
-        ref: Some(ref),
+        join_reference: None,
+        reference: Some(ref),
         topic: topic,
         kind: codec.Leave,
         payload: dynamic_nil(),
       ))
     ["H", ref] ->
       Ok(codec.inbound(
-        join_ref: None,
-        ref: Some(ref),
+        join_reference: None,
+        reference: Some(ref),
         topic: "phoenix",
         kind: codec.Heartbeat,
         payload: dynamic_nil(),
@@ -72,8 +72,8 @@ fn decode_binary_text(raw: String) -> Result(codec.Inbound, codec.DecodeError) {
     ["E", ref, topic, event, payload_json] -> {
       use payload <- result.try(decode_payload(payload_json))
       Ok(codec.inbound(
-        join_ref: None,
-        ref: Some(ref),
+        join_reference: None,
+        reference: Some(ref),
         topic: topic,
         kind: codec.Event(event),
         payload: payload,

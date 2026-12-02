@@ -100,7 +100,7 @@ reference, matching Phoenix. Messages without a reference are dropped.
 
 ## Heartbeat timeouts
 
-When a client goes silent beyond `heartbeat_timeout_ms`, the runtime evicts the socket. Every joined topic receives a `Closed` event with `HeartbeatTimeout`:
+When a client goes silent beyond the `with_heartbeat` timeout, the runtime evicts the socket. Every joined topic receives a `Closed` event with `HeartbeatTimeout`:
 
 ```gleam
 socket.Closed(topic, reason) -> {
@@ -206,7 +206,7 @@ timed-out mutation may still complete. See
 ## PubSub operation errors
 
 PubSub startup, membership operations, broadcasts, and subscriber queries
-return `Result(_, PubSubError)`. Match the error at the call site.
+return `Result(_, PubsubError)`. Match the error at the call site.
 `pubsub.describe_error` formats the cause for a log message.
 
 ```gleam
@@ -223,15 +223,15 @@ After registry loss, start PubSub again and rejoin with new subscribers.
 ## Startup configuration errors
 
 `beryl.validate_config` checks core configuration without allocating
-registered-name atoms or starting processes. `beryl.child_spec` runs the same
+registered-name atoms or starting processes. `beryl.supervised` runs the same
 checks before it allocates names or returns a child specification:
 
 ```gleam
-case beryl.child_spec(config, init: init, update: update) {
+case beryl.supervised(config, init: init, update: update) {
   Ok(#(sockets, child_specification)) ->
     add_to_supervisor(sockets, child_specification)
   Error(beryl.HeartbeatTimeoutTooLow(_minimum)) ->
-    // heartbeat_timeout_ms below 2 would silently disable eviction
+    // a heartbeat timeout below 2 would silently disable eviction
     panic as "fix the heartbeat config"
   Error(beryl.NegativeConnectionLimit(_limit, _value)) ->
     panic as "use zero or a positive connection ceiling"
@@ -254,7 +254,7 @@ settings that document a disabled state keep that behavior.
 
 `InvalidProtocolConfig` wraps `beryl_protocol.InvalidConfig(limit, value)`.
 The typed `ConfigLimit` identifies `MaxTopicBytes`, `MaxEventBytes`,
-`MaxChannels`, `MaxPending`, or `HeartbeatTimeoutMs`. These correspond to
+`MaxChannels`, `MaxPending`, or `HeartbeatTimeoutMilliseconds`. These correspond to
 `with_max_topic_length`, `with_max_event_length`,
 `with_max_joined_topics_per_socket`, the socket queue's item limit, and
 `with_heartbeat`. The runtime uses the same translation at socket admission.
@@ -264,7 +264,7 @@ For log text, pass the nested reason to `beryl_protocol.describe_error`.
 Match each `TopicError` variant explicitly. If an API update adds a variant,
 the compiler identifies the matches that need an additional branch.
 
-`channel.child_spec` validates the handler table first and reports
+`channel.supervised` validates the handler table first and reports
 `InvalidPattern(pattern, reason)`, `DuplicatePattern(pattern)`, or
 `InvalidConfig(beryl.ConfigError)`. `InvalidPattern` nests
 `beryl/topic.TopicError`; handle its variants explicitly in the same way.

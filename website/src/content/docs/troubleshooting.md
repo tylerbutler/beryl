@@ -79,7 +79,7 @@ state. It does not receive `phx_reply`.
    layer rejects an unclaimed topic with `{"reason": "unmatched topic"}`.
 
 2. **Pass the `Sockets` handle to the transport.** Pass the `sockets` value
-   from `beryl.child_spec` or `channel.child_spec` to the transport after its
+   from `beryl.supervised` or `channel.supervised` to the transport after its
    child specification starts:
    ```gleam
    beryl_ewe.handler(sockets, config, http_fallback)
@@ -126,7 +126,7 @@ does not receive a reply or push.
 
 ## Channel handler problems
 
-### `child_spec` returns a handler error
+### `supervised` returns a handler error
 
 - `InvalidPattern(pattern, reason)` means the pattern is not valid
   `beryl/topic` syntax. `reason` is the nested `TopicError` (`EmptyTopic` or

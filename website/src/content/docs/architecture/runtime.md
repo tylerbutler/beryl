@@ -86,7 +86,7 @@ The router keeps:
 ## How beryl preserves app types
 
 The router and socket actors work with your app's `model` and `msg` types.
-`beryl.child_spec` captures your typed functions in closures. The public
+`beryl.supervised` captures your typed functions in closures. The public
 `Sockets` handle and the transport interface therefore need no type
 parameters, but the runtime still keeps typed state. It uses no unchecked
 casts and never converts your state to `Dynamic`. PubSub validates each raw mailbox message
@@ -96,7 +96,7 @@ Server-side messages work the same way. `init` receives a typed `Sender(msg)`
 that captures your message type. `socket.notify` sends a message that arrives
 in `update` as `Info(msg)`.
 
-`channel.child_spec` uses the same approach. Its router captures each
+`channel.supervised` uses the same approach. Its router captures each
 handler's state and message types in closures. Each socket-level message also
 records its topic and join generation, and the runtime checks both before
 delivery. A message meant for an earlier join of a topic cannot reach a later
@@ -229,7 +229,7 @@ socket. A router fault goes to supervision.
 
 ## Detect inactive sockets
 
-Each socket actor checks its own heartbeat every `heartbeat_timeout_ms / 2`.
+Each socket actor checks its own heartbeat every half of the `with_heartbeat` timeout.
 There is no global sweep. When the time since the last heartbeat exceeds the
 timeout, the actor:
 
@@ -237,12 +237,12 @@ timeout, the actor:
 2. calls the transport's closer, and
 3. removes all of the socket's state.
 
-`child_spec` rejects timeouts below 2, because integer division would make the
+`supervised` rejects timeouts below 2, because integer division would make the
 check interval zero.
 
 ## Restart behavior
 
-`child_spec` always runs the runtime under supervision. The router and a
+`supervised` always runs the runtime under supervision. The router and a
 shared socket factory start under an internal one-for-one supervisor that
 tolerates **3 restarts in 5 seconds**.
 
@@ -347,5 +347,5 @@ router load, and crash and reconnect recovery.
 ## Source files
 
 - `src/beryl/runtime.gleam`: socket and model tracking, event delivery, effects, heartbeat timers, crash handling, admission, and shutdown
-- `src/beryl.gleam`: `child_spec`, the supervised child specification, and the typed functions that start the runtime and socket actors
+- `src/beryl.gleam`: `supervised`, the supervised child specification, and the typed functions that start the runtime and socket actors
 - `src/beryl/transport/server.gleam`: connection admission and the ordered outbound send requests that Mist and Ewe consume

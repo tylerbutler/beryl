@@ -164,7 +164,7 @@ Presence mutations wait up to 5 seconds for the actor by default; set
 `TrackRequestFailed(call_error)` wraps call failures; `TrackInvalidCrdtState`
 reports a failed CRDT clock lookup. `untrack` and `untrack_all` return
 `Result(Nil, overload.CallError)`. `update` returns either the replacement ref,
-`UnknownRef(ref)`, `RequestFailed(call_error)`, or `UpdateInvalidCrdtState`.
+`UnknownReference(ref)`, `RequestFailed(call_error)`, or `UpdateInvalidCrdtState`.
 Clock-lookup failures leave the entry and read model unchanged.
 
 `AdmissionRejected(error)` means the mutation did not enter the queue. An actor
@@ -184,14 +184,14 @@ Use `snapshot.queue(sockets)`, `socket.queue_snapshot(sender)`,
 `channel.queue_snapshot(sender)`, or `presence.queue_snapshot(handle)`.
 These calls do not need an actor turn. They return current items and bytes,
 limits, high-water marks, rejected and cancelled totals, and
-`oldest_age_ms`. Age uses monotonic milliseconds and excludes idle presence
+`oldest_age_milliseconds`. Age uses monotonic milliseconds and excludes idle presence
 cleanup reservations. Poll at a modest rate; snapshots still read queue data.
 
 Runtime telemetry follows `beryl.with_telemetry`. Enable presence queue
 telemetry with `presence.with_telemetry(config)`. The event
 `[beryl, queue, occupancy]` has measurements `items`, `bytes`, `max_items`,
 `max_bytes`, `high_items`, `high_bytes`, `rejected`, `cancelled`, and
-`oldest_age_ms`. Its only labels are `boundary` and `outcome`; outcomes are
+`oldest_age_milliseconds`. Its only labels are `boundary` and `outcome`; outcomes are
 `changed` and `rejected`. Boundaries are `router_queue`, `socket_queue`,
 `worker_queue`, `presence_queue`, and `callback_batch`. Concurrent producers
 can emit observations in a different order from their reservations.

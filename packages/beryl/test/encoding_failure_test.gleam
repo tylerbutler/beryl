@@ -48,12 +48,12 @@ fn fallible_codec(
 ) -> codec.Codec {
   codec.new(
     decode_text: wire.decode_message,
-    encode_reply: fn(join_ref, ref, topic, status, payload) {
+    encode_reply: fn(join_reference, ref, topic, status, payload) {
       process.send(calls, "reply")
       case failure {
         ReplyFailure if ref == Some("fail") -> Error(rejected())
         BinaryReply ->
-          wire.binary_reply(join_ref, ref, topic, status, <<>>)
+          wire.binary_reply(join_reference, ref, topic, status, <<>>)
           |> result.map_error(wire.binary_encode_error_to_encode_error)
         ReplyFailure
         | PushFailure
@@ -61,7 +61,7 @@ fn fallible_codec(
         | CloseFailure
         | ErrorFailure
         | BinaryPush ->
-          Ok(wire.reply_json(join_ref, ref, topic, status, payload))
+          Ok(wire.reply_json(join_reference, ref, topic, status, payload))
       }
     },
     encode_push: fn(topic, event, payload) {
@@ -92,7 +92,7 @@ fn fallible_codec(
       }
     },
   )
-  |> codec.with_close_encoder(fn(join_ref, topic) {
+  |> codec.with_close_encoder(fn(join_reference, topic) {
     process.send(calls, "close")
     case failure {
       CloseFailure -> Error(rejected())
@@ -101,10 +101,10 @@ fn fallible_codec(
       | HeartbeatFailure
       | ErrorFailure
       | BinaryReply
-      | BinaryPush -> Ok(wire.channel_close(join_ref, topic))
+      | BinaryPush -> Ok(wire.channel_close(join_reference, topic))
     }
   })
-  |> codec.with_error_encoder(fn(join_ref, topic) {
+  |> codec.with_error_encoder(fn(join_reference, topic) {
     process.send(calls, "error")
     case failure {
       ErrorFailure -> Error(rejected())
@@ -113,7 +113,7 @@ fn fallible_codec(
       | HeartbeatFailure
       | CloseFailure
       | BinaryReply
-      | BinaryPush -> Ok(wire.channel_error(join_ref, topic))
+      | BinaryPush -> Ok(wire.channel_error(join_reference, topic))
     }
   })
 }

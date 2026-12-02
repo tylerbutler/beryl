@@ -139,7 +139,7 @@ channel.
 
 ## The checkpoint adds limits
 
-The chapter 5 checkpoint passes this configuration to `channel.child_spec`:
+The chapter 5 checkpoint passes this configuration to `channel.supervised`:
 
 ```gleam file="examples/live_poll/src/live_poll/step_05.gleam#config"
 ```

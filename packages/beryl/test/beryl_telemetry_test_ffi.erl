@@ -76,7 +76,7 @@ assert_queue_event(Items, Rejected, Cancelled, Outcome) ->
         {beryl_queue_test, [beryl, queue, occupancy],
          #{items := Items, bytes := Bytes, max_items := 1, max_bytes := 8,
            high_items := 1, high_bytes := 8, rejected := Rejected,
-           cancelled := Cancelled, oldest_age_ms := Age} = Measurements,
+           cancelled := Cancelled, oldest_age_milliseconds := Age} = Measurements,
          #{boundary := worker_queue, outcome := Outcome} = Metadata}
             when map_size(Measurements) =:= 9, map_size(Metadata) =:= 2,
                  Bytes =:= Items * 8, Age >= 0 -> nil

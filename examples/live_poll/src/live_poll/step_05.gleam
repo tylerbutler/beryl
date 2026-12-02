@@ -13,7 +13,7 @@ pub fn main() -> Nil {
   let config =
     beryl.config(wire.phoenix_codec())
     // Close a socket that sends no heartbeat for 45 seconds.
-    |> beryl.with_heartbeat(timeout_ms: 45_000)
+    |> beryl.with_heartbeat(timeout_milliseconds: 45_000)
     // At most 500 connections to this system on this node, and 20 per client
     // IP address.
     |> beryl.with_max_connections(500)
@@ -33,7 +33,7 @@ pub fn main() -> Nil {
   // Checks the config and handlers. Nothing starts until a supervisor starts
   // the child specification.
   let assert Ok(#(sockets, child_specification)) =
-    channel.child_spec(
+    channel.supervised(
       config,
       handlers: channel_handler.handlers(polls, clock, 60_000),
     )

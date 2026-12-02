@@ -7,10 +7,10 @@ This chapter adds no new code. It explains how the chapter 5 checkpoint
 starts beryl under a supervisor, what restarts after a crash, and where the
 poll's store and timer fit.
 
-`beryl.child_spec` does not start anything. It returns two values. The first is
+`beryl.supervised` does not start anything. It returns two values. The first is
 a `beryl.Sockets` handle. The second is a child specification. A child
 specification tells an OTP supervisor how to start and restart a process. Your
-application adds it to its own supervisor. `channel.child_spec` returns the same
+application adds it to its own supervisor. `channel.supervised` returns the same
 two values. It builds the raw router from your handlers first.
 
 This split controls three things: what starts first, what happens after a crash,
@@ -33,13 +33,13 @@ Then the server starts it under a root supervisor, before the Ewe listener:
 The server then passes `sockets` to `beryl_ewe.upgrade`, with the poll page and
 health endpoint as the HTTP fallback.
 
-The order matters. You get the handle when `child_spec` returns. But no runtime
+The order matters. You get the handle when `supervised` returns. But no runtime
 process exists until a supervisor starts `child_specification`. Before that,
 beryl refuses new connections. Calls through the handle, such as a broadcast,
 return an `overload.AdmissionError`. They do not crash because the process is
 missing.
 
-`child_spec` checks the configuration and the handler list before it returns
+`supervised` checks the configuration and the handler list before it returns
 `child_specification`. If it returns an error, there is nothing to add to the
 supervisor.
 
@@ -256,7 +256,7 @@ the showcase deployment as the model for a real server.
 ## Sources and further reading
 
 - [beryl supervision guide](/guides/supervision/)
-- [`beryl.child_spec` and `beryl.stop`](https://github.com/tylerbutler/beryl/blob/main/packages/beryl/src/beryl.gleam)
+- [`beryl.supervised` and `beryl.stop`](https://github.com/tylerbutler/beryl/blob/main/packages/beryl/src/beryl.gleam)
 - [beryl runtime architecture](/architecture/runtime/)
 - [Error handling](/guides/error-handling/)
 

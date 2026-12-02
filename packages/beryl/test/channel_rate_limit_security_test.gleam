@@ -188,7 +188,7 @@ pub fn heartbeat_eviction_releases_channel_buckets_test() -> Nil {
       1,
       events,
       beryl.config(wire.phoenix_codec())
-        |> beryl.with_heartbeat(timeout_ms: 40),
+        |> beryl.with_heartbeat(timeout_milliseconds: 40),
     )
 
   let _frames = app_test_helper.connect(channels, "socket-heartbeat")

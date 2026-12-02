@@ -30,7 +30,7 @@ The layer routes those actions through the same socket runtime:
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
-  channel.child_spec(
+  channel.supervised(
     beryl.config(wire.phoenix_codec()),
     handlers: [lobby.channel(), room.channel(), document.channel()],
   )
@@ -43,7 +43,7 @@ topic family or for full control of routing and effect order:
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
-  beryl.child_spec(
+  beryl.supervised(
     beryl.config(wire.phoenix_codec()),
     init: init,
     update: update,

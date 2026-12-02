@@ -1,7 +1,7 @@
 //// Cursor-channel logic for app-side dispatch.
 ////
 //// This example deliberately uses raw dispatch. It shows
-//// `beryl.child_spec` driven by direct `socket.Input` matching, with
+//// `beryl.supervised` driven by direct `socket.Input` matching, with
 //// `beryl/topic` matching topics and the app owning its own model.
 //// Applications composing several channels should prefer `beryl/channel`
 //// (see the showcase example), which keeps each channel's state and
@@ -13,7 +13,7 @@
 ////   actual cursor logic.
 //// - A socket-wide `CursorRooms` model plus `cursor_rooms_init`/
 ////   `cursor_rooms_update` wrappers that drive the standalone cursors server
-////   through a `beryl.child_spec` runtime, reusing that per-topic surface.
+////   through a `beryl.supervised` runtime, reusing that per-topic surface.
 
 import beryl/overload
 import beryl/socket.{type Effect, type JoinReference}
@@ -140,7 +140,7 @@ pub type CursorRooms {
   )
 }
 
-/// `init` for the `beryl.child_spec` runtime.
+/// `init` for the `beryl.supervised` runtime.
 pub fn cursor_rooms_init(
   info: socket.ConnectInfo(Note),
 ) -> #(CursorRooms, List(Effect)) {

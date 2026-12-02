@@ -27,7 +27,7 @@ let config =
   beryl.config(wire.phoenix_codec())
   |> beryl.with_pubsub(pubsub_handle)
 let assert Ok(#(sockets, runtime_specification)) =
-  beryl.child_spec(config, init: init, update: update)
+  beryl.supervised(config, init: init, update: update)
 // Add `runtime_specification` to your application supervisor before using
 // `sockets`.
 
@@ -84,9 +84,9 @@ participating node. One process can subscribe in several scopes with
 different payload types:
 
 ```gleam
-let assert Ok(numbers): Result(pubsub.PubSub(Int), pubsub.PubSubError) =
+let assert Ok(numbers): Result(pubsub.Pubsub(Int), pubsub.PubsubError) =
   pubsub.start(pubsub.config_with_scope("my_app_numbers"))
-let assert Ok(text): Result(pubsub.PubSub(String), pubsub.PubSubError) =
+let assert Ok(text): Result(pubsub.Pubsub(String), pubsub.PubsubError) =
   pubsub.start(pubsub.config_with_scope("my_app_text"))
 ```
 
@@ -182,11 +182,11 @@ pub type Message(payload) {
     topic: String,
     event: String,
     payload: payload,
-    from: PubSubFrom,
+    from: PubsubFrom,
   )
 }
 
-pub type PubSubFrom {
+pub type PubsubFrom {
   System                    // Broadcast with no sender
   FromPid(Pid)              // Broadcast from a specific process
   FromSocket(Pid, String)   // Broadcast from a process, excluding a socket ID
@@ -248,7 +248,7 @@ separate recovery notification. Service and node failures do not preserve
 subscriptions.
 
 Supervised presence handles this step itself: it takes the scope's
-`PubSubConfig` and starts the scope again when its actor restarts. Keep the
+`PubsubConfig` and starts the scope again when its actor restarts. Keep the
 `Presence` handle, and track local entries again after a restart.
 
 ## Next steps

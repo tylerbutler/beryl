@@ -175,7 +175,7 @@ pub fn telemetry_upgrade_stop(
         UpgradeSucceeded -> telemetry.UpgradeSucceeded
         OriginRejected -> telemetry.OriginRejected
         VersionRejected -> telemetry.VersionRejected
-        AuthenticationRejected -> telemetry.AuthRejected
+        AuthenticationRejected -> telemetry.AuthenticationRejected
         CapacityRejected -> telemetry.CapacityRejected
         ClientIpUnavailable -> telemetry.ClientIpUnavailable
         ClientIpExtractionFailed -> telemetry.ClientIpExtractionFailed

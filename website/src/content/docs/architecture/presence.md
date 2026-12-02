@@ -49,7 +49,7 @@ sequenceDiagram
   Pres-->>App: on_diff(diff)
 ```
 
-The application starts the actor with `presence.child_spec`, adds it to its
+The application starts the actor with `presence.supervised`, adds it to its
 supervision tree, and passes the handle to `beryl.Config` with
 `with_presence_handle`. See the [presence guide](/guides/presence/) for setup.
 
@@ -71,8 +71,8 @@ Some guarantees follow from this design:
 - Snapshot effects read the read model directly, so they never wait on the
   actor's mailbox.
 - Re-tracking a key that the runtime owns is one atomic leave-plus-join.
-- Closing a topic removes the socket's remaining runtime refs in one batch.
-- Each tracking ref points to an exact CRDT tag. A late acknowledgement
+- Closing a topic removes the socket's remaining runtime references in one batch.
+- Each tracking reference points to an exact CRDT tag. A late acknowledgement
   therefore cannot remove a separate `presence.track` entry that has the same
   session, topic, and key.
 
@@ -137,7 +137,7 @@ With `with_pubsub` configured, the actor requests snapshots once at startup,
 then on every interval tick. The default interval is 1500 ms.
 
 1. The actor reads the current `pg` members of `"beryl:presence:sync"` and
-   sends each other member a request with a unique ref and a reply subject.
+   sends each other member a request with a unique reference and a reply subject.
    It keeps one outstanding request per member and retries unanswered ones,
    so a slow reply can span several ticks.
 2. Each member replies with its own entries and causal context, even when
@@ -217,7 +217,7 @@ cluster-wide answer to who is online.
 ### Actor restarts
 
 A restart starts a new incarnation with empty local state and new tracking
-refs, so clients must re-track their presence. The handle from `child_spec`
+references, so clients must re-track their presence. The handle from `supervised`
 keeps working on the same node because the actor and its ETS tables use
 stable names. The handle works only on the node that started it.
 
@@ -292,18 +292,18 @@ signatures.
 
 | Function | Description |
 |---|---|
-| `child_spec(config)` | Return a stable presence handle and its supervised child specification |
+| `supervised(config)` | Return a stable presence handle and its supervised child specification |
 | `default_config(replica)` | Create a config with no PubSub and a 1500 ms interval, unused until PubSub is attached |
 | `with_pubsub(config, pubsub_config)` | Set the PubSub scope the actor joins on each start |
 | `with_broadcast_interval(config, ms)` | Set the snapshot repair interval in ms; `0` turns off periodic requests |
 | `with_on_diff(config, callback)` | Call `callback` whenever a local change or merge produces a non-empty diff |
 | `with_queue_limits(config, limits)` | Set positive local mutation and cleanup budgets |
 | `with_telemetry(config)` | Enable queue occupancy events |
-| `track(presence, topic, key, session_id, meta)` | Add an entry; returns a tracking ref for `untrack` |
-| `untrack(presence, ref)` | Remove the entry for a tracking ref |
+| `track(presence, topic, key, session_id, metadata)` | Add an entry; returns a tracking reference for `untrack` |
+| `untrack(presence, reference)` | Remove the entry for a tracking reference |
 | `untrack_all(presence, session_id)` | Remove every entry for a session |
 | `list(presence, topic)` | Return every `PresenceEntry` for a topic |
-| `get_by_key(presence, topic, key)` | Return `{session_id, meta}` pairs for one key in a topic |
+| `get_by_key(presence, topic, key)` | Return `{session_id, metadata}` pairs for one key in a topic |
 | `count(presence, topic)` | Return the number of entries for a topic |
 
 `on_diff` callbacks receive an opaque `Diff`:

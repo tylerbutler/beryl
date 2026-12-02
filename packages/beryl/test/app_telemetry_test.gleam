@@ -472,11 +472,11 @@ fn raw_binary_codec() -> codec.Codec {
     encode_push: codec.encode_push(phoenix),
     encode_heartbeat_reply: codec.encode_heartbeat_reply(phoenix),
   )
-  |> codec.with_close_encoder(fn(join_ref, topic) {
-    Ok(wire.channel_close(join_ref, topic))
+  |> codec.with_close_encoder(fn(join_reference, topic) {
+    Ok(wire.channel_close(join_reference, topic))
   })
-  |> codec.with_error_encoder(fn(join_ref, topic) {
-    Ok(wire.channel_error(join_ref, topic))
+  |> codec.with_error_encoder(fn(join_reference, topic) {
+    Ok(wire.channel_error(join_reference, topic))
   })
 }
 
@@ -997,7 +997,7 @@ fn normal_close_race(checkpoint: fn(RaceStage, process.Pid) -> Nil) -> Nil {
   let actors = process.new_subject()
   let closed = process.new_subject()
   let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       telemetry_config(),
       init: fn(_info: socket.ConnectInfo(AppMessage)) {
         process.send(actors, process.self())
@@ -1134,7 +1134,7 @@ fn assert_terminal_fallback(
   let closed = process.new_subject()
   let frames = process.new_subject()
   let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       config,
       init: fn(_info: socket.ConnectInfo(AppMessage)) {
         process.send(actors, process.self())
@@ -1259,7 +1259,7 @@ pub fn heartbeat_and_callback_stop_preserve_terminal_reasons_test() -> Nil {
   use <- unitest.tag("serial")
   let handler = attach()
   let heartbeat =
-    start(telemetry_config() |> beryl.with_heartbeat(timeout_ms: 40))
+    start(telemetry_config() |> beryl.with_heartbeat(timeout_milliseconds: 40))
   let heartbeat_frames = app_test_helper.connect(heartbeat, "heartbeat")
   expect_connected(handler) |> should.be_true
   app_test_helper.join(heartbeat, "heartbeat", "room:a", "jr", "1")

@@ -46,7 +46,7 @@ pub type TransportUpgradeOutcome {
   UpgradeSucceeded
   OriginRejected
   VersionRejected
-  AuthRejected
+  AuthenticationRejected
   CapacityRejected
   ClientIpUnavailable
   ClientIpExtractionFailed

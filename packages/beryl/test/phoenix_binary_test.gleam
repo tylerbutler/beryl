@@ -31,8 +31,8 @@ pub fn decode_binary_client_push_test() -> Nil {
   >>
 
   let assert Ok(inbound) = wire.decode_binary_message(frame)
-  codec.inbound_join_ref(inbound) |> should.equal(Some("j1"))
-  codec.inbound_ref(inbound) |> should.equal(Some("r1"))
+  codec.inbound_join_reference(inbound) |> should.equal(Some("j1"))
+  codec.inbound_reference(inbound) |> should.equal(Some("r1"))
   codec.inbound_topic(inbound) |> should.equal("room:lobby")
   codec.inbound_kind(inbound) |> should.equal(codec.Event("ping"))
 
@@ -45,8 +45,8 @@ pub fn decode_binary_zero_length_refs_are_none_test() -> Nil {
   let frame = <<0, 0, 0, 3, 3, "t:1":utf8, "evt":utf8>>
 
   let assert Ok(inbound) = wire.decode_binary_message(frame)
-  codec.inbound_join_ref(inbound) |> should.equal(None)
-  codec.inbound_ref(inbound) |> should.equal(None)
+  codec.inbound_join_reference(inbound) |> should.equal(None)
+  codec.inbound_reference(inbound) |> should.equal(None)
 
   // Empty payload survives as empty bytes.
   let assert Ok(payload) =
@@ -102,7 +102,7 @@ pub fn decode_binary_names_invalid_ref_utf8_test() -> Nil {
 pub fn binary_push_encodes_spec_shape_test() -> Nil {
   let assert Ok(codec.BinaryFrame(frame)) =
     wire.binary_push(
-      join_ref: Some("j1"),
+      join_reference: Some("j1"),
       topic: "room:lobby",
       event: "tick",
       payload: <<9, 8>>,
@@ -124,8 +124,8 @@ pub fn binary_push_encodes_spec_shape_test() -> Nil {
 pub fn binary_reply_encodes_spec_shape_test() -> Nil {
   let assert Ok(codec.BinaryFrame(frame)) =
     wire.binary_reply(
-      join_ref: Some("j1"),
-      ref: Some("r7"),
+      join_reference: Some("j1"),
+      reference: Some("r7"),
       topic: "room:a",
       status: codec.StatusOk,
       payload: <<1>>,
@@ -155,11 +155,16 @@ pub fn binary_broadcast_encodes_spec_shape_test() -> Nil {
 pub fn binary_encoders_reject_oversized_components_test() -> Nil {
   let long = string.repeat("a", 256)
   list.each([<<>>, <<1:size(1)>>], fn(payload) {
-    wire.binary_push(join_ref: None, topic: long, event: "e", payload: payload)
+    wire.binary_push(
+      join_reference: None,
+      topic: long,
+      event: "e",
+      payload: payload,
+    )
     |> should.equal(Error(wire.MetadataTooLong("topic", 256)))
     wire.binary_reply(
-      join_ref: None,
-      ref: Some(long),
+      join_reference: None,
+      reference: Some(long),
       topic: "t",
       status: codec.StatusOk,
       payload: payload,

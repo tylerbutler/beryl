@@ -20,7 +20,7 @@ Distributed PubSub with Erlang `pg`
  module. Subscribers are tracked by process group, so messages are
  delivered to all connected nodes in the cluster.
 
- The payload is generic: `PubSub(payload)` and `Message(payload)` carry
+ The payload is generic: `Pubsub(payload)` and `Message(payload)` carry
  whatever Gleam type a given scope is started with. A broadcast sends that
  value as a scope-tagged native BEAM term. There is no encoding step, even
  across nodes, because Erlang's distribution protocol marshals arbitrary
@@ -40,9 +40,9 @@ Distributed PubSub with Erlang `pg`
  Give incompatible payload types distinct, fixed configuration scopes:
 
  ```gleam
- let assert Ok(numbers): Result(pubsub.PubSub(Int), _) =
+ let assert Ok(numbers): Result(pubsub.Pubsub(Int), _) =
    pubsub.start(pubsub.config_with_scope("my_app_numbers"))
- let assert Ok(text): Result(pubsub.PubSub(String), _) =
+ let assert Ok(text): Result(pubsub.Pubsub(String), _) =
    pubsub.start(pubsub.config_with_scope("my_app_text"))
  ```
 
@@ -97,10 +97,10 @@ Distributed PubSub with Erlang `pg`
   <a class="api-symbol-index__section" href="#types">Types</a>
   <ul>
 <li><a href="#api-type-message"><code>Message</code></a></li>
-<li><a href="#api-type-pubsub"><code>PubSub</code></a></li>
-<li><a href="#api-type-pubsubconfig"><code>PubSubConfig</code></a></li>
-<li><a href="#api-type-pubsuberror"><code>PubSubError</code></a></li>
-<li><a href="#api-type-pubsubfrom"><code>PubSubFrom</code></a></li>
+<li><a href="#api-type-pubsub"><code>Pubsub</code></a></li>
+<li><a href="#api-type-pubsubconfig"><code>PubsubConfig</code></a></li>
+<li><a href="#api-type-pubsuberror"><code>PubsubError</code></a></li>
+<li><a href="#api-type-pubsubfrom"><code>PubsubFrom</code></a></li>
 <li><a href="#api-type-subscriber"><code>Subscriber</code></a></li>
   </ul>
 </section>
@@ -137,7 +137,7 @@ pub type Message(a) {
     topic: String,
     event: String,
     payload: a,
-    from: PubSubFrom
+    from: PubsubFrom
   )
 }
 ```
@@ -152,7 +152,7 @@ A PubSub message delivered to subscribers.
  beryl sends broadcasts **raw between nodes** through `pg` as a five-element
  tuple. The PubSub scope atom comes first. The four message fields follow in
  order. This scope-tagged tuple format is the frozen wire contract for each
- `payload` type. The contract also applies to `PubSubFrom`.
+ `payload` type. The contract also applies to `PubsubFrom`.
 
  Payloads travel as native terms, not in a self-describing format such as
  JSON. A change to the *structure* of your `payload` type is therefore a wire
@@ -164,10 +164,10 @@ A PubSub message delivered to subscribers.
 
 <div class="api-entry-anchor" id="api-type-pubsub" aria-hidden="true"></div>
 
-### `PubSub`
+### `Pubsub`
 
 ```gleam
-pub type PubSub(a)
+pub type Pubsub(a)
 ```
 
 A running PubSub instance.
@@ -185,10 +185,10 @@ A running PubSub instance.
 
 <div class="api-entry-anchor" id="api-type-pubsubconfig" aria-hidden="true"></div>
 
-### `PubSubConfig`
+### `PubsubConfig`
 
 ```gleam
-pub type PubSubConfig
+pub type PubsubConfig
 ```
 
 PubSub configuration.
@@ -198,10 +198,10 @@ PubSub configuration.
 
 <div class="api-entry-anchor" id="api-type-pubsuberror" aria-hidden="true"></div>
 
-### `PubSubError`
+### `PubsubError`
 
 ```gleam
-pub type PubSubError {
+pub type PubsubError {
   StartupFailed(error.OperationFailure)
   MembershipCallFailed(error.CallError)
   ScopeRecovering
@@ -217,10 +217,10 @@ A PubSub operation could not complete.
 
 <div class="api-entry-anchor" id="api-type-pubsubfrom" aria-hidden="true"></div>
 
-### `PubSubFrom`
+### `PubsubFrom`
 
 ```gleam
-pub type PubSubFrom {
+pub type PubsubFrom {
   System
   FromPid(process.Pid)
   FromSocket(
@@ -289,11 +289,11 @@ A typed subscription handle owned by a single process.
 
 ```gleam
 pub fn broadcast(
-  PubSub(a),
+  Pubsub(a),
   String,
   String,
   a
-) -> Result(Nil, PubSubError)
+) -> Result(Nil, PubsubError)
 ```
 
 Broadcast a message to all topic subscribers on all nodes.
@@ -309,12 +309,12 @@ Broadcast a message to all topic subscribers on all nodes.
 
 ```gleam
 pub fn broadcast_from(
-  PubSub(a),
+  Pubsub(a),
   process.Pid,
   String,
   String,
   a
-) -> Result(Nil, PubSubError)
+) -> Result(Nil, PubsubError)
 ```
 
 Broadcast a message to all subscribers except a specific PID.
@@ -325,13 +325,13 @@ Broadcast a message to all subscribers except a specific PID.
 
 ```gleam
 pub fn broadcast_from_socket(
-  PubSub(a),
+  Pubsub(a),
   process.Pid,
   String,
   String,
   String,
   a
-) -> Result(Nil, PubSubError)
+) -> Result(Nil, PubsubError)
 ```
 
 Broadcast a message to all subscribers except a process.
@@ -343,7 +343,7 @@ Broadcast a message to all subscribers except a process.
 ### `config_with_scope`
 
 ```gleam
-pub fn config_with_scope(String) -> PubSubConfig
+pub fn config_with_scope(String) -> PubsubConfig
 ```
 
 Create a PubSub configuration with a custom scope name.
@@ -374,7 +374,7 @@ Create a PubSub configuration with a custom scope name.
 ### `default_config`
 
 ```gleam
-pub fn default_config() -> PubSubConfig
+pub fn default_config() -> PubsubConfig
 ```
 
 Create a default PubSub configuration with scope `beryl_pubsub`.
@@ -384,7 +384,7 @@ Create a default PubSub configuration with scope `beryl_pubsub`.
 ### `describe_error`
 
 ```gleam
-pub fn describe_error(PubSubError) -> String
+pub fn describe_error(PubsubError) -> String
 ```
 
 Describe an operation failure, preserving length-limited underlying diagnostics.
@@ -397,7 +397,7 @@ Describe an operation failure, preserving length-limited underlying diagnostics.
 pub fn join(
   Subscriber(a),
   String
-) -> Result(Nil, PubSubError)
+) -> Result(Nil, PubsubError)
 ```
 
 Join a topic so this subscriber receives broadcasts sent to it.
@@ -422,7 +422,7 @@ Join a topic so this subscriber receives broadcasts sent to it.
 pub fn leave(
   Subscriber(a),
   String
-) -> Result(Nil, PubSubError)
+) -> Result(Nil, PubsubError)
 ```
 
 Leave a topic previously joined with `join`.
@@ -441,11 +441,11 @@ Leave a topic previously joined with `join`.
 
 ```gleam
 pub fn local_broadcast(
-  PubSub(a),
+  Pubsub(a),
   String,
   String,
   a
-) -> Result(Nil, PubSubError)
+) -> Result(Nil, PubsubError)
 ```
 
 Broadcast a message only to subscribers on the current node.
@@ -489,7 +489,7 @@ Add a subscriber's PubSub message delivery to a `Selector`, alongside a
 ### `start`
 
 ```gleam
-pub fn start(PubSubConfig) -> Result(PubSub(a), PubSubError)
+pub fn start(PubsubConfig) -> Result(Pubsub(a), PubsubError)
 ```
 
 Start a PubSub instance.
@@ -513,7 +513,7 @@ Start a PubSub instance.
 
  `payload` is fixed by how the returned value is used or annotated at the
  call site. For example, annotate the successful handle as
- `PubSub(MySyncPayload)`.
+ `Pubsub(MySyncPayload)`.
  Starting the same scope again returns another handle to the same runtime
  instance, so every use of that scope must choose the same payload type.
  These calls do not create isolated instances or check payload compatibility.
@@ -524,7 +524,7 @@ Start a PubSub instance.
 ### `subscriber`
 
 ```gleam
-pub fn subscriber(PubSub(a)) -> Subscriber(a)
+pub fn subscriber(Pubsub(a)) -> Subscriber(a)
 ```
 
 Create a subscription handle owned by the current process.
@@ -543,9 +543,9 @@ Create a subscription handle owned by the current process.
 
 ```gleam
 pub fn subscriber_count(
-  PubSub(a),
+  Pubsub(a),
   String
-) -> Result(Int, PubSubError)
+) -> Result(Int, PubsubError)
 ```
 
 Return the number of topic subscribers on all nodes.
@@ -556,9 +556,9 @@ Return the number of topic subscribers on all nodes.
 
 ```gleam
 pub fn subscribers(
-  PubSub(a),
+  Pubsub(a),
   String
-) -> Result(List(process.Pid), PubSubError)
+) -> Result(List(process.Pid), PubsubError)
 ```
 
 Return all topic subscribers on all nodes.

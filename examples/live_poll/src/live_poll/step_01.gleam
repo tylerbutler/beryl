@@ -10,7 +10,7 @@ pub fn main() -> Nil {
   let assert Ok(clock) = timer.start()
   // #region child-spec
   let assert Ok(#(sockets, child_specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: raw.init,
       // Build the update function from the poll stage, the shared store, the

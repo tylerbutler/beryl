@@ -13,7 +13,7 @@ pub fn main() -> Nil {
   let assert Ok(#(sockets, child_specification)) =
     // The same config as raw dispatch. The handler list replaces `init` and
     // `update`.
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: channel_handler.handlers(polls, clock, 60_000),
     )

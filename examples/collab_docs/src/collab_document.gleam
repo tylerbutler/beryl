@@ -23,7 +23,7 @@ pub fn main() -> Nil {
   let context = document_app.Context(store: store, secret: secret)
 
   let assert Ok(#(channels, beryl_specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       document_app.handler(context),
     ])
   let assert Ok(_root) =

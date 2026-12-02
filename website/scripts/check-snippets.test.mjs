@@ -98,22 +98,22 @@ test("published quick starts compile, and regressions fail strictly", async (t) 
 	const failures = [
 		["README conversion Result passed as Json", 0, (code) =>
 			code.replace(
-				"channel.broadcast(message.event, payload)",
-				"channel.broadcast(message.event, wire.dynamic_to_json(message.payload))",
+				'json.object([#("from", json.string(context.socket_id))])',
+				"wire.dynamic_to_json(message.payload)",
 			)],
 		["core Dynamic passed as Json", 1, (code) =>
 			code.replace("Ok(payload) -> {", "Ok(_converted) -> {")],
 		["core main must return Nil after handling broadcast admission", 1, (code) =>
 			code.replace("\n  Nil\n}", "\n}")],
 		["unknown name cannot become a placeholder", 0, (code) =>
-			code.replace("context.topic", "missing_room")],
+			code.replace("context.socket_id", "missing_socket_id")],
 		["missing import cannot be inferred", 0, (code) =>
 			code.replace("import gleam/json\n", "")],
 		["inexhaustive complete example cannot be suppressed", 0, (code) =>
 			code.replace(
-				/channel\.reply_error\(message\.reply, json\.string\("Invalid JSON payload"\)\)/,
+				"channel.discard_reply(message.reply)",
 				'case message.reply { option.None -> channel.discard_reply(message.reply) }',
-			).replace("import gleam/json", "import gleam/option")],
+			).replace("import gleam/json", "import gleam/json\nimport gleam/option")],
 	];
 	for (const [name, sourceIndex, mutate] of failures) {
 		await t.test(name, async () => {

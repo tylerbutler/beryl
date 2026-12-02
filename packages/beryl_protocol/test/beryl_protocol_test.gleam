@@ -42,7 +42,7 @@ fn apply(
 fn request_join(
   state: protocol.State,
   topic: String,
-  join_ref: String,
+  join_reference: String,
 ) -> #(protocol.State, protocol.Channel, protocol.Operation(protocol.JoinKind)) {
   let #(state, actions) =
     apply(
@@ -50,7 +50,7 @@ fn request_join(
       protocol.Receive(protocol.Join(
         topic,
         dynamic.nil(),
-        Some(join_ref),
+        Some(join_reference),
         Some("join"),
       )),
       0,
@@ -62,10 +62,10 @@ fn request_join(
 fn join(
   state: protocol.State,
   topic: String,
-  join_ref: String,
+  join_reference: String,
   mode: protocol.CloseMode,
 ) -> #(protocol.State, protocol.Channel) {
-  let #(state, channel, operation) = request_join(state, topic, join_ref)
+  let #(state, channel, operation) = request_join(state, topic, join_reference)
   let assert #(state, [protocol.AdmitJoin(_, admission, _)]) =
     apply(state, protocol.AcceptJoin(operation, json.object([]), mode), 0)
   let assert #(
@@ -81,7 +81,7 @@ fn join(
 fn request(
   state: protocol.State,
   topic: String,
-  ref: String,
+  reference: String,
 ) -> #(protocol.State, protocol.Operation(protocol.ReplyKind)) {
   let #(state, actions) =
     apply(
@@ -91,7 +91,7 @@ fn request(
         "command",
         dynamic.nil(),
         None,
-        Some(ref),
+        Some(reference),
       )),
       0,
     )
@@ -115,7 +115,7 @@ pub fn validation_preserves_public_scope_and_utf8_byte_limits_test() -> Nil {
       max_event_bytes: 3,
       max_channels: 2,
       max_pending: 2,
-      heartbeat_timeout_ms: 10,
+      heartbeat_timeout_milliseconds: 10,
     )
   protocol.valid_topic(config, "éé") |> should.be_false
   protocol.valid_topic(config, "éa") |> should.be_true
@@ -228,7 +228,7 @@ pub fn focused_limit_builders_use_the_full_policy_boundaries_test() -> Nil {
       ),
       #(
         protocol.with_heartbeat_timeout,
-        protocol.HeartbeatTimeoutMs,
+        protocol.HeartbeatTimeoutMilliseconds,
         1,
         9_007_199_254_740_990,
       ),
@@ -755,7 +755,7 @@ pub fn snapshot_round_trip_retains_membership_and_rebases_deadline_test() -> Nil
   let assert Ok(#(restored, [protocol.Deadline(Some(31_001))])) =
     protocol.restore(snapshot, 10_000, 1000)
   protocol.channel(restored, "room:a") |> should.equal(Ok(original))
-  protocol.joined_ref(restored, "room:a") |> should.equal(Some("j1"))
+  protocol.joined_reference(restored, "room:a") |> should.equal(Some("j1"))
   let assert Ok(second_snapshot) = protocol.export(restored, 1000)
   let assert Ok(#(twice, _)) = protocol.restore(second_snapshot, 0, 1000)
   protocol.channel(twice, "room:a") |> should.equal(Ok(original))
@@ -1102,7 +1102,7 @@ pub fn largest_safe_heartbeat_duration_round_trips_without_unsafe_integers_test(
   protocol.with_limits(protocol.config(), 256, 64, 2, 2, 9_007_199_254_740_991)
   |> should.equal(
     Error(protocol.InvalidConfig(
-      protocol.HeartbeatTimeoutMs,
+      protocol.HeartbeatTimeoutMilliseconds,
       9_007_199_254_740_991,
     )),
   )

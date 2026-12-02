@@ -21,10 +21,10 @@ Typed ETS tables, heirs, and ownership transfers.
   <a class="api-symbol-index__section" href="#types">Types</a>
   <ul>
 <li><a href="#api-type-access"><code>Access</code></a></li>
+<li><a href="#api-type-builder"><code>Builder</code></a></li>
 <li><a href="#api-type-createerror"><code>CreateError</code></a></li>
 <li><a href="#api-type-heir"><code>Heir</code></a></li>
 <li><a href="#api-type-ownershiperror"><code>OwnershipError</code></a></li>
-<li><a href="#api-type-spec"><code>Spec</code></a></li>
 <li><a href="#api-type-table"><code>Table</code></a></li>
 <li><a href="#api-type-tableerror"><code>TableError</code></a></li>
 <li><a href="#api-type-tabletype"><code>TableType</code></a></li>
@@ -43,10 +43,10 @@ Typed ETS tables, heirs, and ownership transfers.
 <li><a href="#api-function-heir"><code>heir</code></a></li>
 <li><a href="#api-function-insert"><code>insert</code></a></li>
 <li><a href="#api-function-lookup"><code>lookup</code></a></li>
+<li><a href="#api-function-new"><code>new</code></a></li>
 <li><a href="#api-function-owner"><code>owner</code></a></li>
 <li><a href="#api-function-select_transfers"><code>select_transfers</code></a></li>
 <li><a href="#api-function-set_heir"><code>set_heir</code></a></li>
-<li><a href="#api-function-spec"><code>spec</code></a></li>
 <li><a href="#api-function-with_access"><code>with_access</code></a></li>
 <li><a href="#api-function-with_heir"><code>with_heir</code></a></li>
 <li><a href="#api-function-with_named_table"><code>with_named_table</code></a></li>
@@ -72,6 +72,16 @@ pub type Access {
 ```
 
 The ETS table access level.
+
+<div class="api-entry-anchor" id="api-type-builder" aria-hidden="true"></div>
+
+### `Builder`
+
+```gleam
+pub type Builder(a)
+```
+
+Options used to create a table.
 
 <div class="api-entry-anchor" id="api-type-createerror" aria-hidden="true"></div>
 
@@ -120,16 +130,6 @@ pub type OwnershipError {
 ```
 
 An error returned while changing table ownership.
-
-<div class="api-entry-anchor" id="api-type-spec" aria-hidden="true"></div>
-
-### `Spec`
-
-```gleam
-pub type Spec(a)
-```
-
-Options used to create a table.
 
 <div class="api-entry-anchor" id="api-type-table" aria-hidden="true"></div>
 
@@ -221,7 +221,7 @@ Clear the table heir.
 ### `create`
 
 ```gleam
-pub fn create(Spec(a)) -> Result(Table(b, c), CreateError)
+pub fn create(Builder(a)) -> Result(Table(b, c), CreateError)
 ```
 
 Create an ETS table owned by the calling process.
@@ -312,6 +312,22 @@ Look up one value for a key.
  Set tables contain at most one value. Bag tables return the first value
  reported by ETS.
 
+<div class="api-entry-anchor" id="api-function-new" aria-hidden="true"></div>
+
+### `new`
+
+```gleam
+pub fn new(
+  String,
+  TableType
+) -> Builder(Nil)
+```
+
+Start a table builder with protected access and no heir.
+
+ Tables are unnamed by default. Creation validates the label without
+ converting it to an atom.
+
 <div class="api-entry-anchor" id="api-function-owner" aria-hidden="true"></div>
 
 ### `owner`
@@ -361,31 +377,15 @@ Set the table heir.
 
  The caller must own the table. The heir must be a live local process.
 
-<div class="api-entry-anchor" id="api-function-spec" aria-hidden="true"></div>
-
-### `spec`
-
-```gleam
-pub fn spec(
-  String,
-  TableType
-) -> Spec(Nil)
-```
-
-Create a table specification with protected access and no heir.
-
- Tables are unnamed by default. Creation validates the label without
- converting it to an atom.
-
 <div class="api-entry-anchor" id="api-function-with_access" aria-hidden="true"></div>
 
 ### `with_access`
 
 ```gleam
 pub fn with_access(
-  Spec(a),
+  Builder(a),
   Access
-) -> Spec(a)
+) -> Builder(a)
 ```
 
 Set the table access level.
@@ -396,10 +396,10 @@ Set the table access level.
 
 ```gleam
 pub fn with_heir(
-  Spec(a),
+  Builder(a),
   process.Pid,
   b
-) -> Spec(b)
+) -> Builder(b)
 ```
 
 Configure a live local process as the table heir.
@@ -409,7 +409,7 @@ Configure a live local process as the table heir.
 ### `with_named_table`
 
 ```gleam
-pub fn with_named_table(Spec(a)) -> Spec(a)
+pub fn with_named_table(Builder(a)) -> Builder(a)
 ```
 
 Register the table under its configured name.
@@ -423,9 +423,9 @@ Register the table under its configured name.
 
 ```gleam
 pub fn with_read_concurrency(
-  Spec(a),
+  Builder(a),
   Bool
-) -> Spec(a)
+) -> Builder(a)
 ```
 
 Enable or disable ETS read concurrency optimization.
@@ -436,9 +436,9 @@ Enable or disable ETS read concurrency optimization.
 
 ```gleam
 pub fn with_write_concurrency(
-  Spec(a),
+  Builder(a),
   Bool
-) -> Spec(a)
+) -> Builder(a)
 ```
 
 Enable or disable ETS write concurrency optimization.
@@ -448,7 +448,7 @@ Enable or disable ETS write concurrency optimization.
 ### `without_heir`
 
 ```gleam
-pub fn without_heir(Spec(a)) -> Spec(Nil)
+pub fn without_heir(Builder(a)) -> Builder(Nil)
 ```
 
 Remove the configured heir.

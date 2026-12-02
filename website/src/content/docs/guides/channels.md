@@ -80,9 +80,9 @@ one handler list.
 
 ## Start a channel system
 
-`channel.child_spec` takes the same `beryl.Config` as `beryl.child_spec`. The
+`channel.supervised` takes the same `beryl.Config` as `beryl.supervised`. The
 config contains the codec, rate limits, presence handle, PubSub, and logging.
-`channel.child_spec` also takes the handler table. It returns a
+`channel.supervised` also takes the handler table. It returns a
 `beryl.Sockets` handle and a child specification for the application
 supervision tree.
 
@@ -111,7 +111,7 @@ pub fn main() -> Nil {
     |> beryl.with_message_rate(per_second: 30, burst: 60)
 
   let assert Ok(#(sockets, channel_specification)) =
-    channel.child_spec(config, handlers: handlers())
+    channel.supervised(config, handlers: handlers())
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(channel_specification)
@@ -146,8 +146,8 @@ upgrades on the configured path to beryl. It sends all other requests to
 [WebSocket transport guide](/guides/websocket/#ewe)
 shows how to serve pages from this function.
 
-`child_spec` reports eager validation failures as
-`channel.ChildSpecError`:
+`supervised` reports eager validation failures as
+`channel.ChildSpecificationError`:
 
 | Variant | Meaning |
 |---|---|
@@ -203,7 +203,7 @@ The same rule applies to
 `beryl.InvalidTopicPattern(pattern, reason)`, which nests the identical
 `topic.TopicError`.
 
-`child_spec` first checks pattern syntax in registration order. It then checks
+`supervised` first checks pattern syntax in registration order. It then checks
 for duplicate strings in the same order. Both checks happen before it builds
 the supervised child processes.
 
@@ -400,7 +400,7 @@ one action. Put actions in a list in the order clients should observe them:
 | `reply_ok(reply, payload)` | Success reply when `Message.reply` is `Some`; no effect for `None` |
 | `reply_error(reply, payload)` | Error reply with the same optional-reference behavior |
 | `discard_reply(reply)` | Release an intentionally unanswered reply handle without a wire reply |
-| `presence_track(key, meta)` | Track this socket under `key` and emit the `presence_diff` join |
+| `presence_track(key, metadata)` | Track this socket under `key` and emit the `presence_diff` join |
 | `presence_untrack(key)` | Untrack and emit the `presence_diff` leave |
 | `push_presence(event, encode)` | Presence snapshot for this topic, to this socket |
 | `broadcast_presence(event, encode)` | Presence snapshot for this topic, to every subscriber |
@@ -418,7 +418,7 @@ accepted join instead of assembling the track and snapshot actions yourself:
 
 ```gleam
 channel.accept(state)
-|> channel.with_presence(key: state.username, meta: meta(state))
+|> channel.with_presence(key: state.username, metadata: metadata(state))
 ```
 
 This is shorthand for `presence_track` followed by `push_presence` with the
@@ -444,7 +444,7 @@ The `encode` callbacks of `push_presence` and `broadcast_presence` run
 
 ```gleam
 [
-  channel.presence_track(state.username, meta(state)),
+  channel.presence_track(state.username, metadata(state)),
   channel.broadcast_presence("presence_list", presence_helpers.encode_users),
 ]
 ```
@@ -458,7 +458,7 @@ are emitted with the acknowledgment and applied strictly after it:
 channel.accept(state)
 |> channel.with_reply(reply)
 |> channel.with_actions([
-  channel.presence_track(state.username, meta(state)),
+  channel.presence_track(state.username, metadata(state)),
   channel.broadcast("new_msg", joined_message(state)),
   channel.broadcast_presence("presence_list", encode_users),
 ])
@@ -651,12 +651,12 @@ socket on that `beryl.Sockets` handle. See
 A channel's publishing actions apply only to its own topic: a `room:general`
 channel cannot broadcast on `lobby`. To publish across topics, use the
 `Sockets` APIs (`beryl.broadcast`, `beryl.broadcast_from`, or a `beryl/group`
-actor) with the handle that `channel.child_spec` returns.
+actor) with the handle that `channel.supervised` returns.
 
 Handlers are built before that handle exists, so a channel cannot capture it
 directly. Keep the handle in a small actor that exposes a
 `publish(topic, event, payload)` function, like Phoenix's
-`Endpoint.broadcast/3`. Bind it after `child_spec` returns and before the
+`Endpoint.broadcast/3`. Bind it after `supervised` returns and before the
 transport starts accepting connections.
 [`examples/showcase`](https://github.com/tylerbutler/beryl/tree/main/examples/showcase)
 does this for its `lobby` room list.

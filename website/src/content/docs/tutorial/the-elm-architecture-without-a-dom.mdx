@@ -155,7 +155,7 @@ beryl asks your application for `init` and `update`:
 ```gleam file="examples/live_poll/src/live_poll/step_01.gleam#child-spec"
 ```
 
-`beryl.child_spec` returns two values: a `beryl.Sockets` handle and a child
+`beryl.supervised` returns two values: a `beryl.Sockets` handle and a child
 specification for your supervisor. Your model and message types stay inside
 the closures you pass in. beryl never converts them to `Dynamic`.
 

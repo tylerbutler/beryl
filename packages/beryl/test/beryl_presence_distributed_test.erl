@@ -736,7 +736,7 @@ start_replica(Scope, Replica, Interval) ->
 start_supervised_replica(Scope, Replica, Interval) ->
     Collector = spawn(fun() -> collect_diffs([]) end),
     Config = replica_config(Scope, Replica, Interval, Collector),
-    {Presence, Spec} = 'beryl@presence':child_spec(Config),
+    {Presence, Spec} = 'beryl@presence':supervised(Config),
     Builder = 'gleam@otp@static_supervisor':add(
         'gleam@otp@static_supervisor':new(one_for_one), Spec),
     {ok, {started, Supervisor, _}} = 'gleam@otp@static_supervisor':start(Builder),
@@ -749,9 +749,9 @@ start_supervised_replica(Scope, Replica, Interval) ->
       supervisor => Supervisor}.
 
 replica_config(Scope, Replica, Interval, Collector) ->
-    PubSubConfig = 'beryl@pubsub':config_with_scope(Scope),
+    PubsubConfig = 'beryl@pubsub':config_with_scope(Scope),
     Config0 = 'beryl@presence':default_config(Replica),
-    Config1 = 'beryl@presence':with_pubsub(Config0, PubSubConfig),
+    Config1 = 'beryl@presence':with_pubsub(Config0, PubsubConfig),
     Config2 = 'beryl@presence':with_broadcast_interval(Config1, Interval),
     'beryl@presence':with_on_diff(Config2, fun(Diff) ->
         Collector ! {presence_diff, Diff},

@@ -4,7 +4,7 @@ description: Handle joins, messages, binary frames, closed topics, and typed ser
 ---
 
 **Raw dispatch** is beryl's core programming model. Build one
-supervised runtime with `beryl.child_spec`. Build a per-socket model in `init`.
+supervised runtime with `beryl.supervised`. Build a per-socket model in `init`.
 Route each socket event in one `update` function. For multi-channel or
 Phoenix-style apps, use the recommended
 [`beryl/channel` layer](/guides/channels/).
@@ -22,7 +22,7 @@ import beryl/wire
 import gleam/otp/static_supervisor
 
 let assert Ok(#(sockets, runtime_specification)) =
-  beryl.child_spec(
+  beryl.supervised(
     beryl.config(wire.phoenix_codec()),
     init: init,
     update: update,

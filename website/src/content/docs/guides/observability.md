@@ -113,7 +113,7 @@ These events use a fixed set of measurement and metadata keys:
 | `[:beryl, :channel, :join, :stop]` | `count`, `duration` | `outcome` |
 | `[:beryl, :channel, :message, :stop]` | `count`, `duration` | `kind`, `outcome`, `callback_result` |
 | `[:beryl, :broadcast, :stop]` | `count`, `duration`, `recipients` | `origin` |
-| `[:beryl, :queue, :occupancy]` | `items`, `bytes`, `max_items`, `max_bytes`, `high_items`, `high_bytes`, `rejected`, `cancelled`, `oldest_age_ms` | `boundary`, `outcome` |
+| `[:beryl, :queue, :occupancy]` | `items`, `bytes`, `max_items`, `max_bytes`, `high_items`, `high_bytes`, `rejected`, `cancelled`, `oldest_age_milliseconds` | `boundary`, `outcome` |
 
 Queue age uses monotonic **milliseconds**, unlike the `duration` fields below.
 Queue outcomes are `changed` and `rejected`. Admission failures also use
@@ -139,7 +139,7 @@ stay low-cardinality:
 | Key | Values |
 |---|---|
 | `transport` | `mist`, `ewe`, `custom` |
-| upgrade `outcome` | `success`, `origin_rejected`, `version_rejected`, `auth_rejected`, `capacity_rejected`, `client_ip_unavailable`, `client_ip_extraction_failed`, `handshake_failed` |
+| upgrade `outcome` | `success`, `origin_rejected`, `version_rejected`, `authentication_rejected`, `capacity_rejected`, `client_ip_unavailable`, `client_ip_extraction_failed`, `handshake_failed` |
 | frame `outcome` | `routed`, `oversized`, `rate_limited`, `decode_failed` |
 | join `outcome` | `accepted`, `handler_rejected`, `no_handler`, `invalid_topic`, `topic_limit`, `rate_limited`, `callback_error`, `socket_missing` |
 | message `outcome` | `handled`, `unjoined`, `stale`, `invalid`, `rate_limited`, `callback_error`, `socket_missing` |

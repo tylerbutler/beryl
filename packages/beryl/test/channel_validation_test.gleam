@@ -19,9 +19,9 @@ fn stub(pattern: String) -> channel.Handler {
 
 fn validate(
   handlers: List(channel.Handler),
-) -> Result(Nil, channel.ChildSpecError) {
+) -> Result(Nil, channel.ChildSpecificationError) {
   case
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: handlers)
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: handlers)
   {
     Ok(_) -> Ok(Nil)
     Error(error) -> Error(error)

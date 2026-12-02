@@ -16,7 +16,7 @@ pub fn main() -> Nil {
   let secret = auth.new_secret()
   let assert Ok(static_directory) = static.priv_static("lustre_presence")
   let assert Ok(#(channels, channels_specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_frame_rate(per_second: 20, burst: 40)
         |> beryl.with_message_rate(per_second: 10, burst: 20)

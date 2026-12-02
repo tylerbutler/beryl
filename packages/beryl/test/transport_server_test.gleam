@@ -665,11 +665,14 @@ fn start_connection(
   )
 }
 
-fn send_heartbeat(state: server.ConnectionState, message_ref: String) -> Nil {
+fn send_heartbeat(
+  state: server.ConnectionState,
+  message_reference: String,
+) -> Nil {
   let assert server.Continue(_) =
     server.handle_text_frame(
       state,
-      "[null,\"" <> message_ref <> "\",\"phoenix\",\"heartbeat\",{}]",
+      "[null,\"" <> message_reference <> "\",\"phoenix\",\"heartbeat\",{}]",
     )
   Nil
 }

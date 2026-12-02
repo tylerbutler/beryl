@@ -59,13 +59,13 @@ Encoders return `Result(Frame, codec.EncodeError)`. Text helpers such as
 let codec =
   codec.new(
     decode_text: wire.decode_message,
-    encode_reply: fn(join_ref, ref, topic, status, response) {
-      Ok(wire.reply_json(join_ref, ref, topic, status, response))
+    encode_reply: fn(join_reference, reference, topic, status, response) {
+      Ok(wire.reply_json(join_reference, reference, topic, status, response))
     },
     encode_push: fn(topic, event, payload) {
       Ok(wire.push(topic, event, payload))
     },
-    encode_heartbeat_reply: fn(ref) { Ok(wire.heartbeat_reply(ref)) },
+    encode_heartbeat_reply: fn(reference) { Ok(wire.heartbeat_reply(reference)) },
   )
 ```
 
@@ -125,9 +125,9 @@ and the system events in [Phoenix frame format](/reference/#phoenix-frame-format
 |---|---|
 | `decode_message(json_string)` | Parse a JSON string into an `Inbound`. Malformed input returns `InvalidJson` or `InvalidFormat`. |
 | `encode(msg)` | Convert an `Inbound` to a Phoenix JSON string |
-| `reply_json(join_ref, ref, topic, status, response)` | Build a `phx_reply` frame with payload `{"status": "ok"\|"error", "response": <payload>}` |
+| `reply_json(join_reference, reference, topic, status, response)` | Build a `phx_reply` frame with payload `{"status": "ok"\|"error", "response": <payload>}` |
 | `push(topic, event, payload)` | Build a server push. `join_ref` and `ref` are `null`, because a push does not answer a client message. |
-| `heartbeat_reply(ref)` | Build the heartbeat acknowledgement: topic `"phoenix"`, event `"phx_reply"`, status `"ok"`, and an empty response |
+| `heartbeat_reply(reference)` | Build the heartbeat acknowledgement: topic `"phoenix"`, event `"phx_reply"`, status `"ok"`, and an empty response |
 
 ## Transports
 

@@ -31,7 +31,7 @@ pub opaque type Config {
     max_event_bytes: Int,
     max_channels: Int,
     max_pending: Int,
-    heartbeat_timeout_ms: Int,
+    heartbeat_timeout_milliseconds: Int,
     topicless_events: Bool,
   )
 }
@@ -98,18 +98,22 @@ pub type Decoded {
   Join(
     topic: String,
     payload: Dynamic,
-    join_ref: Option(String),
-    ref: Option(String),
+    join_reference: Option(String),
+    reference: Option(String),
   )
   Message(
     topic: String,
     event: String,
     payload: Dynamic,
-    join_ref: Option(String),
-    ref: Option(String),
+    join_reference: Option(String),
+    reference: Option(String),
   )
-  Leave(topic: String, join_ref: Option(String), ref: Option(String))
-  Heartbeat(ref: Option(String))
+  Leave(
+    topic: String,
+    join_reference: Option(String),
+    reference: Option(String),
+  )
+  Heartbeat(reference: Option(String))
 }
 
 /// A transition input. Stale capabilities and completions are successful no-ops.
@@ -137,15 +141,19 @@ pub type Input {
 /// Logical outbound messages, translated through the host's active codec.
 pub type Outbound {
   ReplyMessage(
-    join_ref: Option(String),
-    ref: Option(String),
+    join_reference: Option(String),
+    reference: Option(String),
     topic: String,
     status: Status,
     payload: Json,
   )
   PushMessage(topic: String, event: String, payload: Json)
-  TerminalMessage(join_ref: Option(String), topic: String, reason: CloseReason)
-  HeartbeatReply(ref: Option(String))
+  TerminalMessage(
+    join_reference: Option(String),
+    topic: String,
+    reason: CloseReason,
+  )
+  HeartbeatReply(reference: Option(String))
 }
 
 /// Execute in order. Never bypass an admission or cleanup barrier on failure.
@@ -177,7 +185,7 @@ pub type Action {
   )
   Send(Outbound)
   CloseConnection(reason: CloseReason)
-  Deadline(deadline_ms: Option(Int))
+  Deadline(deadline_milliseconds: Option(Int))
 }
 
 /// A configurable protocol limit.
@@ -186,7 +194,7 @@ pub type ConfigLimit {
   MaxEventBytes
   MaxChannels
   MaxPending
-  HeartbeatTimeoutMs
+  HeartbeatTimeoutMilliseconds
 }
 
 /// A rejected transition commits no state or actions.
@@ -217,7 +225,7 @@ pub fn describe_error(error: Error) -> String {
         MaxEventBytes -> "max_event_bytes"
         MaxChannels -> "max_channels"
         MaxPending -> "max_pending"
-        HeartbeatTimeoutMs -> "heartbeat_timeout_ms"
+        HeartbeatTimeoutMilliseconds -> "heartbeat_timeout_milliseconds"
       }
       "invalid protocol limit " <> field <> ": " <> int.to_string(value)
     }
@@ -232,10 +240,10 @@ pub fn describe_error(error: Error) -> String {
 }
 
 type Phase {
-  Authorizing(operation: Operation(JoinKind), ref: Option(String))
+  Authorizing(operation: Operation(JoinKind), reference: Option(String))
   Admitting(
     operation: Operation(AdmissionKind),
-    ref: Option(String),
+    reference: Option(String),
     payload: Json,
     close_mode: CloseMode,
   )
@@ -253,13 +261,13 @@ type Membership {
   Membership(
     channel: Channel,
     topic: String,
-    join_ref: Option(String),
+    join_reference: Option(String),
     phase: Phase,
   )
 }
 
 type PendingReply {
-  PendingReply(channel: Channel, ref: String)
+  PendingReply(channel: Channel, reference: String)
 }
 
 /// Per-connection protocol state. Contains no host resources or app models.
@@ -271,7 +279,7 @@ pub opaque type State {
     next_operation: Int,
     memberships: Dict(String, Membership),
     replies: Dict(Operation(ReplyKind), PendingReply),
-    last_heartbeat_ms: Int,
+    last_heartbeat_milliseconds: Int,
     closing: Option(CloseReason),
     closed: Bool,
   )
@@ -296,7 +304,7 @@ pub fn with_limits(
   max_event_bytes max_event_bytes: Int,
   max_channels max_channels: Int,
   max_pending max_pending: Int,
-  heartbeat_timeout_ms heartbeat_timeout_ms: Int,
+  heartbeat_timeout_milliseconds heartbeat_timeout_milliseconds: Int,
 ) -> Result(Config, Error) {
   use <- bool.guard(
     when: max_topic_bytes < 0 || !safe_integer(max_topic_bytes),
@@ -315,8 +323,12 @@ pub fn with_limits(
     return: Error(InvalidConfig(MaxPending, max_pending)),
   )
   use <- bool.guard(
-    when: heartbeat_timeout_ms < 1 || heartbeat_timeout_ms >= maximum_integer,
-    return: Error(InvalidConfig(HeartbeatTimeoutMs, heartbeat_timeout_ms)),
+    when: heartbeat_timeout_milliseconds < 1
+      || heartbeat_timeout_milliseconds >= maximum_integer,
+    return: Error(InvalidConfig(
+      HeartbeatTimeoutMilliseconds,
+      heartbeat_timeout_milliseconds,
+    )),
   )
   Ok(
     Config(
@@ -325,7 +337,7 @@ pub fn with_limits(
       max_event_bytes: max_event_bytes,
       max_channels: max_channels,
       max_pending: max_pending,
-      heartbeat_timeout_ms: heartbeat_timeout_ms,
+      heartbeat_timeout_milliseconds: heartbeat_timeout_milliseconds,
     ),
   )
 }
@@ -343,7 +355,7 @@ pub fn with_max_topic_bytes(
     config.max_event_bytes,
     config.max_channels,
     config.max_pending,
-    config.heartbeat_timeout_ms,
+    config.heartbeat_timeout_milliseconds,
   )
 }
 
@@ -360,7 +372,7 @@ pub fn with_max_event_bytes(
     max_event_bytes,
     config.max_channels,
     config.max_pending,
-    config.heartbeat_timeout_ms,
+    config.heartbeat_timeout_milliseconds,
   )
 }
 
@@ -377,7 +389,7 @@ pub fn with_max_channels(
     config.max_event_bytes,
     max_channels,
     config.max_pending,
-    config.heartbeat_timeout_ms,
+    config.heartbeat_timeout_milliseconds,
   )
 }
 
@@ -394,7 +406,7 @@ pub fn with_max_pending(
     config.max_event_bytes,
     config.max_channels,
     max_pending,
-    config.heartbeat_timeout_ms,
+    config.heartbeat_timeout_milliseconds,
   )
 }
 
@@ -403,7 +415,7 @@ pub fn with_max_pending(
 /// Uses the ranges and errors documented by `with_limits`.
 pub fn with_heartbeat_timeout(
   config: Config,
-  timeout_ms timeout_ms: Int,
+  timeout_milliseconds timeout_milliseconds: Int,
 ) -> Result(Config, Error) {
   with_limits(
     config,
@@ -411,7 +423,7 @@ pub fn with_heartbeat_timeout(
     config.max_event_bytes,
     config.max_channels,
     config.max_pending,
-    timeout_ms,
+    timeout_milliseconds,
   )
 }
 
@@ -421,13 +433,20 @@ pub fn with_topicless_events(config: Config, enabled: Bool) -> Config {
 }
 
 /// Start a connection. The host must issue a new unique epoch on reconnect.
-pub fn new(config: Config, epoch: String, now_ms: Int) -> Result(State, Error) {
+pub fn new(
+  config: Config,
+  epoch: String,
+  now_milliseconds: Int,
+) -> Result(State, Error) {
   use <- bool.guard(
     when: string.is_empty(epoch) || string.byte_size(epoch) > 256,
     return: Error(InvalidIdentity),
   )
   use <- bool.guard(
-    when: !safe_deadline(now_ms, config.heartbeat_timeout_ms),
+    when: !safe_deadline(
+      now_milliseconds,
+      config.heartbeat_timeout_milliseconds,
+    ),
     return: Error(InvalidClock),
   )
   Ok(State(
@@ -437,7 +456,7 @@ pub fn new(config: Config, epoch: String, now_ms: Int) -> Result(State, Error) {
     next_operation: 1,
     memberships: dict.new(),
     replies: dict.new(),
-    last_heartbeat_ms: now_ms,
+    last_heartbeat_milliseconds: now_milliseconds,
     closing: None,
     closed: False,
   ))
@@ -523,8 +542,9 @@ fn safe_integer(value: Int) -> Bool {
   value >= 0 - maximum_integer && value <= maximum_integer
 }
 
-fn safe_deadline(now_ms: Int, timeout_ms: Int) -> Bool {
-  safe_integer(now_ms) && now_ms < maximum_integer - timeout_ms
+fn safe_deadline(now_milliseconds: Int, timeout_milliseconds: Int) -> Bool {
+  safe_integer(now_milliseconds)
+  && now_milliseconds < maximum_integer - timeout_milliseconds
 }
 
 // nolint: unused_exports -- host API for connection-scoped indexes
@@ -542,7 +562,11 @@ pub fn close_reason(state: State) -> Option(CloseReason) {
 pub fn next_deadline(state: State) -> Option(Int) {
   case state.closing, state.closed {
     None, False ->
-      Some(state.last_heartbeat_ms + state.config.heartbeat_timeout_ms + 1)
+      Some(
+        state.last_heartbeat_milliseconds
+        + state.config.heartbeat_timeout_milliseconds
+        + 1,
+      )
     Some(_), False | None, True | Some(_), True -> None
   }
 }
@@ -563,9 +587,9 @@ pub fn can_join(state: State, topic: String) -> Bool {
 }
 
 /// Current channel's wire join reference. Missing references are not identities.
-pub fn joined_ref(state: State, topic: String) -> Option(String) {
+pub fn joined_reference(state: State, topic: String) -> Option(String) {
   case dict.get(state.memberships, topic) {
-    Ok(Membership(phase: Established(_), join_ref:, ..)) -> join_ref
+    Ok(Membership(phase: Established(_), join_reference:, ..)) -> join_reference
     Ok(Membership(phase: Authorizing(..), ..))
     | Ok(Membership(phase: Admitting(..), ..))
     | Ok(Membership(phase: Closing(..), ..))
@@ -575,9 +599,9 @@ pub fn joined_ref(state: State, topic: String) -> Option(String) {
 
 // nolint: unused_exports -- host API used by beryl's cleanup interpreter
 /// Wire reference for an instance, including one awaiting host cleanup.
-pub fn instance_ref(state: State, topic: String) -> Option(String) {
+pub fn instance_reference(state: State, topic: String) -> Option(String) {
   case dict.get(state.memberships, topic) {
-    Ok(membership) -> membership.join_ref
+    Ok(membership) -> membership.join_reference
     Error(Nil) -> None
   }
 }
@@ -621,12 +645,12 @@ pub fn resolve_topic(state: State, requested: String) -> String {
 // nolint: unused_exports -- host API used before per-channel rate admission
 /// Preserve Phoenix's omitted-reference behavior: only two differing supplied
 /// references prove that a frame belongs to an old channel instance.
-pub fn stale_join_ref(
+pub fn stale_join_reference(
   state: State,
   topic: String,
   sent: Option(String),
 ) -> Bool {
-  case sent, instance_ref(state, topic) {
+  case sent, instance_reference(state, topic) {
     Some(sent), Some(current) -> sent != current
     Some(_), None | None, Some(_) | None, None -> False
   }
@@ -668,10 +692,11 @@ pub fn join_wire_key(
 ) -> Result(#(String, Option(String), Option(String)), Nil) {
   use membership <- result.try(membership_for_channel(state, operation.channel))
   case membership.phase {
-    Authorizing(pending, ref) if pending == operation ->
-      Ok(#(membership.topic, membership.join_ref, ref))
-    Admitting(pending, ref, _, _) if pending.sequence == operation.sequence ->
-      Ok(#(membership.topic, membership.join_ref, ref))
+    Authorizing(pending, reference) if pending == operation ->
+      Ok(#(membership.topic, membership.join_reference, reference))
+    Admitting(pending, reference, _, _)
+      if pending.sequence == operation.sequence
+    -> Ok(#(membership.topic, membership.join_reference, reference))
     Authorizing(..) | Admitting(..) | Established(_) | Closing(..) -> Error(Nil)
   }
 }
@@ -717,34 +742,37 @@ pub fn reply_wire_key(
 ) -> Result(#(String, Option(String), Option(String)), Nil) {
   use reply <- result.try(dict.get(state.replies, operation))
   use membership <- result.map(membership_for_channel(state, reply.channel))
-  #(membership.topic, membership.join_ref, Some(reply.ref))
+  #(membership.topic, membership.join_reference, Some(reply.reference))
 }
 
 /// Apply one input without clock reads, IO, global state, or host callbacks.
 pub fn step(
   state: State,
   input: Input,
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   use <- bool.guard(
-    when: !safe_deadline(now_ms, state.config.heartbeat_timeout_ms),
+    when: !safe_deadline(
+      now_milliseconds,
+      state.config.heartbeat_timeout_milliseconds,
+    ),
     return: Error(InvalidClock),
   )
   use <- bool.guard(when: state.closed, return: Ok(#(state, [])))
-  use #(next, actions) <- result.map(transition(state, input, now_ms))
+  use #(next, actions) <- result.map(transition(state, input, now_milliseconds))
   #(next, list.append(actions, [Deadline(next_deadline(next))]))
 }
 
 fn transition(
   state: State,
   input: Input,
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   case input {
     Receive(decoded) ->
       case state.closing {
         Some(_) -> Ok(#(state, []))
-        None -> receive(state, decoded, now_ms)
+        None -> receive(state, decoded, now_milliseconds)
       }
     AcceptJoin(operation, payload, mode) ->
       answer_join(state, operation, payload, Some(mode))
@@ -776,10 +804,11 @@ fn transition(
       }
     DrainFinished(operation, reason) ->
       Ok(finish_drain(state, operation, reason))
-    CleanupFinished(operation) -> finish_cleanup(state, operation, now_ms)
+    CleanupFinished(operation) ->
+      finish_cleanup(state, operation, now_milliseconds)
     CheckDeadline ->
       case next_deadline(state) {
-        Some(deadline) if now_ms >= deadline ->
+        Some(deadline) if now_milliseconds >= deadline ->
           disconnect(state, HeartbeatTimeout)
         Some(_) | None -> Ok(#(state, []))
       }
@@ -790,41 +819,46 @@ fn transition(
 fn receive(
   state: State,
   decoded: Decoded,
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   case decoded {
-    Heartbeat(ref) -> {
+    Heartbeat(reference) -> {
       use <- bool.guard(
-        when: now_ms < state.last_heartbeat_ms,
+        when: now_milliseconds < state.last_heartbeat_milliseconds,
         return: Error(InvalidClock),
       )
       Ok(
-        #(State(..state, last_heartbeat_ms: now_ms), [Send(HeartbeatReply(ref))]),
+        #(State(..state, last_heartbeat_milliseconds: now_milliseconds), [
+          Send(HeartbeatReply(reference)),
+        ]),
       )
     }
-    Join(topic, payload, join_ref, ref) -> {
+    Join(topic, payload, join_reference, reference) -> {
       use <- bool.guard(
         when: !valid_topic(state.config, topic) || reserved_topic(topic),
         return: Ok(
-          #(state, [error_reply(join_ref, ref, topic, "invalid_topic")]),
+          #(state, [
+            error_reply(join_reference, reference, topic, "invalid_topic"),
+          ]),
         ),
       )
       case dict.get(state.memberships, topic) {
         Ok(membership) -> begin_close(state, membership, Normal, Some(decoded))
-        Error(Nil) -> begin_join(state, topic, payload, join_ref, ref)
+        Error(Nil) ->
+          begin_join(state, topic, payload, join_reference, reference)
       }
     }
-    Leave(topic, join_ref, ref) -> {
+    Leave(topic, join_reference, reference) -> {
       use <- bool.guard(
         when: !valid_topic(state.config, topic)
-          || stale_join_ref(state, topic, join_ref),
+          || stale_join_reference(state, topic, join_reference),
         return: Ok(#(state, [])),
       )
-      let acknowledgment = case ref {
+      let acknowledgment = case reference {
         Some(_) -> [
           Send(ReplyMessage(
-            joined_ref(state, topic),
-            ref,
+            joined_reference(state, topic),
+            reference,
             topic,
             StatusOk,
             json.object([]),
@@ -845,8 +879,8 @@ fn receive(
         }
       }
     }
-    Message(topic, event, payload, join_ref, ref) -> {
-      receive_message(state, topic, event, payload, join_ref, ref)
+    Message(topic, event, payload, join_reference, reference) -> {
+      receive_message(state, topic, event, payload, join_reference, reference)
     }
   }
 }
@@ -856,8 +890,8 @@ fn receive_message(
   topic: String,
   event: String,
   payload: Dynamic,
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
 ) -> Result(#(State, List(Action)), Error) {
   let topic = resolve_topic(state, topic)
   use <- bool.guard(
@@ -866,18 +900,18 @@ fn receive_message(
   )
   case channel(state, topic) {
     Error(Nil) -> {
-      let actions = case ref {
-        Some(_) -> [error_reply(None, ref, topic, "unmatched topic")]
+      let actions = case reference {
+        Some(_) -> [error_reply(None, reference, topic, "unmatched topic")]
         None -> []
       }
       Ok(#(state, actions))
     }
     Ok(channel) -> {
       use <- bool.guard(
-        when: stale_join_ref(state, topic, join_ref),
+        when: stale_join_reference(state, topic, join_reference),
         return: Ok(#(state, [])),
       )
-      begin_message(state, channel, topic, event, payload, ref)
+      begin_message(state, channel, topic, event, payload, reference)
     }
   }
 }
@@ -886,12 +920,16 @@ fn begin_join(
   state: State,
   topic: String,
   payload: Dynamic,
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
 ) -> Result(#(State, List(Action)), Error) {
   use <- bool.guard(
     when: !can_join(state, topic),
-    return: Ok(#(state, [error_reply(join_ref, ref, topic, "too_many_topics")])),
+    return: Ok(
+      #(state, [
+        error_reply(join_reference, reference, topic, "too_many_topics"),
+      ]),
+    ),
   )
   use <- bool.guard(
     when: pending_count(state) >= state.config.max_pending,
@@ -904,7 +942,12 @@ fn begin_join(
   let channel = Channel(state.connection, state.next_channel)
   use #(state, operation) <- result.map(allocate(state, channel))
   let membership =
-    Membership(channel, topic, join_ref, Authorizing(operation, ref))
+    Membership(
+      channel,
+      topic,
+      join_reference,
+      Authorizing(operation, reference),
+    )
   #(
     State(
       ..state,
@@ -945,7 +988,7 @@ fn answer_join(
   mode: Option(CloseMode),
 ) -> Result(#(State, List(Action)), Error) {
   case membership_for_channel(state, operation.channel) {
-    Ok(Membership(phase: Authorizing(pending, ref), ..) as membership)
+    Ok(Membership(phase: Authorizing(pending, reference), ..) as membership)
       if pending == operation
     ->
       case mode {
@@ -958,8 +1001,8 @@ fn answer_join(
               ),
               [
                 Send(ReplyMessage(
-                  membership.join_ref,
-                  ref,
+                  membership.join_reference,
+                  reference,
                   membership.topic,
                   StatusError,
                   payload,
@@ -972,7 +1015,7 @@ fn answer_join(
           let membership =
             Membership(
               ..membership,
-              phase: Admitting(admission, ref, payload, mode),
+              phase: Admitting(admission, reference, payload, mode),
             )
           Ok(
             #(
@@ -1000,7 +1043,7 @@ fn finish_admission(
 ) -> Result(#(State, List(Action)), Error) {
   case membership_for_channel(state, operation.channel) {
     Ok(
-      Membership(phase: Admitting(pending, ref, payload, mode), ..) as membership,
+      Membership(phase: Admitting(pending, reference, payload, mode), ..) as membership,
     )
       if pending == operation
     ->
@@ -1028,8 +1071,8 @@ fn finish_admission(
               [
                 Joined(membership.channel, membership.topic),
                 Send(ReplyMessage(
-                  membership.join_ref,
-                  ref,
+                  membership.join_reference,
+                  reference,
                   membership.topic,
                   StatusOk,
                   payload,
@@ -1049,22 +1092,24 @@ fn begin_message(
   topic: String,
   event: String,
   payload: Dynamic,
-  ref: Option(String),
+  reference: Option(String),
 ) -> Result(#(State, List(Action)), Error) {
-  case ref {
+  case reference {
     None -> Ok(#(state, [DeliverMessage(channel, topic, event, payload, None)]))
-    Some(ref) -> {
+    Some(reference) -> {
       let duplicate =
         state.replies
         |> dict.values
-        |> list.any(fn(reply) { reply.channel == channel && reply.ref == ref })
+        |> list.any(fn(reply) {
+          reply.channel == channel && reply.reference == reference
+        })
       use <- bool.guard(
         when: duplicate,
         return: Ok(
           #(state, [
             error_reply(
-              joined_ref(state, topic),
-              Some(ref),
+              joined_reference(state, topic),
+              Some(reference),
               topic,
               "duplicate_ref",
             ),
@@ -1082,7 +1127,7 @@ fn begin_message(
           replies: dict.insert(
             state.replies,
             operation,
-            PendingReply(channel, ref),
+            PendingReply(channel, reference),
           ),
         ),
         [DeliverMessage(channel, topic, event, payload, Some(operation))],
@@ -1102,8 +1147,8 @@ fn consume_reply(
       let actions = case answer, membership_for_channel(state, reply.channel) {
         Some(#(status, payload)), Ok(membership) -> [
           Send(ReplyMessage(
-            membership.join_ref,
-            Some(reply.ref),
+            membership.join_reference,
+            Some(reply.reference),
             membership.topic,
             status,
             payload,
@@ -1130,13 +1175,13 @@ fn begin_close(
         membership,
       ))
       case replacement {
-        Some(Join(topic, payload, join_ref, ref)) -> {
+        Some(Join(topic, payload, join_reference, reference)) -> {
           use #(state, next_actions) <- result.map(begin_join(
             state,
             topic,
             payload,
-            join_ref,
-            ref,
+            join_reference,
+            reference,
           ))
           #(state, list.append(actions, next_actions))
         }
@@ -1178,7 +1223,7 @@ fn reject_pending_for_close(
   case membership.phase {
     Authorizing(operation, _) ->
       answer_join(state, operation, reason("join not acknowledged"), None)
-    Admitting(_, ref, _, _) ->
+    Admitting(_, reference, _, _) ->
       Ok(
         #(
           State(
@@ -1187,8 +1232,8 @@ fn reject_pending_for_close(
           ),
           [
             error_reply(
-              membership.join_ref,
-              ref,
+              membership.join_reference,
+              reference,
               membership.topic,
               "join not acknowledged",
             ),
@@ -1249,7 +1294,7 @@ fn finish_drain(
 fn finish_cleanup(
   state: State,
   operation: Operation(CleanupKind),
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   case membership_for_channel(state, operation.channel) {
     Ok(
@@ -1263,10 +1308,18 @@ fn finish_cleanup(
           memberships: dict.delete(state.memberships, membership.topic),
         )
       let terminal =
-        Send(TerminalMessage(membership.join_ref, membership.topic, reason))
+        Send(TerminalMessage(
+          membership.join_reference,
+          membership.topic,
+          reason,
+        ))
       case state.closing, replacement {
         None, Some(decoded) -> {
-          use #(state, actions) <- result.map(receive(state, decoded, now_ms))
+          use #(state, actions) <- result.map(receive(
+            state,
+            decoded,
+            now_milliseconds,
+          ))
           #(state, [terminal, ..actions])
         }
         None, None | Some(_), _ -> {
@@ -1320,29 +1373,29 @@ fn reason(text: String) -> Json {
 }
 
 fn error_reply(
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
   topic: String,
   text: String,
 ) -> Action {
-  Send(ReplyMessage(join_ref, ref, topic, StatusError, reason(text)))
+  Send(ReplyMessage(join_reference, reference, topic, StatusError, reason(text)))
 }
 
 type ExportedMembership {
   ExportedMembership(
     generation: Int,
     topic: String,
-    join_ref: Option(String),
+    join_reference: Option(String),
     phase: String,
     mode: String,
     operation: Option(Int),
-    ref: Option(String),
+    reference: Option(String),
     replacement: Bool,
   )
 }
 
 type ExportedReply {
-  ExportedReply(generation: Int, operation: Int, ref: String)
+  ExportedReply(generation: Int, operation: Int, reference: String)
 }
 
 type ExportedState {
@@ -1351,7 +1404,7 @@ type ExportedState {
     epoch: String,
     next_channel: Int,
     next_operation: Int,
-    heartbeat_remaining_ms: Int,
+    heartbeat_remaining_milliseconds: Int,
     memberships: List(ExportedMembership),
     replies: List(ExportedReply),
     closing: Option(String),
@@ -1362,16 +1415,22 @@ type ExportedState {
 /// Export size-limited version-1 JSON, without callbacks, application payloads or
 /// clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
 /// string in the host attachment envelope.
-pub fn export(state: State, now_ms: Int) -> Result(String, Error) {
+pub fn export(state: State, now_milliseconds: Int) -> Result(String, Error) {
   use <- bool.guard(
-    when: !safe_deadline(now_ms, state.config.heartbeat_timeout_ms)
-      || now_ms < state.last_heartbeat_ms,
+    when: !safe_deadline(
+      now_milliseconds,
+      state.config.heartbeat_timeout_milliseconds,
+    )
+      || now_milliseconds < state.last_heartbeat_milliseconds,
     return: Error(InvalidClock),
   )
-  let deadline = state.last_heartbeat_ms + state.config.heartbeat_timeout_ms + 1
-  let remaining = case now_ms >= deadline {
+  let deadline =
+    state.last_heartbeat_milliseconds
+    + state.config.heartbeat_timeout_milliseconds
+    + 1
+  let remaining = case now_milliseconds >= deadline {
     True -> 0
-    False -> deadline - now_ms
+    False -> deadline - now_milliseconds
   }
   let encoded =
     json.object([
@@ -1401,7 +1460,7 @@ pub fn export(state: State, now_ms: Int) -> Result(String, Error) {
             json.object([
               #("generation", json.int(entry.1.channel.generation)),
               #("operation", json.int(entry.0.sequence)),
-              #("ref", json.string(entry.1.ref)),
+              #("ref", json.string(entry.1.reference)),
             ])
           }),
       ),
@@ -1422,7 +1481,10 @@ fn encode_config(config: Config) -> Json {
     #("max_event_bytes", json.int(config.max_event_bytes)),
     #("max_channels", json.int(config.max_channels)),
     #("max_pending", json.int(config.max_pending)),
-    #("heartbeat_timeout_ms", json.int(config.heartbeat_timeout_ms)),
+    #(
+      "heartbeat_timeout_milliseconds",
+      json.int(config.heartbeat_timeout_milliseconds),
+    ),
     #("topicless_events", json.bool(config.topicless_events)),
   ])
 }
@@ -1451,19 +1513,21 @@ fn encode_optional(value: Option(String)) -> Json {
 }
 
 fn encode_membership(membership: Membership) -> Json {
-  let #(phase, mode, operation, ref, replacement) = case membership.phase {
-    Authorizing(operation, ref) -> #(
+  let #(phase, mode, operation, reference, replacement) = case
+    membership.phase
+  {
+    Authorizing(operation, reference) -> #(
       "authorizing",
       "immediate",
       Some(operation.sequence),
-      ref,
+      reference,
       False,
     )
-    Admitting(operation, ref, _, mode) -> #(
+    Admitting(operation, reference, _, mode) -> #(
       "admitting",
       encode_mode(mode),
       Some(operation.sequence),
-      ref,
+      reference,
       False,
     )
     Established(mode) -> #("established", encode_mode(mode), None, None, False)
@@ -1478,14 +1542,14 @@ fn encode_membership(membership: Membership) -> Json {
   json.object([
     #("generation", json.int(membership.channel.generation)),
     #("topic", json.string(membership.topic)),
-    #("join_ref", encode_optional(membership.join_ref)),
+    #("join_ref", encode_optional(membership.join_reference)),
     #("phase", json.string(phase)),
     #("mode", json.string(mode)),
     #("operation", case operation {
       Some(sequence) -> json.int(sequence)
       None -> json.null()
     }),
-    #("ref", encode_optional(ref)),
+    #("ref", encode_optional(reference)),
     #("replacement", json.bool(replacement)),
   ])
 }
@@ -1495,7 +1559,7 @@ fn config_decoder() -> decode.Decoder(Config) {
   use event <- decode.field("max_event_bytes", decode.int)
   use channels <- decode.field("max_channels", decode.int)
   use pending <- decode.field("max_pending", decode.int)
-  use heartbeat <- decode.field("heartbeat_timeout_ms", decode.int)
+  use heartbeat <- decode.field("heartbeat_timeout_milliseconds", decode.int)
   use topicless <- decode.field("topicless_events", decode.bool)
   decode.success(Config(topic, event, channels, pending, heartbeat, topicless))
 }
@@ -1503,20 +1567,20 @@ fn config_decoder() -> decode.Decoder(Config) {
 fn membership_decoder() -> decode.Decoder(ExportedMembership) {
   use generation <- decode.field("generation", decode.int)
   use topic <- decode.field("topic", decode.string)
-  use join_ref <- decode.field("join_ref", decode.optional(decode.string))
+  use join_reference <- decode.field("join_ref", decode.optional(decode.string))
   use phase <- decode.field("phase", decode.string)
   use mode <- decode.field("mode", decode.string)
   use operation <- decode.field("operation", decode.optional(decode.int))
-  use ref <- decode.field("ref", decode.optional(decode.string))
+  use reference <- decode.field("ref", decode.optional(decode.string))
   use replacement <- decode.field("replacement", decode.bool)
   decode.success(ExportedMembership(
     generation,
     topic,
-    join_ref,
+    join_reference,
     phase,
     mode,
     operation,
-    ref,
+    reference,
     replacement,
   ))
 }
@@ -1524,8 +1588,8 @@ fn membership_decoder() -> decode.Decoder(ExportedMembership) {
 fn reply_decoder() -> decode.Decoder(ExportedReply) {
   use generation <- decode.field("generation", decode.int)
   use operation <- decode.field("operation", decode.int)
-  use ref <- decode.field("ref", decode.string)
-  decode.success(ExportedReply(generation, operation, ref))
+  use reference <- decode.field("ref", decode.string)
+  decode.success(ExportedReply(generation, operation, reference))
 }
 
 fn state_decoder() -> decode.Decoder(ExportedState) {
@@ -1567,15 +1631,15 @@ fn state_decoder() -> decode.Decoder(ExportedState) {
 /// rewind. Rehydrate host authority before delivering another command.
 pub fn restore(
   snapshot: String,
-  elapsed_ms: Int,
-  now_ms: Int,
+  elapsed_milliseconds: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   use <- bool.guard(
     when: string.byte_size(snapshot) > maximum_snapshot_bytes,
     return: Error(SnapshotTooLarge),
   )
   use <- bool.guard(
-    when: elapsed_ms < 0 || !safe_integer(elapsed_ms),
+    when: elapsed_milliseconds < 0 || !safe_integer(elapsed_milliseconds),
     return: Error(InvalidClock),
   )
   use value <- result.try(
@@ -1595,15 +1659,22 @@ pub fn restore(
     |> result.replace_error(InvalidSnapshot),
   )
   use _ <- result.try(validate_export(exported))
-  use initial <- result.try(new(exported.config, exported.epoch, now_ms))
-  let remaining = case elapsed_ms >= exported.heartbeat_remaining_ms {
+  use initial <- result.try(new(
+    exported.config,
+    exported.epoch,
+    now_milliseconds,
+  ))
+  let remaining = case
+    elapsed_milliseconds >= exported.heartbeat_remaining_milliseconds
+  {
     True -> 0
-    False -> exported.heartbeat_remaining_ms - elapsed_ms
+    False -> exported.heartbeat_remaining_milliseconds - elapsed_milliseconds
   }
-  let last_heartbeat_ms =
-    now_ms - { exported.config.heartbeat_timeout_ms + 1 - remaining }
+  let last_heartbeat_milliseconds =
+    now_milliseconds
+    - { exported.config.heartbeat_timeout_milliseconds + 1 - remaining }
   use <- bool.guard(
-    when: !safe_integer(last_heartbeat_ms),
+    when: !safe_integer(last_heartbeat_milliseconds),
     return: Error(InvalidClock),
   )
   let #(memberships, lost_actions) =
@@ -1618,7 +1689,11 @@ pub fn restore(
         })
       case lost {
         True -> #(accumulator.0, [
-          Send(TerminalMessage(item.join_ref, item.topic, Fault("work_lost"))),
+          Send(TerminalMessage(
+            item.join_reference,
+            item.topic,
+            Fault("work_lost"),
+          )),
           ..accumulator.1
         ])
         False -> {
@@ -1630,7 +1705,12 @@ pub fn restore(
             dict.insert(
               accumulator.0,
               item.topic,
-              Membership(channel, item.topic, item.join_ref, Established(mode)),
+              Membership(
+                channel,
+                item.topic,
+                item.join_reference,
+                Established(mode),
+              ),
             ),
             accumulator.1,
           )
@@ -1642,7 +1722,7 @@ pub fn restore(
       ..initial,
       next_channel: exported.next_channel,
       next_operation: exported.next_operation,
-      last_heartbeat_ms: last_heartbeat_ms,
+      last_heartbeat_milliseconds: last_heartbeat_milliseconds,
       memberships: memberships,
       closed: exported.closed,
     )
@@ -1660,7 +1740,7 @@ pub fn restore(
         Some(_) -> Disconnect(Fault("restore_during_close"))
         None -> CheckDeadline
       }
-      step(state, input, now_ms)
+      step(state, input, now_milliseconds)
     }
   }
   use #(state, actions) <- result.map(restored)
@@ -1675,7 +1755,7 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
     max_event_bytes: config.max_event_bytes,
     max_channels: config.max_channels,
     max_pending: config.max_pending,
-    heartbeat_timeout_ms: config.heartbeat_timeout_ms,
+    heartbeat_timeout_milliseconds: config.heartbeat_timeout_milliseconds,
   ))
   use <- bool.guard(
     when: exported.next_channel < 1
@@ -1683,9 +1763,10 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
       || !safe_integer(exported.next_channel)
       || !safe_integer(exported.next_operation)
       || exported.next_operation < exported.next_channel
-      || exported.heartbeat_remaining_ms < 0
-      || !safe_integer(exported.heartbeat_remaining_ms)
-      || exported.heartbeat_remaining_ms > config.heartbeat_timeout_ms + 1
+      || exported.heartbeat_remaining_milliseconds < 0
+      || !safe_integer(exported.heartbeat_remaining_milliseconds)
+      || exported.heartbeat_remaining_milliseconds
+      > config.heartbeat_timeout_milliseconds + 1
       || list.length(exported.memberships) > config.max_channels
       || list.length(exported.replies) > config.max_pending
       || { exported.closed && exported.memberships != [] }
@@ -1768,12 +1849,12 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
             || reply.operation < 1
             || reply.operation >= exported.next_operation
             || dict.has_key(seen.0, reply.operation)
-            || dict.has_key(seen.1, #(reply.generation, reply.ref)),
+            || dict.has_key(seen.1, #(reply.generation, reply.reference)),
           return: Error(InvalidSnapshot),
         )
         Ok(#(
           dict.insert(seen.0, reply.operation, Nil),
-          dict.insert(seen.1, #(reply.generation, reply.ref), Nil),
+          dict.insert(seen.1, #(reply.generation, reply.reference), Nil),
         ))
       },
     ),
@@ -1797,7 +1878,8 @@ fn validate_exported_phase(
   seen: Dict(Int, Nil),
 ) -> Result(Dict(Int, Nil), Error) {
   case item.phase, item.operation {
-    "established", None if !item.replacement && item.ref == None -> Ok(seen)
+    "established", None if !item.replacement && item.reference == None ->
+      Ok(seen)
     "authorizing", Some(sequence)
     | "admitting", Some(sequence)
     | "closing", Some(sequence)
@@ -1807,7 +1889,7 @@ fn validate_exported_phase(
           || sequence >= next_operation
           || dict.has_key(seen, sequence)
           || { item.phase != "closing" && item.replacement }
-          || { item.phase == "closing" && item.ref != None },
+          || { item.phase == "closing" && item.reference != None },
         return: Error(InvalidSnapshot),
       )
       Ok(dict.insert(seen, sequence, Nil))

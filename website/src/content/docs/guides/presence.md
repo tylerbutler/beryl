@@ -22,7 +22,7 @@ import gleam/otp/static_supervisor
 
 // Without PubSub (single-node only)
 let #(presence_handle, presence_specification) =
-  presence.child_spec(presence.default_config("node1"))
+  presence.supervised(presence.default_config("node1"))
 
 // With PubSub for cross-node replication
 let replication = pubsub.config_with_scope("my_app_presence")
@@ -30,7 +30,7 @@ let config =
   presence.default_config("node1")
   |> presence.with_pubsub(replication)
   |> presence.with_broadcast_interval(1500)
-let #(presence_handle, presence_specification) = presence.child_spec(config)
+let #(presence_handle, presence_specification) = presence.supervised(config)
 
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
@@ -47,7 +47,7 @@ let config =
   |> beryl.with_presence_handle(presence_handle)
 ```
 
-Pass `presence.with_pubsub` a `pubsub.PubSubConfig`, not a running PubSub
+Pass `presence.with_pubsub` a `pubsub.PubsubConfig`, not a running PubSub
 handle. Presence owns its replication subscription. Reserve a separate fixed
 scope for presence; do not share the JSON broadcast scope used by
 `beryl.with_pubsub`.
@@ -69,7 +69,7 @@ pub fn room() -> channel.Handler {
     channel.accept(Nil)
     |> channel.with_presence(
       key: context.socket_id,
-      meta: json.object([#("status", json.string("online"))]),
+      metadata: json.object([#("status", json.string("online"))]),
     )
   })
 }
@@ -78,18 +78,18 @@ pub fn room() -> channel.Handler {
 The builder tracks this connection on the joined topic, then sends it a
 Phoenix-compatible `presence_state` snapshot. Use an authenticated user ID as
 the key to group that user's connections under one roster entry. Each
-connection has its own metadata and tracking ref.
+connection has its own metadata and tracking reference.
 
 ### Equivalent actions
 
-`channel.with_presence(key: key, meta: meta)` adds exactly these actions:
+`channel.with_presence(key: key, metadata: metadata)` adds exactly these actions:
 
 ```gleam
 import beryl/presence/wire as presence_wire
 
 channel.accept(state)
 |> channel.with_actions([
-  channel.presence_track(key, meta),
+  channel.presence_track(key, metadata),
   channel.push_presence("presence_state", presence_wire.encode_state),
 ])
 ```
@@ -211,7 +211,7 @@ functions:
 socket.Join(topic, _payload, reference) ->
   socket.Next(model, [
     socket.AcceptJoin(reference, option.None),
-    socket.PresenceTrack(topic, model.user_id, meta),
+    socket.PresenceTrack(topic, model.user_id, metadata),
     socket.BroadcastPresence(topic, "presence_list", encode_presence),
   ])
 
@@ -232,8 +232,8 @@ shutdown handling continue while one socket waits.
 The channel actions `presence_track`, `presence_untrack`, `push_presence`, and
 `broadcast_presence` convert to these same effects.
 
-The runtime owns refs created by `PresenceTrack` and removes any remaining
-refs when the topic closes. Repeating `PresenceTrack` for the same topic and
+The runtime owns references created by `PresenceTrack` and removes any remaining
+references when the topic closes. Repeating `PresenceTrack` for the same topic and
 key replaces the runtime-owned metadata atomically.
 
 ## Track presence from other processes
@@ -251,7 +251,7 @@ their diffs or remove them when a socket closes. Send their diffs from
 ```gleam
 import gleam/json
 
-let assert Ok(ref) = presence.track(
+let assert Ok(reference) = presence.track(
   presence_handle,
   "room:lobby",   // topic
   "user:alice",    // key (groups multiple connections)
@@ -271,31 +271,31 @@ connection and is usually the socket ID.
 Replace one presence entry's metadata without removing its key from the roster:
 
 ```gleam
-let assert Ok(new_ref) =
+let assert Ok(new_reference) =
   presence.update(
     presence_handle,
-    ref,
+    reference,
     json.object([#("status", json.string("away"))]),
   )
 ```
 
-`update` emits the old ref's leave and the new ref's join in one diff, while
-leaving other refs for the same key unchanged. Keep the returned ref for the
-next `update` or `untrack`; the previous ref becomes stale. An unknown, removed,
-or non-public ref returns `Error(presence.UnknownRef(ref))`.
+`update` emits the old reference's leave and the new reference's join in one diff, while
+leaving other references for the same key unchanged. Keep the returned reference for the
+next `update` or `untrack`; the previous reference becomes stale. An unknown, removed,
+or non-public reference returns `Error(presence.UnknownReference(reference))`.
 
 ### Remove entries
 
 ```gleam
-// Remove a specific presence, using the ref returned by `track`
-let assert Ok(Nil) = presence.untrack(presence_handle, new_ref)
+// Remove a specific presence, using the reference returned by `track`
+let assert Ok(Nil) = presence.untrack(presence_handle, new_reference)
 
 // Remove all presences for a session ID / socket (e.g., on disconnect)
 let assert Ok(Nil) = presence.untrack_all(presence_handle, socket_id)
 ```
 
 `untrack` removes only entries created by public `track` or `update`. An
-unknown, removed, or runtime-owned ref returns `Ok(Nil)` without changing
+unknown, removed, or runtime-owned reference returns `Ok(Nil)` without changing
 presence. A published `phx_ref` does not permit public removal of a live
 socket's runtime-owned entry.
 
@@ -308,12 +308,12 @@ not a BEAM process.
 ```gleam
 // Get all presences in a topic
 let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
-// Returns: [PresenceEntry(session_id: "socket_1", key: "user:alice", meta: ...)]
+// Returns: [PresenceEntry(session_id: "socket_1", key: "user:alice", metadata: ...)]
 
 // Get presences for a specific key
 let assert Ok(alice_sessions) =
   presence.get_by_key(presence_handle, "room:lobby", "user:alice")
-// Returns: [#("socket_1", meta), #("socket_2", meta)]
+// Returns: [#("socket_1", metadata), #("socket_2", metadata)]
 
 // Count without materializing the entry list
 let assert Ok(online_count) = presence.count(presence_handle, "room:lobby")
@@ -476,7 +476,7 @@ retains history, and retires old incarnations.
 
 The `Presence` handle uses stable process and ETS names, so it reaches the
 replacement actor and read model after a supervised restart. Entries and
-tracking refs are in memory and reset on restart; connected clients must
+tracking references are in memory and reset on restart; connected clients must
 track their presence again.
 
 Presence starts or attaches to its PubSub scope each time the actor starts. If

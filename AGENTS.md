@@ -88,7 +88,7 @@ raw-dispatch/channel Phoenix parity matrix in `packages/beryl/test/`.
 
 ### Typed App Dispatch
 
-`beryl.child_spec` captures the app's generic `model`, `msg`, `init`, and
+`beryl.supervised` captures the app's generic `model`, `msg`, `init`, and
 `update` types in monomorphic closures behind the opaque `Sockets` handle. The
 runtime stores each socket's typed model and delivers `Join`, `Message`,
 `Binary`, `Closed`, and typed `Info` events without socket-dispatch casts or
@@ -131,7 +131,7 @@ not interoperate during a rolling upgrade.
 
 ### Opaque Types with Builder Pattern
 
-Configuration types (`Config`, `LoggingConfig`, `PubSubConfig`, and presence
+Configuration types (`Config`, `LoggingConfig`, `PubsubConfig`, and presence
 `Config`) are opaque. Construct them with their factory functions and adjust
 them with `with_*` builders. Never expose or match on their internal fields.
 
