@@ -69,7 +69,7 @@ fn start_resumed_loop(heartbeat_ms: Int, continuous: Bool) -> ResumedLoop {
       beryl.config(wire.phoenix_codec())
         |> beryl.with_presence_handle(handle)
         |> beryl.with_socket_queue_limits(limits)
-        |> beryl.with_heartbeat(timeout_ms: heartbeat_ms),
+        |> beryl.with_heartbeat(timeout_milliseconds: heartbeat_ms),
       init: fn(info) {
         process.send(ready, #(info.self, process.self()))
         #(info.self, [])
@@ -235,7 +235,7 @@ pub fn resumed_work_allows_worker_monitor_test() -> Nil {
       beryl.config(wire.phoenix_codec())
         |> beryl.with_presence_handle(handle)
         |> beryl.with_socket_queue_limits(limits)
-        |> beryl.with_heartbeat(timeout_ms: 60_000),
+        |> beryl.with_heartbeat(timeout_milliseconds: 60_000),
       [
         channel.handler("room:*", fn(context) {
           process.send(worker_ready, #(context.self, process.self()))
@@ -573,7 +573,7 @@ fn start_recording_gated_presence(
 }
 
 fn entry_refs(entries: List(presence.PresenceEntry)) -> List(String) {
-  list.map(entries, fn(entry) { meta_phx_ref(entry.meta) })
+  list.map(entries, fn(entry) { meta_phx_ref(entry.metadata) })
 }
 
 fn meta_phx_ref(meta: json.Json) -> String {
@@ -596,7 +596,9 @@ fn meta(status: String) -> json.Json {
 }
 
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
-  json.object(list.map(entries, fn(entry) { #(entry.session_id, entry.meta) }))
+  json.object(
+    list.map(entries, fn(entry) { #(entry.session_id, entry.metadata) }),
+  )
 }
 
 /// Joins on `room:*` track one key and broadcast a snapshot; joins on
@@ -779,7 +781,7 @@ fn assert_rejected_track_cleanup(parent_shutdown: Bool) -> Nil {
   let gate = start_gate(entered)
   let owners = process.new_subject()
   let assert Ok(#(channels, specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_presence_handle(handle)
         |> beryl.with_presence_op_timeout(60_000),
@@ -1282,8 +1284,8 @@ pub fn timed_out_track_is_cleaned_after_socket_disconnect_test() -> Nil {
   presence.untrack(handle, "no-such-ref") |> should.equal(Ok(Nil))
   presence_count(handle, "room:a") |> should.equal(1)
   let assert [entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(entry.meta) |> should.equal(public_ref)
-  json.to_string(entry.meta) |> string.contains("public") |> should.be_true
+  meta_phx_ref(entry.metadata) |> should.equal(public_ref)
+  json.to_string(entry.metadata) |> string.contains("public") |> should.be_true
   let assert Ok(Nil) = beryl.stop(channels)
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
 }
@@ -1386,7 +1388,7 @@ pub fn queued_track_from_dead_owner_preserves_fresh_replacement_test() -> Nil {
     10,
   )
   let assert [public_entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(public_entry.meta) |> should.equal(public_ref)
+  meta_phx_ref(public_entry.metadata) |> should.equal(public_ref)
   let assert Ok(Nil) = beryl.stop(channels)
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
 }
@@ -1441,9 +1443,9 @@ pub fn router_crash_cleans_old_socket_presence_test() -> Nil {
   )
   presence_count(handle, "room:a") |> should.equal(1)
   let assert [entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(entry.meta) |> should.equal(public_ref)
-  meta_phx_ref(entry.meta) |> should.not_equal(runtime_ref)
-  json.to_string(entry.meta) |> string.contains("public") |> should.be_true
+  meta_phx_ref(entry.metadata) |> should.equal(public_ref)
+  meta_phx_ref(entry.metadata) |> should.not_equal(runtime_ref)
+  json.to_string(entry.metadata) |> string.contains("public") |> should.be_true
   let assert Ok(Nil) = beryl.stop(channels)
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
   test_helper.wait_until(
@@ -1550,7 +1552,7 @@ pub fn retrack_after_timeout_does_not_double_count_test() -> Nil {
   // timed-out first attempt plus the retry.
   presence_count(handle, "room:a") |> should.equal(1)
   let assert [entry] = presence_entries(handle, "room:a")
-  json.to_string(entry.meta) |> string.contains("away") |> should.be_true
+  json.to_string(entry.metadata) |> string.contains("away") |> should.be_true
 }
 
 /// A stale acknowledgement can arrive for an operation the runtime has
@@ -1723,7 +1725,7 @@ pub fn same_key_retrack_while_stale_track_is_in_flight_keeps_one_entry_test() ->
   stored_phx_ref(handle, "room:a") |> should.equal(second_ref)
   let assert [entry] = presence_entries(handle, "room:a")
   entry.key |> should.equal("user:s1")
-  json.to_string(entry.meta) |> string.contains("away") |> should.be_true
+  json.to_string(entry.metadata) |> string.contains("away") |> should.be_true
   // The compensation changed nothing: no leave diff for the live entry.
   process.receive(diffs, 200) |> should.be_error
 
@@ -1808,8 +1810,8 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
   let assert Ok(_) = presence.untrack(handle, "no-such-ref")
 
   let assert [public_entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(public_entry.meta) |> should.equal(public_ref)
-  json.to_string(public_entry.meta)
+  meta_phx_ref(public_entry.metadata) |> should.equal(public_ref)
+  json.to_string(public_entry.metadata)
   |> string.contains("public")
   |> should.be_true
 
@@ -1908,7 +1910,7 @@ pub fn shutdown_stale_track_cleanup_preserves_newer_public_track_test() -> Nil {
   let assert Ok(_) = presence.untrack(handle, "no-such-ref")
 
   let assert [public_entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(public_entry.meta) |> should.equal(public_ref)
+  meta_phx_ref(public_entry.metadata) |> should.equal(public_ref)
   let assert Ok(_) = presence.untrack(handle, runtime_ref)
   presence_count(handle, "room:a") |> should.equal(1)
   process.receive(diffs, 100) |> should.be_error
@@ -2335,7 +2337,7 @@ fn stored_phx_ref(handle: presence.Presence, topic: String) -> String {
   let assert [entry] = presence_entries(handle, topic)
   let assert Ok(ref) =
     json.parse(
-      json.to_string(entry.meta),
+      json.to_string(entry.metadata),
       decode.at(["phx_ref"], decode.string),
     )
   ref

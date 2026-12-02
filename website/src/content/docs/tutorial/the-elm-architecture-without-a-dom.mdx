@@ -193,7 +193,7 @@ beryl asks your application for `init` and `update`. This exact excerpt comes
 from `step_01.gleam`:
 
 ```gleam
-beryl.child_spec(
+beryl.supervised(
   beryl.config(wire.phoenix_codec()),
   init: raw.init,
   update: raw.update(raw.ReadOnly, polls, clock, 60_000),
@@ -202,7 +202,7 @@ beryl.child_spec(
 
 You can see it in
 [`step_01.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/step_01.gleam).
-`beryl.child_spec` returns two values. The first is a `beryl.Sockets` handle.
+`beryl.supervised` returns two values. The first is a `beryl.Sockets` handle.
 The second is a child specification for your supervisor. Your model and message
 types stay inside the closures you pass in. beryl never converts them to
 `Dynamic`.

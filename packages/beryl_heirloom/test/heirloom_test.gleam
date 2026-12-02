@@ -31,7 +31,7 @@ fn check_invalid_names() -> Nil
 fn check_recipient_death_during_transfer(check: fn(process.Pid) -> Nil) -> Nil
 
 fn table(name: String) -> heirloom.Table(String, String) {
-  let assert Ok(table) = heirloom.create(heirloom.spec(name, heirloom.Set))
+  let assert Ok(table) = heirloom.create(heirloom.new(name, heirloom.Set))
   table
 }
 
@@ -56,7 +56,7 @@ pub fn heirloom_creates_each_table_type_test() -> Nil {
   ]
   |> list.index_map(fn(table_type, index) {
     let assert Ok(table): Result(heirloom.Table(String, String), _) =
-      heirloom.create(heirloom.spec(
+      heirloom.create(heirloom.new(
         "heirloom_type_" <> string.inspect(index),
         table_type,
       ))
@@ -70,7 +70,7 @@ pub fn heirloom_accepts_255_code_point_names_test() -> Nil {
   |> list.each(fn(character) {
     // Named cases reuse three fixed labels, even when this test runs again.
     let specification =
-      heirloom.spec(string.repeat(character, 255), heirloom.Set)
+      heirloom.new(string.repeat(character, 255), heirloom.Set)
     [specification, heirloom.with_named_table(specification)]
     |> list.each(fn(specification) {
       let assert Ok(table): Result(heirloom.Table(String, String), _) =
@@ -89,7 +89,7 @@ pub fn heirloom_rejects_256_code_point_names_test() -> Nil {
     string.repeat("e\u{0301}", 128),
   ]
   |> list.each(fn(name) {
-    let specification = heirloom.spec(name, heirloom.Set)
+    let specification = heirloom.new(name, heirloom.Set)
     [specification, heirloom.with_named_table(specification)]
     |> list.each(fn(specification) {
       heirloom.create(specification)
@@ -100,7 +100,7 @@ pub fn heirloom_rejects_256_code_point_names_test() -> Nil {
 
 pub fn heirloom_unnamed_labels_do_not_create_atoms_test() -> Nil {
   check_unnamed_labels(fn(name) {
-    heirloom.spec(name, heirloom.Set)
+    heirloom.new(name, heirloom.Set)
     |> heirloom.create
   })
 }
@@ -111,7 +111,7 @@ pub fn heirloom_rejects_invalid_native_names_test() -> Nil {
 
 pub fn heirloom_supports_access_and_data_operations_test() -> Nil {
   let table =
-    heirloom.spec("heirloom_data", heirloom.Set)
+    heirloom.new("heirloom_data", heirloom.Set)
     |> heirloom.with_access(heirloom.Public)
     |> heirloom.with_read_concurrency(True)
     |> heirloom.with_write_concurrency(True)
@@ -129,7 +129,7 @@ pub fn heirloom_supports_access_and_data_operations_test() -> Nil {
 
 pub fn heirloom_supports_private_access_and_no_heir_test() -> Nil {
   let specification =
-    heirloom.spec("heirloom_private", heirloom.Set)
+    heirloom.new("heirloom_private", heirloom.Set)
     |> heirloom.with_access(heirloom.Private)
     |> heirloom.without_heir
   let assert Ok(table): Result(heirloom.Table(String, String), _) =
@@ -140,7 +140,7 @@ pub fn heirloom_supports_private_access_and_no_heir_test() -> Nil {
 
 pub fn heirloom_rejects_duplicate_named_table_test() -> Nil {
   let specification =
-    heirloom.spec("heirloom_named_duplicate", heirloom.Set)
+    heirloom.new("heirloom_named_duplicate", heirloom.Set)
     |> heirloom.with_named_table
   let assert Ok(first): Result(heirloom.Table(String, String), _) =
     heirloom.create(specification)
@@ -152,7 +152,7 @@ pub fn heirloom_rejects_duplicate_named_table_test() -> Nil {
 pub fn heirloom_stale_named_handle_cannot_reach_replacement_test() -> Nil {
   use <- unitest.tag("serial")
   let specification =
-    heirloom.spec("heirloom_named_replacement", heirloom.Set)
+    heirloom.new("heirloom_named_replacement", heirloom.Set)
     |> heirloom.with_named_table
   let assert Ok(stale): Result(heirloom.Table(String, String), _) =
     heirloom.create(specification)
@@ -190,7 +190,7 @@ fn access_and_owner_only_deletion(named: Bool) -> Nil {
   [heirloom.Private, heirloom.Protected, heirloom.Public]
   |> list.each(fn(access) {
     let specification =
-      heirloom.spec("heirloom_published_named_access", heirloom.Set)
+      heirloom.new("heirloom_published_named_access", heirloom.Set)
       |> heirloom.with_access(access)
     let specification = case named {
       True -> heirloom.with_named_table(specification)
@@ -253,7 +253,7 @@ pub fn heirloom_delayed_named_transfer_cannot_reach_replacement_test() -> Nil {
   use <- unitest.tag("serial")
   list.each([ConfiguredHeir, UpdatedHeir, GivenAway], fn(handoff) {
     let specification =
-      heirloom.spec("heirloom_delayed_named_replacement", heirloom.Set)
+      heirloom.new("heirloom_delayed_named_replacement", heirloom.Set)
       |> heirloom.with_named_table
     let announced = process.new_subject()
     let recipient = process.self()
@@ -311,7 +311,7 @@ pub fn heirloom_delayed_named_transfer_cannot_reach_replacement_test() -> Nil {
 
 pub fn heirloom_rejects_untagged_named_transfer_test() -> Nil {
   let specification =
-    heirloom.spec("heirloom_untagged_named_transfer", heirloom.Set)
+    heirloom.new("heirloom_untagged_named_transfer", heirloom.Set)
     |> heirloom.with_named_table
   let assert Ok(table): Result(heirloom.Table(String, String), _) =
     heirloom.create(specification)
@@ -332,7 +332,7 @@ pub fn heirloom_rejects_malformed_transfer_envelopes_test() -> Nil {
   let name = atom.create("heirloom_malformed_transfer_envelopes")
   let tag = atom.create("beryl_heirloom_transfer")
   let specification =
-    heirloom.spec("heirloom_malformed_transfer_envelopes", heirloom.Set)
+    heirloom.new("heirloom_malformed_transfer_envelopes", heirloom.Set)
     |> heirloom.with_named_table
   let assert Ok(table): Result(heirloom.Table(String, String), _) =
     heirloom.create(specification)
@@ -395,7 +395,7 @@ pub fn heirloom_configures_and_clears_heir_test() -> Nil {
   let first = process.spawn_unlinked(fn() { process.sleep(1000) })
   let second = process.spawn_unlinked(fn() { process.sleep(1000) })
   let specification =
-    heirloom.spec("heirloom_heir", heirloom.Set)
+    heirloom.new("heirloom_heir", heirloom.Set)
     |> heirloom.with_heir(first, #("structured", 1))
   let assert Ok(table): Result(heirloom.Table(String, String), _) =
     heirloom.create(specification)
@@ -433,17 +433,17 @@ pub fn heirloom_rejects_heir_changes_from_non_owner_test() -> Nil {
 }
 
 pub fn heirloom_transfers_when_owner_exits_test() -> Nil {
-  heirloom.spec("heirloom_owner_exit", heirloom.Set)
+  heirloom.new("heirloom_owner_exit", heirloom.Set)
   |> transfers_when_owner_exits
 }
 
 pub fn heirloom_named_transfer_when_owner_exits_preserves_instance_test() -> Nil {
-  heirloom.spec("heirloom_named_owner_exit", heirloom.Set)
+  heirloom.new("heirloom_named_owner_exit", heirloom.Set)
   |> heirloom.with_named_table
   |> transfers_when_owner_exits
 }
 
-fn transfers_when_owner_exits(specification: heirloom.Spec(Nil)) -> Nil {
+fn transfers_when_owner_exits(specification: heirloom.Builder(Nil)) -> Nil {
   let announced = process.new_subject()
   let heir = process.self()
   let owner =
@@ -472,17 +472,19 @@ fn transfers_when_owner_exits(specification: heirloom.Spec(Nil)) -> Nil {
 }
 
 pub fn heirloom_give_away_selects_typed_transfer_test() -> Nil {
-  heirloom.spec("heirloom_give_away", heirloom.Set)
+  heirloom.new("heirloom_give_away", heirloom.Set)
   |> give_away_selects_typed_transfer
 }
 
 pub fn heirloom_named_give_away_preserves_instance_test() -> Nil {
-  heirloom.spec("heirloom_named_give_away", heirloom.Set)
+  heirloom.new("heirloom_named_give_away", heirloom.Set)
   |> heirloom.with_named_table
   |> give_away_selects_typed_transfer
 }
 
-fn give_away_selects_typed_transfer(specification: heirloom.Spec(Nil)) -> Nil {
+fn give_away_selects_typed_transfer(
+  specification: heirloom.Builder(Nil),
+) -> Nil {
   let ready = process.new_subject()
   let received = process.new_subject()
   let recipient_process =
@@ -543,17 +545,19 @@ pub fn heirloom_rejects_give_away_to_dead_process_test() -> Nil {
 }
 
 pub fn heirloom_reports_recipient_death_during_transfer_test() -> Nil {
-  heirloom.spec("heirloom_recipient_death_race", heirloom.Set)
+  heirloom.new("heirloom_recipient_death_race", heirloom.Set)
   |> recipient_death_during_transfer
 }
 
 pub fn heirloom_named_recipient_death_preserves_instance_test() -> Nil {
-  heirloom.spec("heirloom_named_recipient_death_race", heirloom.Set)
+  heirloom.new("heirloom_named_recipient_death_race", heirloom.Set)
   |> heirloom.with_named_table
   |> recipient_death_during_transfer
 }
 
-fn recipient_death_during_transfer(specification: heirloom.Spec(Nil)) -> Nil {
+fn recipient_death_during_transfer(
+  specification: heirloom.Builder(Nil),
+) -> Nil {
   check_recipient_death_during_transfer(fn(recipient) {
     let assert Ok(table): Result(heirloom.Table(String, String), _) =
       heirloom.create(specification)

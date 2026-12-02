@@ -50,7 +50,7 @@ fn start_system(
     False -> config
   }
   let assert Ok(#(sockets, specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       config,
       init: fn(_info: socket.ConnectInfo(Nil)) { #(Nil, []) },
       update: fn(model, input) {

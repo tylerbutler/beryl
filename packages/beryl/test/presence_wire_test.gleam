@@ -13,17 +13,17 @@ fn sample_diff() -> presence.Diff {
         presence.PresenceEntry(
           session_id: "socket-1",
           key: "user:1",
-          meta: json.object([#("status", json.string("online"))]),
+          metadata: json.object([#("status", json.string("online"))]),
         ),
         presence.PresenceEntry(
           session_id: "socket-2",
           key: "user:1",
-          meta: json.object([#("status", json.string("away"))]),
+          metadata: json.object([#("status", json.string("away"))]),
         ),
         presence.PresenceEntry(
           session_id: "socket-3",
           key: "user:2",
-          meta: json.object([#("device", json.string("mobile"))]),
+          metadata: json.object([#("device", json.string("mobile"))]),
         ),
       ]),
     ],
@@ -32,14 +32,14 @@ fn sample_diff() -> presence.Diff {
         presence.PresenceEntry(
           session_id: "socket-4",
           key: "user:3",
-          meta: json.object([#("status", json.string("offline"))]),
+          metadata: json.object([#("status", json.string("offline"))]),
         ),
       ]),
       #("room:other", [
         presence.PresenceEntry(
           session_id: "socket-5",
           key: "ignored",
-          meta: json.object([#("status", json.string("away"))]),
+          metadata: json.object([#("status", json.string("away"))]),
         ),
       ]),
     ],
@@ -121,17 +121,17 @@ pub fn encode_state_groups_metas_by_presence_key_test() -> Nil {
     presence.PresenceEntry(
       session_id: "socket-1",
       key: "user:1",
-      meta: json.object([#("status", json.string("online"))]),
+      metadata: json.object([#("status", json.string("online"))]),
     ),
     presence.PresenceEntry(
       session_id: "socket-2",
       key: "user:1",
-      meta: json.object([#("status", json.string("away"))]),
+      metadata: json.object([#("status", json.string("away"))]),
     ),
     presence.PresenceEntry(
       session_id: "socket-3",
       key: "user:2",
-      meta: json.object([#("device", json.string("mobile"))]),
+      metadata: json.object([#("device", json.string("mobile"))]),
     ),
   ]
 
@@ -189,7 +189,7 @@ pub fn tracked_metas_carry_phx_ref_test() -> Nil {
     decode.success(phx_ref)
   }
   let assert Ok(phx_ref) =
-    json.parse(json.to_string(entry.meta), phx_ref_decoder)
+    json.parse(json.to_string(entry.metadata), phx_ref_decoder)
   phx_ref |> should.equal(ref)
 
   // The user's own meta fields are preserved alongside phx_ref
@@ -197,7 +197,8 @@ pub fn tracked_metas_carry_phx_ref_test() -> Nil {
     use status <- decode.field("status", decode.string)
     decode.success(status)
   }
-  let assert Ok(status) = json.parse(json.to_string(entry.meta), status_decoder)
+  let assert Ok(status) =
+    json.parse(json.to_string(entry.metadata), status_decoder)
   status |> should.equal("online")
 }
 
@@ -221,7 +222,7 @@ pub fn tracked_multi_session_metas_have_distinct_phx_refs_test() -> Nil {
   }
   let refs =
     list.filter_map(entries, fn(entry) {
-      json.parse(json.to_string(entry.meta), phx_ref_decoder)
+      json.parse(json.to_string(entry.metadata), phx_ref_decoder)
     })
   refs |> list.length |> should.equal(2)
   list.contains(refs, ref1) |> should.be_true
@@ -242,7 +243,7 @@ pub fn non_object_meta_is_stored_unchanged_test() -> Nil {
     )
 
   let assert [entry] = presence_entries(tracker, "room:lobby")
-  json.to_string(entry.meta) |> should.equal("\"plain\"")
+  json.to_string(entry.metadata) |> should.equal("\"plain\"")
 }
 
 fn presence_entries(

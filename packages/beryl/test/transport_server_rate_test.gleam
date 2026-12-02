@@ -132,7 +132,7 @@ pub fn frame_rate_counts_malformed_frames_test() -> Nil {
 pub fn frame_rate_limited_heartbeats_lead_to_eviction_test() -> Nil {
   let config =
     beryl.config(wire.phoenix_codec())
-    |> beryl.with_heartbeat(timeout_ms: 40)
+    |> beryl.with_heartbeat(timeout_milliseconds: 40)
     |> beryl.with_frame_rate(per_second: 1, burst: 1)
   let channels = start_system(config)
   let connection = connect(channels, "10.10.10.6")

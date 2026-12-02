@@ -60,7 +60,7 @@ The router maintains:
 ## How beryl preserves app types
 
 The router and socket actors use the app's `model` and `msg` types.
-`beryl.child_spec` stores typed functions in closures. The public `Sockets`
+`beryl.supervised` stores typed functions in closures. The public `Sockets`
 handle and transport interface do not need type parameters, but the runtime
 still keeps typed state. It does not use unchecked casts or convert app state
 to `Dynamic`. PubSub validates each raw mailbox message before converting its
@@ -68,7 +68,7 @@ internal payload.
 
 Server-side messages work the same way: `init` receives a typed `Sender(msg)` whose closure captures the message type, and `socket.notify` delivers messages that arrive in `update` as `Info(msg)` — an ordinary typed send.
 
-`channel.child_spec` uses this same mechanism. Its generic router
+`channel.supervised` uses this same mechanism. Its generic router
 captures each handler's private state and server-message type in closures,
 while the socket-level message records its topic and join generation. The
 runtime checks both values before delivery, so a message for an older join
@@ -165,17 +165,17 @@ sibling channels.
 
 ## Detect inactive sockets
 
-Each socket actor checks its heartbeat every `heartbeat_timeout_ms / 2`. There
+Each socket actor checks its heartbeat every half of the `with_heartbeat` timeout. There
 is no global sweep. The actor compares the current monotonic time with its
 socket's `last_heartbeat`. It removes the socket when it exceeds the timeout.
 Removal sends
 `Closed(topic, HeartbeatTimeout)` for each joined topic. It also calls the
-transport closer and removes all socket state. `child_spec` rejects timeouts
+transport closer and removes all socket state. `supervised` rejects timeouts
 below 2 because integer division would set the check interval to zero.
 
 ## Restart behavior
 
-`child_spec` has no unsupervised mode. The router and shared socket factory
+`supervised` has no unsupervised mode. The router and shared socket factory
 start under an internal one-for-one supervisor with a **3 restarts / 5
 seconds** tolerance. Socket actors are `Temporary` children of the factory.
 The transport requests a child, then the router registers it before its
@@ -277,5 +277,5 @@ router load, and crash/reconnect recovery.
 ## Source files
 
 - `src/beryl/runtime.gleam` — socket and model tracking, event delivery, returned effects, heartbeat timers, crash handling, admission, and shutdown.
-- `src/beryl.gleam` — `child_spec`, the supervised child specification, and the typed functions used to start the runtime and socket actors.
+- `src/beryl.gleam` — `supervised`, the supervised child specification, and the typed functions used to start the runtime and socket actors.
 - `src/beryl/transport/server.gleam` — connection admission and ordered outbound send requests consumed by Mist and Ewe.

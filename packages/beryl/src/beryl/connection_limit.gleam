@@ -355,7 +355,7 @@ pub fn start_checkpoint_manager(
 ) -> Result(actor.Started(Subject(CheckpointMessage)), actor.StartError) {
   actor.new_with_initialiser(1000, fn(subject) {
     let specification =
-      heirloom.spec("beryl_connection_limit_state", heirloom.Set)
+      heirloom.new("beryl_connection_limit_state", heirloom.Set)
       |> heirloom.with_access(heirloom.Private)
       |> heirloom.with_heir(process.self(), False)
     use table <- result.try(
@@ -431,7 +431,7 @@ fn receive_checkpoint(
 
 /// Construct the manager and limiter's shared restart boundary.
 @internal
-pub fn child_spec(
+pub fn supervised(
   max_per_ip: Int,
   max_total: Int,
   connection_rate: Int,

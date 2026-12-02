@@ -28,7 +28,7 @@ pub fn room() -> channel.Handler {
 /// Start and stop a supervised counter channel.
 pub fn readme_quick_start_compiles_and_starts_test() -> Nil {
   let assert Ok(#(sockets, child_specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       room(),
     ])
     as "the README handler table builds"

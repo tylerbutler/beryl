@@ -1,0 +1,11 @@
+package = "beryl"
+kind = "Changed"
+body = '''
+#### PubSub type names use the Pubsub spelling.
+
+  Replace `pubsub.PubSub`, `PubSubConfig`, `PubSubError`, and `PubSubFrom`
+  with `pubsub.Pubsub`, `PubsubConfig`, `PubsubError`, and `PubsubFrom`. The
+  type names now match the `beryl/pubsub` module and the `with_pubsub`
+  functions. Behavior does not change.
+
+'''

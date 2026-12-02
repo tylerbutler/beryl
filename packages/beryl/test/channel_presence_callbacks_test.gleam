@@ -165,7 +165,7 @@ pub fn tracking_and_observing_compose_in_either_builder_order_test() -> Nil {
           })
         }
         let track = fn(result) {
-          channel.with_presence(result, key: "alice", meta: json.object([]))
+          channel.with_presence(result, key: "alice", metadata: json.object([]))
         }
         case track_first {
           True -> channel.accept(0) |> track |> observe
@@ -572,7 +572,7 @@ pub fn presence_waits_for_active_report_and_releases_queue_capacity_test() -> Ni
 
 pub fn source_restart_requires_rejoin_even_with_a_stable_handle_test() -> Nil {
   let #(presence, specification) =
-    presence.child_spec(presence.default_config("restart"))
+    presence.supervised(presence.default_config("restart"))
   let assert Ok(_) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(specification)

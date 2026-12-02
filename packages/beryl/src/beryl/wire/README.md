@@ -12,9 +12,9 @@ contract between wire encodings, the runtime, and transports. The parent
   frames, inbound lifecycle events, and failures (`codec.gleam:Frame`,
   `codec.gleam:InboundKind`, `codec.gleam:DecodeError`,
   `codec.gleam:ReplyStatus`).
-- `inbound` constructs opaque `Inbound`; `inbound_join_ref`, `inbound_ref`,
+- `inbound` constructs opaque `Inbound`; `inbound_join_reference`, `inbound_reference`,
   `inbound_topic`, `inbound_kind`, and `inbound_payload` inspect it
-  (`codec.gleam:inbound`, `codec.gleam:inbound_join_ref`,
+  (`codec.gleam:inbound`, `codec.gleam:inbound_join_reference`,
   `codec.gleam:inbound_payload`).
 - `new` constructs opaque `Codec` with required text decoder and reply/push/
   heartbeat encoders. Builders add binary decoding, close/error encoding, and

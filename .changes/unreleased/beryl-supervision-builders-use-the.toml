@@ -1,0 +1,18 @@
+package = "beryl"
+kind = "Changed"
+body = '''
+#### Supervision builders use the name supervised.
+
+  Replace `beryl.child_spec`, `channel.child_spec`, `presence.child_spec`, and
+  `group.child_spec` with `supervised` in the same module. Replace
+  `group.child_spec_with_config` with `group.supervised_with_config`, and
+  `channel.ChildSpecError` with `channel.ChildSpecificationError`. The names
+  now match the `supervised` functions in gleam_otp. Arguments, labels, and
+  return values do not change.
+
+  ```gleam
+  let assert Ok(#(sockets, child_specification)) =
+    beryl.supervised(config, init: init, update: update)
+  ```
+
+'''

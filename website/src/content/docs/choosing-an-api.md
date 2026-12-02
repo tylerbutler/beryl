@@ -34,7 +34,7 @@ The main difference is who routes topics.
 |  | Channel layer | Raw dispatch |
 |---|---|---|
 | Package | `beryl` | `beryl` |
-| Entry point | `channel.child_spec(config, handlers:)` | `beryl.child_spec(config, init:, update:)` |
+| Entry point | `channel.supervised(config, handlers:)` | `beryl.supervised(config, init:, update:)` |
 | Routing | Handler table, first matching pattern wins | Your `update`, pattern matching on topics |
 | Per-topic state | One private value per joined topic, pruned on close | Your own model; you prune it in the `Closed` branch |
 | Server-side messages | One typed `info` type per channel | One typed `msg` type per socket |

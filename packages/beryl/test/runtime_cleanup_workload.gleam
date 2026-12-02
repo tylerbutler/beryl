@@ -121,7 +121,7 @@ pub fn with_fixture(
     False -> config
   }
   let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(config, init:, update: app_test_helper.accepting_update)
+    beryl.supervised(config, init:, update: app_test_helper.accepting_update)
   let assert Ok(root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)

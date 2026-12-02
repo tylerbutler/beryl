@@ -40,18 +40,18 @@
 ////   presence.default_config("node1")
 ////   |> presence.with_pubsub(replication)
 ////   |> presence.with_broadcast_interval(1500)
-//// let #(presence_handle, presence_specification) = presence.child_spec(config)
+//// let #(presence_handle, presence_specification) = presence.supervised(config)
 //// let assert Ok(_root) =
 ////   static_supervisor.new(static_supervisor.OneForOne)
 ////   |> static_supervisor.add(presence_specification)
 ////   |> static_supervisor.start()
-//// let ref =
+//// let reference =
 ////   presence.track(
 ////     presence_handle,
 ////     "room:lobby",
 ////     "user:1",
 ////     "socket-1",
-////     meta,
+////     metadata,
 ////   )
 //// let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
 //// ```
@@ -59,7 +59,7 @@
 import beryl/internal
 import beryl/log
 import beryl/overload
-import beryl/pubsub.{type PubSub}
+import beryl/pubsub.{type Pubsub}
 import beryl/pubsub_native
 import beryl/telemetry
 import beryl/wire
@@ -169,7 +169,7 @@ pub opaque type Diff {
 /// This type is transparent. Callers can inspect query results and construct
 /// entries for `diff`.
 pub type PresenceEntry {
-  PresenceEntry(session_id: String, key: String, meta: json.Json)
+  PresenceEntry(session_id: String, key: String, metadata: json.Json)
 }
 
 /// One topic's presence stream, delivered by `channel.on_presence`.
@@ -379,13 +379,13 @@ fn added_entries(
   dict.fold(after, dict.new(), fn(grouped, entry, count) {
     let added = count - { dict.get(before, entry) |> result.unwrap(0) }
     use <- bool.guard(when: added <= 0, return: grouped)
-    let #(session_id, topic, key, meta) = entry
+    let #(session_id, topic, key, metadata) = entry
     let existing = dict.get(grouped, topic) |> result.unwrap([])
     dict.insert(
       grouped,
       topic,
       list.append(
-        list.repeat(PresenceEntry(session_id, key, meta), added),
+        list.repeat(PresenceEntry(session_id, key, metadata), added),
         existing,
       ),
     )
@@ -432,7 +432,7 @@ pub type SyncReply {
 pub opaque type Config {
   Config(
     /// PubSub scope configuration for cross-node replication
-    pubsub: Option(pubsub.PubSubConfig),
+    pubsub: Option(pubsub.PubsubConfig),
     /// This node's replica base name. Must identify at most one live node
     /// in the cluster. Each actor start derives a unique incarnation name
     /// from it, so restarting a node never reuses the previous
@@ -466,11 +466,11 @@ pub type PresenceTrackError {
 
 /// Errors from an update to a tracked presence.
 pub type PresenceUpdateError {
-  /// The ref is unknown, already removed, or was not returned by `track`.
-  UnknownRef(ref: String)
+  /// The reference is unknown, already removed, or was not returned by `track`.
+  UnknownReference(reference: String)
   /// Queue lookup or admission failed, the actor exited, or the request timed out.
   RequestFailed(overload.CallError)
-  /// The CRDT did not expose its local clock after joining. The old ref remains valid.
+  /// The CRDT did not expose its local clock after joining. The old reference remains valid.
   UpdateInvalidCrdtState
 }
 
@@ -493,48 +493,48 @@ pub opaque type Message {
     topic: String,
     key: String,
     session_id: String,
-    meta: json.Json,
+    metadata: json.Json,
     reply: fn(Result(String, PresenceTrackError)) -> Nil,
   )
   Update(
-    ref: String,
-    meta: json.Json,
+    reference: String,
+    metadata: json.Json,
     reply: fn(Result(String, PresenceUpdateError)) -> Nil,
   )
-  Untrack(ref: String, reply: fn(Nil) -> Nil)
+  Untrack(reference: String, reply: fn(Nil) -> Nil)
   UntrackAll(session_id: String, reply: fn(Nil) -> Nil)
   /// Asynchronous track used by the runtime's effect interpreter. The new
-  /// entry supersedes every runtime-owned ref this actor still holds for the
+  /// entry supersedes every runtime-owned reference this actor still holds for the
   /// same logical `(session_id, topic, key)` — `replace`, when the caller knows the
-  /// previous ref, plus any runtime ref the caller has lost track of (an
-  /// earlier operation it timed out on, say). Public synchronous refs remain
-  /// independently owned. The owner is monitored so all runtime refs for its
+  /// previous reference, plus any runtime reference the caller has lost track of (an
+  /// earlier operation it timed out on, say). Public synchronous references remain
+  /// independently owned. The owner is monitored so all runtime references for its
   /// session are removed when it exits. All of that happens in actor order, so
   /// cleanup cannot race ahead of an in-flight mutation.
   TrackAsync(
     topic: String,
     key: String,
     session_id: String,
-    meta: json.Json,
+    metadata: json.Json,
     replace: Option(String),
     owner: process.Pid,
     tag: String,
     operation_id: Int,
     reply: Subject(MutationAck),
   )
-  /// Asynchronous batch untrack by ref, used by the runtime for both the
-  /// `PresenceUntrack` effect and topic-close cleanup. Every ref is removed
+  /// Asynchronous batch untrack by reference, used by the runtime for both the
+  /// `PresenceUntrack` effect and topic-close cleanup. Every reference is removed
   /// in one turn, producing one `on_diff` and one read-model publication
   /// per touched topic.
   UntrackAsync(
-    refs: List(String),
+    references: List(String),
     tag: String,
     operation_id: Int,
     reply: Subject(MutationAck),
   )
   /// Fire-and-forget runtime-owned socket sweep, used while the runtime is
-  /// shutting down and unable to wait for an acknowledgement. Public refs
-  /// and refs from replacement socket owners remain independently owned.
+  /// shutting down and unable to wait for an acknowledgement. Public references
+  /// and references from replacement socket owners remain independently owned.
   UntrackRuntimeOwner(owner: process.Pid)
   BroadcastTick
   /// Incoming PubSub snapshot request from a remote replica.
@@ -557,10 +557,10 @@ pub type MutationAck {
 /// What an acknowledged mutation produced.
 @internal
 pub type MutationOutcome {
-  /// A track completed: the generated ref and the meta as actually stored
-  /// (the caller's meta with `phx_ref` merged in), so the caller's own
+  /// A track completed: the generated reference and the metadata as actually stored
+  /// (the caller's metadata with `phx_ref` merged in), so the caller's own
   /// bookkeeping, diffs, and later leaves all use identical metadata.
-  Tracked(ref: String, meta: json.Json)
+  Tracked(reference: String, metadata: json.Json)
   /// An untrack batch completed.
   Untracked
   /// The CRDT local-clock lookup failed. No entry or replacement was committed.
@@ -659,8 +659,8 @@ fn publish_topic(
   let entries =
     state.get_by_topic(crdt, topic)
     |> list.map(fn(entry) {
-      let #(session_id, key, meta) = entry
-      PresenceEntry(session_id: session_id, key: key, meta: meta)
+      let #(session_id, key, metadata) = entry
+      PresenceEntry(session_id: session_id, key: key, metadata: metadata)
     })
   case entries {
     [] -> ffi_delete_topic(table, topic)
@@ -719,7 +719,7 @@ fn read_entries(
   }
 }
 
-/// A tracked presence's location within the CRDT, keyed by tracking ref.
+/// A tracked presence's location within the CRDT, keyed by tracking reference.
 type RefOwner {
   PublicOwner
   RuntimeOwner(process.Pid)
@@ -730,7 +730,7 @@ type TrackedPresence {
     topic: String,
     key: String,
     session_id: String,
-    meta: json.Json,
+    metadata: json.Json,
     tag: state.Tag,
     owner: RefOwner,
   )
@@ -769,18 +769,18 @@ type ActorState {
   ActorState(
     crdt: State,
     config: Config,
-    pubsub: Option(PubSub(SyncPayload)),
+    pubsub: Option(Pubsub(SyncPayload)),
     /// The actor's own subject, used by timers and owner monitors.
     self_subject: Option(Subject(Message)),
     sync: Option(SyncState),
-    /// Maps each server-generated tracking ref to the presence it created, so
+    /// Maps each server-generated tracking reference to the presence it created, so
     /// `untrack` can locate the correct CRDT entry to leave. Populated on
     /// `Track` and pruned on `Untrack`/`UntrackAll`.
-    refs: Dict(String, TrackedPresence),
+    references: Dict(String, TrackedPresence),
     /// Secondary memberships are removed even when the CRDT tag is absent.
     owner_refs: Dict(process.Pid, Set(String)),
     session_refs: Dict(String, Set(String)),
-    /// Logical runtime identity excludes the PID; public refs are not indexed.
+    /// Logical runtime identity excludes the PID; public references are not indexed.
     runtime_key_refs: Dict(#(String, String, String), Set(String)),
     /// Socket actors with a reserved cleanup obligation and a live monitor.
     runtime_owners: Set(process.Pid),
@@ -830,10 +830,10 @@ pub fn with_local_clock_lookup(
 /// The PubSub same-scope caller obligation also applies to presence; its
 /// envelope version is not runtime validation of arbitrary BEAM terms.
 ///
-/// Pass a `pubsub.PubSubConfig`, not a running PubSub handle. Presence starts
+/// Pass a `pubsub.PubsubConfig`, not a running PubSub handle. Presence starts
 /// or attaches to this scope in each actor initializer and rejoins after a
 /// supervised restart, including after registry replacement. The original
-/// `Presence` handle works again; local entries and refs reset on restart.
+/// `Presence` handle works again; local entries and references reset on restart.
 /// Application-held stale PubSub handles remain invalid.
 ///
 /// To migrate from the handle-based builder, pass the configuration previously
@@ -860,7 +860,7 @@ pub fn with_local_clock_lookup(
 /// a new request with its current full local snapshot, so delayed replies and
 /// lagging peers cannot reintroduce compacted history. The retention check also
 /// runs when periodic snapshot requests are disabled. Actor work can delay it.
-pub fn with_pubsub(config: Config, pubsub: pubsub.PubSubConfig) -> Config {
+pub fn with_pubsub(config: Config, pubsub: pubsub.PubsubConfig) -> Config {
   Config(..config, pubsub: Some(pubsub))
 }
 
@@ -876,15 +876,18 @@ pub fn with_telemetry(config: Config) -> Config {
 
 /// Set how often presence requests full snapshots from its PubSub peers.
 ///
-/// Requests run at startup and every `interval_ms` thereafter, including when
-/// no application state changes. Lost requests or replies are retried on later
-/// ticks. The default is 1500 ms; this is a repair cadence, not a convergence
+/// Requests run at startup and every `interval_milliseconds` thereafter,
+/// including when no application state changes. Lost requests or replies are
+/// retried on later ticks. The default is 1500 ms; this is a repair cadence, not a convergence
 /// deadline. Delivery, membership propagation, and actor work can delay repair.
 ///
 /// A non-positive value disables periodic requests, not the initial request or
 /// replies to peers. Without periodic requests, quiet recovery is not guaranteed.
-pub fn with_broadcast_interval(config: Config, interval_ms: Int) -> Config {
-  Config(..config, broadcast_interval_ms: interval_ms)
+pub fn with_broadcast_interval(
+  config: Config,
+  interval_milliseconds: Int,
+) -> Config {
+  Config(..config, broadcast_interval_ms: interval_milliseconds)
 }
 
 /// Set the timeout for synchronous presence mutations, in milliseconds.
@@ -894,8 +897,8 @@ pub fn with_broadcast_interval(config: Config, interval_ms: Int) -> Config {
 /// `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
 /// Pending work is cancelled, but running mutations may still complete.
 /// The default is 5000 ms.
-pub fn with_call_timeout(config: Config, timeout_ms: Int) -> Config {
-  Config(..config, call_timeout_ms: timeout_ms)
+pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
+  Config(..config, call_timeout_ms: timeout_milliseconds)
 }
 
 /// Set the callback for diffs from local changes, remote merges, or replica
@@ -957,8 +960,8 @@ pub fn subject(presence: Presence) -> Subject(Message) {
 ///
 /// Add the returned child specification to your application's supervisor.
 /// The returned handle is name-backed and works again after a supervised
-/// restart. A restart resets the in-memory presence entries and tracking refs.
-pub fn child_spec(
+/// restart. A restart resets the in-memory presence entries and tracking references.
+pub fn supervised(
   config: Config,
 ) -> #(Presence, supervision.ChildSpecification(Subject(Message))) {
   let name = process.new_name("beryl_presence")
@@ -1036,7 +1039,7 @@ fn build_presence(
         pubsub: None,
         self_subject: Some(subject),
         sync: None,
-        refs: dict.new(),
+        references: dict.new(),
         owner_refs: dict.new(),
         session_refs: dict.new(),
         runtime_key_refs: dict.new(),
@@ -1110,12 +1113,12 @@ fn build_presence(
   |> actor.on_message(handle_message)
 }
 
-/// Keep one outstanding request per member. Retry its ref until a reply arrives
+/// Keep one outstanding request per member. Retry its reference until a reply arrives
 /// so a slow peer need not finish within a single repair interval.
 fn request_snapshots(
   actor_state: ActorState,
-  pubsub_instance: PubSub(SyncPayload),
-) -> Result(ActorState, pubsub.PubSubError) {
+  pubsub_instance: Pubsub(SyncPayload),
+) -> Result(ActorState, pubsub.PubsubError) {
   use members <- result.try(pubsub.subscribers(pubsub_instance, sync_topic))
   let members =
     members
@@ -1294,7 +1297,7 @@ fn schedule_retirement_tick(subject: Subject(Message)) -> Nil {
 
 fn retire_unavailable(
   actor_state: ActorState,
-) -> Result(ActorState, pubsub.PubSubError) {
+) -> Result(ActorState, pubsub.PubsubError) {
   use members <- result.try(case actor_state.pubsub {
     Some(pubsub_instance) -> pubsub.subscribers(pubsub_instance, sync_topic)
     None -> Ok([])
@@ -1350,7 +1353,7 @@ fn retire_replicas(
 
 fn request_snapshot(
   sync: SyncState,
-  pubsub_instance: PubSub(SyncPayload),
+  pubsub_instance: Pubsub(SyncPayload),
   member: process.Pid,
   request_back: Bool,
 ) -> SyncState {
@@ -1386,10 +1389,10 @@ fn schedule_broadcast_tick(subject: Subject(Message), interval_ms: Int) -> Nil {
   Nil
 }
 
-/// Generate a unique, opaque tracking ref for a presence.
+/// Generate a unique, opaque tracking reference for a presence.
 ///
 /// Uses 16 bytes of cryptographically strong randomness (base16-encoded), which
-/// makes collisions between refs negligibly unlikely and keeps them unguessable.
+/// makes collisions between references negligibly unlikely and keeps them unguessable.
 fn generate_ref() -> String {
   crypto.strong_random_bytes(16)
   |> bit_array.base16_encode()
@@ -1417,21 +1420,21 @@ fn owner_snapshot(crdt: State) -> State
 @external(erlang, "beryl_presence_state_ffi", "restore_owner_values")
 fn restore_owner_values(crdt: State, snapshot: State) -> State
 
-/// Merge the server-generated tracking ref into the tracked meta as
+/// Merge the server-generated tracking reference into the tracked metadata as
 /// `phx_ref`, matching Phoenix behaviour. Phoenix client `Presence` helpers
 /// identify individual metas by `phx_ref` when applying diffs; without it a
-/// single leave would remove every meta stored under the same key. Any
+/// single leave would remove every metadata stored under the same key. Any
 /// client-supplied `phx_ref` is replaced. Non-object metas are stored
 /// unchanged (Phoenix requires object metas for its Presence helpers).
-fn meta_with_phx_ref(meta: json.Json, ref: String) -> json.Json {
+fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
   case
     json.parse(
-      from: json.to_string(meta),
+      from: json.to_string(metadata),
       using: decode.dict(decode.string, decode.dynamic),
     )
   {
-    // nolint: thrown_away_error -- a non-object meta is stored unchanged by design (see doc comment); the parse error carries no other information
-    Error(_) -> meta
+    // nolint: thrown_away_error -- a non-object metadata is stored unchanged by design (see doc comment); the parse error carries no other information
+    Error(_) -> metadata
     Ok(fields) ->
       fields
       |> dict.delete("phx_ref")
@@ -1442,10 +1445,10 @@ fn meta_with_phx_ref(meta: json.Json, ref: String) -> json.Json {
       })
       |> result.map(fn(converted) {
         converted
-        |> list.append([#("phx_ref", json.string(ref))])
+        |> list.append([#("phx_ref", json.string(reference))])
         |> json.object
       })
-      |> result.unwrap(meta)
+      |> result.unwrap(metadata)
   }
 }
 
@@ -1454,10 +1457,10 @@ fn meta_with_phx_ref(meta: json.Json, ref: String) -> json.Json {
 /// `session_id` identifies the session, such as a socket, that owns this
 /// presence. `untrack_all` matches this value when the session disconnects.
 ///
-/// Returns a server-generated tracking ref. It is an opaque, unique handle for
-/// this presence. Pass it to `untrack` to remove this entry. The ref is not
+/// Returns a server-generated tracking reference. It is an opaque, unique handle for
+/// this presence. Pass it to `untrack` to remove this entry. The reference is not
 /// the session ID. The presence actor creates it, and it is meaningful only
-/// to that actor. The ref is also merged into object metas as `phx_ref` for
+/// to that actor. The reference is also merged into object metas as `phx_ref` for
 /// Phoenix client compatibility.
 ///
 /// Returns `TrackRequestFailed` with `AdmissionRejected`, `OwnerUnavailable`,
@@ -1472,42 +1475,42 @@ pub fn track(
   topic: String,
   key: String,
   session_id: String,
-  meta: json.Json,
+  metadata: json.Json,
 ) -> Result(String, PresenceTrackError) {
-  call(presence, fn(reply) { Track(topic, key, session_id, meta, reply) })
+  call(presence, fn(reply) { Track(topic, key, session_id, metadata, reply) })
   |> result.map_error(TrackRequestFailed)
   |> result.flatten
 }
 
-/// Replace the meta of a presence created by `track`.
+/// Replace the metadata of a presence created by `track`.
 ///
-/// One diff contains the old ref's leave and the new ref's join. Subscribers
+/// One diff contains the old reference's leave and the new reference's join. Subscribers
 /// do not observe an intermediate state without the presence key. Other
-/// tracked refs for the same key do not change.
+/// tracked references for the same key do not change.
 ///
-/// Returns the replacement ref, which must be used for subsequent `update`
-/// or `untrack` calls. Returns `Error(UnknownRef(ref))` when `ref` is
+/// Returns the replacement reference, which must be used for subsequent `update`
+/// or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
 /// unknown, already removed, or belongs to the internal runtime.
 ///
 /// `RequestFailed` wraps `AdmissionRejected`, `OwnerUnavailable`, or
 /// `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 /// `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
-/// entry and ref remain unchanged, and no diff is emitted.
+/// entry and reference remain unchanged, and no diff is emitted.
 pub fn update(
   presence: Presence,
-  ref: String,
-  meta: json.Json,
+  reference: String,
+  metadata: json.Json,
 ) -> Result(String, PresenceUpdateError) {
-  call(presence, fn(reply) { Update(ref, meta, reply) })
+  call(presence, fn(reply) { Update(reference, metadata, reply) })
   |> result.map_error(RequestFailed)
   |> result.flatten
 }
 
-/// Untrack a specific presence using the ref returned by `track`.
+/// Untrack a specific presence using the reference returned by `track`.
 ///
 /// Only entries created by public `track` or `update` can be removed here.
-/// An unknown, already-removed, or runtime-owned ref is a no-op that returns
+/// An unknown, already-removed, or runtime-owned reference is a no-op that returns
 /// `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 ///
 /// Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
@@ -1515,9 +1518,9 @@ pub fn update(
 /// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack(
   presence: Presence,
-  ref: String,
+  reference: String,
 ) -> Result(Nil, overload.CallError) {
-  call(presence, fn(reply) { Untrack(ref, reply) })
+  call(presence, fn(reply) { Untrack(reference, reply) })
 }
 
 /// Untrack all presences locally tracked for a session, such as when a socket
@@ -1547,19 +1550,19 @@ pub fn untrack_all(
 // points produce identical CRDT state, diffs, and read-model publications.
 
 /// Track a presence asynchronously. The new entry supersedes, atomically in
-/// the same actor turn, both `replace` (a runtime ref from a previous track
+/// the same actor turn, both `replace` (a runtime reference from a previous track
 /// of this key, when the caller still knows it) and any other runtime-owned
-/// ref for the same `(session_id, topic, key)`. Public synchronous refs for
+/// reference for the same `(session_id, topic, key)`. Public synchronous references for
 /// that tuple remain independent. The owner is monitored and all its runtime
-/// refs are removed after it exits. The acknowledgement carries the generated
-/// ref and the stored meta.
+/// references are removed after it exits. The acknowledgement carries the generated
+/// reference and the stored metadata.
 @internal
 pub fn track_async(
   presence presence: Presence,
   topic topic: String,
   key key: String,
   session_id session_id: String,
-  meta meta: json.Json,
+  metadata metadata: json.Json,
   replace replace: Option(String),
   owner owner: process.Pid,
   tag tag: String,
@@ -1574,7 +1577,7 @@ pub fn track_async(
       topic: topic,
       key: key,
       session_id: session_id,
-      meta: meta,
+      metadata: metadata,
       replace: replace,
       owner: owner,
       tag: tag,
@@ -1586,13 +1589,13 @@ pub fn track_async(
   |> result.map(fn(_) { Nil })
 }
 
-/// Untrack a batch of refs asynchronously. Unknown or already-removed refs
+/// Untrack a batch of references asynchronously. Unknown or already-removed references
 /// are skipped; the whole batch is one actor turn, one `on_diff`, and one
 /// read-model publication per touched topic.
 @internal
 pub fn untrack_async(
   presence presence: Presence,
-  refs refs: List(String),
+  references references: List(String),
   tag tag: String,
   operation_id operation_id: Int,
   reply reply: Subject(MutationAck),
@@ -1600,13 +1603,18 @@ pub fn untrack_async(
   use queue <- result.try(lookup_queue(presence))
   work_queue.send(
     queue,
-    UntrackAsync(refs: refs, tag: tag, operation_id: operation_id, reply: reply),
+    UntrackAsync(
+      references: references,
+      tag: tag,
+      operation_id: operation_id,
+      reply: reply,
+    ),
   )
 }
 
 /// Sweep every presence a socket owner still holds, without
 /// acknowledgement. Used while the runtime is shutting down, when it can no
-/// longer wait. Public refs and replacement socket owners are untouched.
+/// longer wait. Public references and replacement socket owners are untouched.
 @internal
 pub fn untrack_runtime_owner_async(
   presence: Presence,
@@ -1684,7 +1692,7 @@ pub fn get_by_key(
   |> result.map(fn(entries) {
     entries
     |> list.filter(fn(entry) { entry.key == key })
-    |> list.map(fn(entry) { #(entry.session_id, entry.meta) })
+    |> list.map(fn(entry) { #(entry.session_id, entry.metadata) })
   })
 }
 
@@ -1800,28 +1808,35 @@ fn handle_message(
     ObserverCredit(id, sequence) ->
       actor.continue(observer_credit(actor_state, id, sequence))
     Unobserve(id) -> actor.continue(remove_observer(actor_state, id))
-    Track(topic, key, session_id, meta, reply) -> {
-      use #(new_state, ref, _meta) <- continue_with_track(
+    Track(topic, key, session_id, metadata, reply) -> {
+      use #(new_state, reference, _metadata) <- continue_with_track(
         actor_state,
-        do_track(actor_state, topic, key, session_id, meta, SupersedeNothing),
+        do_track(
+          actor_state,
+          topic,
+          key,
+          session_id,
+          metadata,
+          SupersedeNothing,
+        ),
         fn() { reply(Error(TrackInvalidCrdtState)) },
       )
-      log_tracked(logger, topic, key, session_id, ref)
+      log_tracked(logger, topic, key, session_id, reference)
       // The read model was published inside `do_track`, before this reply,
       // so a `track(); list()` caller always observes the entry it just
       // tracked.
-      reply(Ok(ref))
+      reply(Ok(reference))
       actor.continue(new_state)
     }
 
-    Update(ref, meta, reply) ->
-      handle_update(actor_state, ref, meta, reply, logger)
+    Update(reference, metadata, reply) ->
+      handle_update(actor_state, reference, metadata, reply, logger)
 
     TrackAsync(
       topic,
       key,
       session_id,
-      meta,
+      metadata,
       replace,
       owner,
       tag,
@@ -1841,35 +1856,35 @@ fn handle_message(
         True -> {
           // A rejected mutation still owns its reserved cleanup capacity.
           let actor_state = monitor_runtime_owner(actor_state, owner)
-          use #(new_state, ref, stored_meta) <- continue_with_track(
+          use #(new_state, reference, stored_metadata) <- continue_with_track(
             actor_state,
             do_track(
               actor_state,
               topic,
               key,
               session_id,
-              meta,
+              metadata,
               SupersedeSameKey(explicit: replace, owner: owner),
             ),
             fn() {
               process.send(reply, MutationAck(tag, operation_id, TrackFailed))
             },
           )
-          log_tracked(logger, topic, key, session_id, ref)
+          log_tracked(logger, topic, key, session_id, reference)
           process.send(
             reply,
-            MutationAck(tag, operation_id, Tracked(ref, stored_meta)),
+            MutationAck(tag, operation_id, Tracked(reference, stored_metadata)),
           )
           actor.continue(new_state)
         }
       }
 
-    Untrack(ref, reply) -> {
-      let refs = case dict.get(actor_state.refs, ref) {
-        Ok(TrackedPresence(_, _, _, _, _, PublicOwner)) -> [ref]
+    Untrack(reference, reply) -> {
+      let references = case dict.get(actor_state.references, reference) {
+        Ok(TrackedPresence(_, _, _, _, _, PublicOwner)) -> [reference]
         Ok(TrackedPresence(_, _, _, _, _, RuntimeOwner(_))) | Error(Nil) -> []
       }
-      case do_untrack_refs(actor_state, refs) {
+      case do_untrack_refs(actor_state, references) {
         Ok(new_state) -> {
           reply(Nil)
           actor.continue(new_state)
@@ -1878,8 +1893,8 @@ fn handle_message(
       }
     }
 
-    UntrackAsync(refs, tag, operation_id, reply) -> {
-      case do_untrack_refs(actor_state, refs) {
+    UntrackAsync(references, tag, operation_id, reply) -> {
+      case do_untrack_refs(actor_state, references) {
         Ok(new_state) -> {
           process.send(reply, MutationAck(tag, operation_id, Untracked))
           actor.continue(new_state)
@@ -1960,22 +1975,22 @@ fn handle_message(
 
 fn handle_update(
   actor_state: ActorState,
-  ref: String,
-  meta: json.Json,
+  reference: String,
+  metadata: json.Json,
   reply: fn(Result(String, PresenceUpdateError)) -> Nil,
   logger: log.Logger,
 ) -> actor.Next(ActorState, Message) {
-  case dict.get(actor_state.refs, ref) {
+  case dict.get(actor_state.references, reference) {
     Ok(TrackedPresence(topic, key, session_id, _, _, PublicOwner)) -> {
-      use #(new_state, new_ref, _meta) <- continue_with_track(
+      use #(new_state, new_ref, _metadata) <- continue_with_track(
         actor_state,
         do_track(
           actor_state,
           topic,
           key,
           session_id,
-          meta,
-          SupersedePublicRef(ref),
+          metadata,
+          SupersedePublicRef(reference),
         ),
         fn() { reply(Error(UpdateInvalidCrdtState)) },
       )
@@ -1984,7 +1999,7 @@ fn handle_update(
       actor.continue(new_state)
     }
     Ok(TrackedPresence(_, _, _, _, _, RuntimeOwner(_))) | Error(Nil) -> {
-      reply(Error(UnknownRef(ref)))
+      reply(Error(UnknownReference(reference)))
       actor.continue(actor_state)
     }
   }
@@ -2090,14 +2105,14 @@ fn log_tracked(
   topic: String,
   key: String,
   session_id: String,
-  ref: String,
+  reference: String,
 ) -> Nil {
   logger
   |> log.debug("Presence tracked", [
     #("topic", topic),
     #("key", key),
     #("session_id", session_id),
-    #("ref", ref),
+    #("ref", reference),
   ])
 }
 
@@ -2113,7 +2128,7 @@ fn log_tracked(
 // members. This does not bound the complete mutation: CRDT operations and
 // `publish_topic` retain their dependency-owned costs.
 
-/// The result of removing a batch of refs from the CRDT.
+/// The result of removing a batch of references from the CRDT.
 type RemovedRefs {
   RemovedRefs(
     actor_state: ActorState,
@@ -2132,17 +2147,17 @@ fn remove_refs(actor_state: ActorState, removing: List(String)) -> RemovedRefs {
   list.fold(
     removing,
     RemovedRefs(actor_state: actor_state, leaves: dict.new(), topics: []),
-    fn(removed_refs, ref) {
-      case dict.get(removed_refs.actor_state.refs, ref) {
+    fn(removed_refs, reference) {
+      case dict.get(removed_refs.actor_state.references, reference) {
         Error(Nil) -> removed_refs
-        Ok(TrackedPresence(topic, key, session_id, meta, tag, _) as tracked) -> {
+        Ok(TrackedPresence(topic, key, session_id, metadata, tag, _) as tracked) -> {
           let #(crdt, removed) = remove_tag(removed_refs.actor_state.crdt, tag)
           let existing =
             dict.get(removed_refs.leaves, topic)
             |> result.unwrap([])
           RemovedRefs(
             actor_state: ActorState(
-              ..delete_ref(removed_refs.actor_state, ref, tracked),
+              ..delete_ref(removed_refs.actor_state, reference, tracked),
               crdt: crdt,
             ),
             leaves: case removed {
@@ -2152,7 +2167,11 @@ fn remove_refs(actor_state: ActorState, removing: List(String)) -> RemovedRefs {
                   removed_refs.leaves,
                   topic,
                   list.append(existing, [
-                    PresenceEntry(session_id: session_id, key: key, meta: meta),
+                    PresenceEntry(
+                      session_id: session_id,
+                      key: key,
+                      metadata: metadata,
+                    ),
                   ]),
                 )
             },
@@ -2170,24 +2189,25 @@ fn remove_refs(actor_state: ActorState, removing: List(String)) -> RemovedRefs {
 fn insert_index_ref(
   index: Dict(key, Set(String)),
   key: key,
-  ref: String,
+  reference: String,
 ) -> Dict(key, Set(String)) {
-  let refs = dict.get(index, key) |> result.unwrap(set.new()) |> set.insert(ref)
-  dict.insert(index, key, refs)
+  let references =
+    dict.get(index, key) |> result.unwrap(set.new()) |> set.insert(reference)
+  dict.insert(index, key, references)
 }
 
 fn delete_index_ref(
   index: Dict(key, Set(String)),
   key: key,
-  ref: String,
+  reference: String,
 ) -> Dict(key, Set(String)) {
   case dict.get(index, key) {
     Error(Nil) -> index
-    Ok(refs) -> {
-      let refs = set.delete(refs, ref)
-      case set.size(refs) {
+    Ok(references) -> {
+      let references = set.delete(references, reference)
+      case set.size(references) {
         0 -> dict.delete(index, key)
-        _ -> dict.insert(index, key, refs)
+        _ -> dict.insert(index, key, references)
       }
     }
   }
@@ -2195,17 +2215,17 @@ fn delete_index_ref(
 
 fn insert_ref(
   actor_state: ActorState,
-  ref: String,
+  reference: String,
   tracked: TrackedPresence,
 ) -> ActorState {
   let actor_state =
     ActorState(
       ..actor_state,
-      refs: dict.insert(actor_state.refs, ref, tracked),
+      references: dict.insert(actor_state.references, reference, tracked),
       session_refs: insert_index_ref(
         actor_state.session_refs,
         tracked.session_id,
-        ref,
+        reference,
       ),
     )
   case tracked.owner {
@@ -2213,11 +2233,11 @@ fn insert_ref(
     RuntimeOwner(owner) ->
       ActorState(
         ..actor_state,
-        owner_refs: insert_index_ref(actor_state.owner_refs, owner, ref),
+        owner_refs: insert_index_ref(actor_state.owner_refs, owner, reference),
         runtime_key_refs: insert_index_ref(
           actor_state.runtime_key_refs,
           #(tracked.topic, tracked.key, tracked.session_id),
-          ref,
+          reference,
         ),
       )
   }
@@ -2225,59 +2245,59 @@ fn insert_ref(
 
 fn delete_ref(
   actor_state: ActorState,
-  ref: String,
+  reference: String,
   tracked: TrackedPresence,
 ) -> ActorState {
   let actor_state =
     ActorState(
       ..actor_state,
-      refs: dict.delete(actor_state.refs, ref),
+      references: dict.delete(actor_state.references, reference),
       session_refs: delete_index_ref(
         actor_state.session_refs,
         tracked.session_id,
-        ref,
+        reference,
       ),
     )
-  // A missing CRDT tag still owns index memberships until its ref is removed.
+  // A missing CRDT tag still owns index memberships until its reference is removed.
   case tracked.owner {
     PublicOwner -> actor_state
     RuntimeOwner(owner) ->
       ActorState(
         ..actor_state,
-        owner_refs: delete_index_ref(actor_state.owner_refs, owner, ref),
+        owner_refs: delete_index_ref(actor_state.owner_refs, owner, reference),
         runtime_key_refs: delete_index_ref(
           actor_state.runtime_key_refs,
           #(tracked.topic, tracked.key, tracked.session_id),
-          ref,
+          reference,
         ),
       )
   }
 }
 
-/// Which refs a track supersedes in its own turn.
+/// Which references a track supersedes in its own turn.
 type Supersede {
   /// The public synchronous `track`: supersede nothing. Callers of the
-  /// public API own their refs and remove them explicitly with `untrack`,
-  /// and several refs for one key (each with its own `phx_ref` meta) is a
+  /// public API own their references and remove them explicitly with `untrack`,
+  /// and several references for one key (each with its own `phx_ref` metadata) is a
   /// meaningful, supported shape there.
   SupersedeNothing
-  /// The public synchronous `update`: supersede exactly the ref supplied by
-  /// its owner, leaving every other public ref for the same key unchanged.
+  /// The public synchronous `update`: supersede exactly the reference supplied by
+  /// its owner, leaving every other public reference for the same key unchanged.
   SupersedePublicRef(String)
   /// The runtime's asynchronous track: supersede `explicit` (the previous
-  /// runtime ref, when the caller still knows it) and every other
-  /// runtime-owned ref this actor holds for the same `(session_id, topic, key)`.
+  /// runtime reference, when the caller still knows it) and every other
+  /// runtime-owned reference this actor holds for the same `(session_id, topic, key)`.
   ///
   /// The sweep is what keeps runtime-owned presence single-valued when the
-  /// caller has lost a ref — an operation it timed out on and gave up,
-  /// whose acknowledgement is still in flight. Public refs are deliberately
+  /// caller has lost a reference — an operation it timed out on and gave up,
+  /// whose acknowledgement is still in flight. Public references are deliberately
   /// excluded: exact tag removal keeps their independently owned entries
   /// safe from runtime replacement and compensation.
   SupersedeSameKey(explicit: Option(String), owner: process.Pid)
 }
 
-/// The refs a track must remove before joining: none for the public API,
-/// and for the runtime the explicit replacement plus every runtime-owned ref
+/// The references a track must remove before joining: none for the public API,
+/// and for the runtime the explicit replacement plus every runtime-owned reference
 /// still held for the same logical `(session_id, topic, key)`, deduplicated.
 fn superseded_refs(
   actor_state: ActorState,
@@ -2288,13 +2308,13 @@ fn superseded_refs(
 ) -> List(String) {
   case supersede {
     SupersedeNothing -> []
-    SupersedePublicRef(ref) -> [ref]
+    SupersedePublicRef(reference) -> [reference]
     SupersedeSameKey(explicit:, owner: _) -> {
       let same_key =
         dict.get(actor_state.runtime_key_refs, #(topic, key, session_id))
         |> result.unwrap(set.new())
       case explicit {
-        // An explicit ref the map no longer holds is kept in the list and
+        // An explicit reference the map no longer holds is kept in the list and
         // skipped by `remove_refs`; dropping it here would be equivalent.
         Some(old_ref) -> set.insert(same_key, old_ref) |> set.to_list
         None -> set.to_list(same_key)
@@ -2303,23 +2323,23 @@ fn superseded_refs(
   }
 }
 
-/// Track one key, superseding previous refs for it (see `Supersede`) in the
-/// same turn. Returns the new actor state, the generated ref, and the meta
-/// as stored (the caller's meta with `phx_ref` merged in). Returns an error
+/// Track one key, superseding previous references for it (see `Supersede`) in the
+/// same turn. Returns the new actor state, the generated reference, and the metadata
+/// as stored (the caller's metadata with `phx_ref` merged in). Returns an error
 /// if the CRDT does not expose the local clock that `state.join` must create.
 fn do_track(
   actor_state: ActorState,
   topic: String,
   key: String,
   session_id: String,
-  meta: json.Json,
+  metadata: json.Json,
   supersede: Supersede,
 ) -> Result(#(ActorState, String, json.Json), TrackMutationError) {
-  let ref = generate_ref()
-  let stored_meta = meta_with_phx_ref(meta, ref)
+  let reference = generate_ref()
+  let stored_metadata = meta_with_phx_ref(metadata, reference)
   // Superseding removes the old entries and adds the new one before
   // anything is published, so the topic's snapshot moves straight from the
-  // old meta to the new one — never through an intermediate state without
+  // old metadata to the new one — never through an intermediate state without
   // the key — and one `on_diff` carries the whole leave-plus-join
   // transition.
   let removed =
@@ -2328,7 +2348,13 @@ fn do_track(
       superseded_refs(actor_state, topic, key, session_id, supersede),
     )
   let new_crdt =
-    state.join(removed.actor_state.crdt, session_id, topic, key, stored_meta)
+    state.join(
+      removed.actor_state.crdt,
+      session_id,
+      topic,
+      key,
+      stored_metadata,
+    )
   let owner = case supersede {
     SupersedeNothing | SupersedePublicRef(_) -> PublicOwner
     SupersedeSameKey(owner:, ..) -> RuntimeOwner(owner)
@@ -2349,7 +2375,11 @@ fn do_track(
     Diff(
       joins: dict.from_list([
         #(topic, [
-          PresenceEntry(session_id: session_id, key: key, meta: stored_meta),
+          PresenceEntry(
+            session_id: session_id,
+            key: key,
+            metadata: stored_metadata,
+          ),
         ]),
       ]),
       leaves: removed.leaves,
@@ -2359,12 +2389,12 @@ fn do_track(
   let new_state =
     insert_ref(
       ActorState(..removed.actor_state, crdt: new_crdt),
-      ref,
+      reference,
       TrackedPresence(
         topic: topic,
         key: key,
         session_id: session_id,
-        meta: stored_meta,
+        metadata: stored_metadata,
         tag: state.Tag(replica: replica, clock: clock),
         owner: owner,
       ),
@@ -2378,23 +2408,23 @@ fn do_track(
     |> publication_result
     |> result.map_error(fn(error) { PublicationFailed(error) }),
   )
-  Ok(#(notify_observers(new_state, change), ref, stored_meta))
+  Ok(#(notify_observers(new_state, change), reference, stored_metadata))
 }
 
-/// Remove every named ref in one turn. Unknown or already-removed refs are
+/// Remove every named reference in one turn. Unknown or already-removed references are
 /// skipped; a batch that removes no live CRDT entry invokes no callback, but
-/// still prunes any dangling refs it named.
+/// still prunes any dangling references it named.
 fn do_untrack_refs(
   actor_state: ActorState,
-  refs: List(String),
+  references: List(String),
 ) -> Result(ActorState, ReadTableWriteError) {
-  let removed = remove_refs(actor_state, refs)
+  let removed = remove_refs(actor_state, references)
   use <- bool.guard(when: removed.topics == [], return: Ok(removed.actor_state))
   let change = Diff(joins: dict.new(), leaves: removed.leaves, scope: Cluster)
   maybe_invoke_on_diff(actor_state.config, change)
   internal.logger("beryl.presence")
   |> log.debug("Presence untracked", [
-    #("ref_count", int.to_string(list.length(refs))),
+    #("ref_count", int.to_string(list.length(references))),
     #("topics", string.join(dict.keys(removed.leaves), ",")),
   ])
   use _ <- result.try(
@@ -2493,8 +2523,8 @@ fn handle_sync_payload(
 /// receive updates. Reciprocal requests never trigger another request back.
 fn request_snapshot_back(
   actor_state: ActorState,
-  from: pubsub.PubSubFrom,
-) -> Result(ActorState, pubsub.PubSubError) {
+  from: pubsub.PubsubFrom,
+) -> Result(ActorState, pubsub.PubsubError) {
   case actor_state.pubsub, actor_state.sync, from {
     Some(pubsub_instance), Some(sync), pubsub.FromPid(owner) -> {
       use members <- result.try(pubsub.subscribers(pubsub_instance, sync_topic))
@@ -2516,7 +2546,7 @@ fn request_snapshot_back(
 }
 
 fn continue_pubsub(
-  outcome: Result(ActorState, pubsub.PubSubError),
+  outcome: Result(ActorState, pubsub.PubsubError),
   actor_state: ActorState,
   on_recovery: fn(ActorState) -> ActorState,
 ) -> actor.Next(ActorState, Message) {
@@ -2704,7 +2734,7 @@ fn register_observer(
   let entries =
     state.get_by_topic(actor_state.crdt, topic)
     |> list.map(fn(entry) {
-      PresenceEntry(session_id: entry.0, key: entry.1, meta: entry.2)
+      PresenceEntry(session_id: entry.0, key: entry.1, metadata: entry.2)
     })
   process.send(events, Delivery(0, Snapshot(entries)))
   let ids =

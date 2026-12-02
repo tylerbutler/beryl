@@ -38,8 +38,8 @@ pub type Transfer(key, value, data) {
 }
 
 /// Options used to create a table.
-pub opaque type Spec(heir_data) {
-  Spec(
+pub opaque type Builder(heir_data) {
+  Builder(
     name: String,
     table_type: TableType,
     access: Access,
@@ -82,12 +82,12 @@ pub type TransferDecodeError {
   InvalidHeirData(List(decode.DecodeError))
 }
 
-/// Create a table specification with protected access and no heir.
+/// Start a table builder with protected access and no heir.
 ///
 /// Tables are unnamed by default. Creation validates the label without
 /// converting it to an atom.
-pub fn spec(name: String, table_type: TableType) -> Spec(Nil) {
-  Spec(
+pub fn new(name: String, table_type: TableType) -> Builder(Nil) {
+  Builder(
     name: name,
     table_type: table_type,
     access: Protected,
@@ -99,54 +99,60 @@ pub fn spec(name: String, table_type: TableType) -> Spec(Nil) {
 }
 
 /// Set the table access level.
-pub fn with_access(spec: Spec(data), access: Access) -> Spec(data) {
-  Spec(..spec, access: access)
+pub fn with_access(builder: Builder(data), access: Access) -> Builder(data) {
+  Builder(..builder, access: access)
 }
 
 /// Register the table under its configured name.
 ///
 /// Creation converts the name to a permanent VM atom. Use a fixed, finite set
 /// of names; do not derive names from requests or job identifiers.
-pub fn with_named_table(spec: Spec(data)) -> Spec(data) {
-  Spec(..spec, named_table: True)
+pub fn with_named_table(builder: Builder(data)) -> Builder(data) {
+  Builder(..builder, named_table: True)
 }
 
 /// Enable or disable ETS read concurrency optimization.
-pub fn with_read_concurrency(spec: Spec(data), enabled: Bool) -> Spec(data) {
-  Spec(..spec, read_concurrency: enabled)
+pub fn with_read_concurrency(
+  builder: Builder(data),
+  enabled: Bool,
+) -> Builder(data) {
+  Builder(..builder, read_concurrency: enabled)
 }
 
 /// Enable or disable ETS write concurrency optimization.
-pub fn with_write_concurrency(spec: Spec(data), enabled: Bool) -> Spec(data) {
-  Spec(..spec, write_concurrency: enabled)
+pub fn with_write_concurrency(
+  builder: Builder(data),
+  enabled: Bool,
+) -> Builder(data) {
+  Builder(..builder, write_concurrency: enabled)
 }
 
 /// Configure a live local process as the table heir.
 pub fn with_heir(
-  spec: Spec(previous_data),
+  builder: Builder(previous_data),
   process: process.Pid,
   data: heir_data,
-) -> Spec(heir_data) {
-  Spec(
-    name: spec.name,
-    table_type: spec.table_type,
-    access: spec.access,
-    named_table: spec.named_table,
-    read_concurrency: spec.read_concurrency,
-    write_concurrency: spec.write_concurrency,
+) -> Builder(heir_data) {
+  Builder(
+    name: builder.name,
+    table_type: builder.table_type,
+    access: builder.access,
+    named_table: builder.named_table,
+    read_concurrency: builder.read_concurrency,
+    write_concurrency: builder.write_concurrency,
     heir: Heir(process:, data:),
   )
 }
 
 /// Remove the configured heir.
-pub fn without_heir(spec: Spec(previous_data)) -> Spec(Nil) {
-  Spec(
-    name: spec.name,
-    table_type: spec.table_type,
-    access: spec.access,
-    named_table: spec.named_table,
-    read_concurrency: spec.read_concurrency,
-    write_concurrency: spec.write_concurrency,
+pub fn without_heir(builder: Builder(previous_data)) -> Builder(Nil) {
+  Builder(
+    name: builder.name,
+    table_type: builder.table_type,
+    access: builder.access,
+    named_table: builder.named_table,
+    read_concurrency: builder.read_concurrency,
+    write_concurrency: builder.write_concurrency,
     heir: NoHeir,
   )
 }
@@ -159,15 +165,17 @@ pub fn without_heir(spec: Spec(previous_data)) -> Spec(Nil) {
 /// Unnamed tables use the fixed atom `beryl_heirloom` for native
 /// `ets:info(Table, name)` metadata, not the configured label. The returned
 /// handle identifies the table instance.
-pub fn create(spec: Spec(heir_data)) -> Result(Table(key, value), CreateError) {
+pub fn create(
+  builder: Builder(heir_data),
+) -> Result(Table(key, value), CreateError) {
   create_ffi(
-    spec.name,
-    spec.table_type,
-    spec.access,
-    spec.named_table,
-    spec.read_concurrency,
-    spec.write_concurrency,
-    spec.heir,
+    builder.name,
+    builder.table_type,
+    builder.access,
+    builder.named_table,
+    builder.read_concurrency,
+    builder.write_concurrency,
+    builder.heir,
   )
 }
 

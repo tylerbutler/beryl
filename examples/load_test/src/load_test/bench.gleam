@@ -18,7 +18,7 @@ pub fn callback_elapsed_us() -> Int {
   environment_integer("BENCH_CALLBACK_ELAPSED_US", 0)
 }
 
-/// `BERYL_API`: `raw` (default) runs the topics through `beryl.child_spec`;
+/// `BERYL_API`: `raw` (default) runs the topics through `beryl.supervised`;
 /// `channel` runs the same topics through `beryl/channel` handlers.
 pub fn use_channel_layer() -> Bool {
   envoy.get("BERYL_API") == Ok("channel")

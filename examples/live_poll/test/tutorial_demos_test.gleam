@@ -25,7 +25,7 @@ fn start_raw(
   update: fn(model, socket.Input(message)) -> socket.Next(model),
 ) -> beryl.Sockets {
   let assert Ok(#(sockets, specification)) =
-    beryl.child_spec(beryl.config(wire.phoenix_codec()), init:, update:)
+    beryl.supervised(beryl.config(wire.phoenix_codec()), init:, update:)
   let assert Ok(_) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(specification)
@@ -189,7 +189,7 @@ fn composition_system(
     Channels -> {
       let senders = process.new_subject()
       let assert Ok(#(sockets, specification)) =
-        channel.child_spec(
+        channel.supervised(
           beryl.config(wire.phoenix_codec()),
           handlers: composition.handlers(polls, process.send(senders, _)),
         )
@@ -284,7 +284,7 @@ pub fn live_poll_typed_channel_keeps_replies_and_outbound_recipients_test() -> N
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: channel_handler.handlers(polls, clock, 60_000),
     )
@@ -423,7 +423,7 @@ pub fn live_poll_room_name_rejection_parity_test() -> Nil {
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: channel_handler.handlers(polls, clock, 0),
     )
@@ -535,7 +535,7 @@ pub fn poll_worker_loss_then_last_member_leave_removes_room_test() -> Nil {
   let assert Ok(polls) = store.start()
   let workers = process.new_subject()
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       channel.handler("poll:*", fn(context) {
         let assert [room] = context.parameters
         store.join(polls, room)

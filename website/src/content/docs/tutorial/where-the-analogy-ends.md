@@ -98,7 +98,7 @@ The runtime limits callback crashes to the affected join, topic, or socket.
 
 ## A restart restores the service, not socket state
 
-`beryl.child_spec` and `channel.child_spec` return a child specification. You
+`beryl.supervised` and `channel.supervised` return a child specification. You
 put it in your application's supervisor. If the router dies, the supervisor
 restarts it under the same `beryl.Sockets` handle. When the router dies, all
 socket actors stop too. Connected clients see the connection close. They
@@ -126,7 +126,7 @@ The final checkpoint sets:
 
 ```gleam
 beryl.config(wire.phoenix_codec())
-|> beryl.with_heartbeat(timeout_ms: 45_000)
+|> beryl.with_heartbeat(timeout_milliseconds: 45_000)
 |> beryl.with_max_connections(500)
 |> beryl.with_max_connections_per_ip(20)
 |> beryl.with_max_inbound_frame_bytes(16_384)

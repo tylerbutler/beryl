@@ -67,19 +67,19 @@ callback. The layer routes each event to the channel that owns the topic:
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
-  channel.child_spec(
+  channel.supervised(
     beryl.config(wire.phoenix_codec()),
     handlers: [lobby.channel(), room.channel(), document.channel()],
   )
 ```
 
 **Raw dispatch** (`beryl`) is the core API. Pass one `init` and
-`update` pair to `beryl.child_spec`. Use this API for one topic family or for
+`update` pair to `beryl.supervised`. Use this API for one topic family or for
 full control of routing and effect order:
 
 ```gleam
 let assert Ok(#(sockets, child_specification)) =
-  beryl.child_spec(
+  beryl.supervised(
     beryl.config(wire.phoenix_codec()),
     init: init,
     update: update,

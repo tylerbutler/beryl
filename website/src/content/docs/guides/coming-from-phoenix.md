@@ -69,7 +69,7 @@ a Phoenix channel crash skips `terminate/2`. See
 | --- | --- | --- |
 | `socket "/socket", UserSocket` in the Endpoint | `beryl_ewe` or `beryl_mist` mounted on your HTTP server | same |
 | `UserSocket.connect(params, socket)` | transport `on_connect`; request data reaches `join` as `context.seed` | `init(info)`; request data is in `info.seed` |
-| `channel "room:*", RoomChannel` routing table | the handler list passed to `channel.child_spec` | topic pattern match in `update`, with `beryl/topic` helpers |
+| `channel "room:*", RoomChannel` routing table | the handler list passed to `channel.supervised` | topic pattern match in `update`, with `beryl/topic` helpers |
 | One channel process per joined topic | one socket actor per connection and one worker process per joined topic, each with its own private state | one socket actor and one `model` per connection, covering all its topics |
 | `socket.assigns` + `assign/3` | the channel's own `state` type, returned from each callback | your `model`, returned from each `update` |
 | `join/3` callback | the handler's `join` callback | `socket.Join(topic, payload, reference)` |
@@ -89,8 +89,8 @@ a Phoenix channel crash skips `terminate/2`. See
 | ending the whole socket | use raw dispatch | `socket.Stop(reason)` |
 | `MyAppWeb.Endpoint.broadcast/3` from anywhere | `beryl.broadcast(sockets, topic, event, payload)` | same |
 | `Phoenix.PubSub` | `beryl/pubsub`, also built on `pg` | same |
-| `Phoenix.Presence.track/3` / `untrack/3` | `channel.presence_track(key, meta)` / `channel.presence_untrack(key)` actions | `socket.PresenceTrack(topic, key, meta)` / `socket.PresenceUntrack(topic, key)` effects |
-| `Phoenix.Presence.update/4` | repeat `channel.presence_track(key, meta)`; for standalone refs, `presence.update(handle, ref, meta)` | repeat `socket.PresenceTrack(topic, key, meta)`; for standalone refs, `presence.update(handle, ref, meta)` |
+| `Phoenix.Presence.track/3` / `untrack/3` | `channel.presence_track(key, metadata)` / `channel.presence_untrack(key)` actions | `socket.PresenceTrack(topic, key, metadata)` / `socket.PresenceUntrack(topic, key)` effects |
+| `Phoenix.Presence.update/4` | repeat `channel.presence_track(key, metadata)`; for standalone references, `presence.update(handle, reference, metadata)` | repeat `socket.PresenceTrack(topic, key, metadata)`; for standalone references, `presence.update(handle, reference, metadata)` |
 | `push(socket, "presence_state", Presence.list(socket))` | `channel.push_presence("presence_state", presence_wire.encode_state)` | `socket.PushPresence(topic, "presence_state", presence_wire.encode_state)` |
 | `intercept` / `handle_out` | no equivalent; create payloads before `broadcast`, or use `push` for one socket | no equivalent; use the same approach |
 
@@ -342,8 +342,8 @@ replication.
 
 From a controller or background job, Phoenix uses
 `MyAppWeb.Endpoint.broadcast("room:lobby", "notice", %{})`. In beryl, call
-`beryl.broadcast` with the `Sockets` handle from `channel.child_spec` or
-`beryl.child_spec`:
+`beryl.broadcast` with the `Sockets` handle from `channel.supervised` or
+`beryl.supervised`:
 
 ```gleam
 beryl.broadcast(sockets, "room:lobby", "notice", json.object([]))
@@ -354,7 +354,7 @@ same way `Endpoint.broadcast` rides `Phoenix.PubSub`.
 
 This is also how a channel sends to **another** topic. Channel actions apply
 only to their own topic, and the `Sockets` handle becomes available after
-`child_spec` returns. An application that sends across topics can keep the
+`supervised` returns. An application that sends across topics can keep the
 handle in a small actor and call it from channel callbacks.
 That actor is the layer's `Endpoint.broadcast/3`; see
 [When to use raw dispatch or another process](/guides/channels/#when-to-use-raw-dispatch-or-another-process).

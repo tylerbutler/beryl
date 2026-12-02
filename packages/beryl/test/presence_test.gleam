@@ -332,7 +332,7 @@ pub fn indexed_public_update_and_batch_cleanup_preserve_other_sessions_test() ->
   presence.count(tracker, "room:a") |> should.equal(Ok(1))
   presence.list(tracker, "room:b") |> should.equal(Ok([]))
   presence.update(tracker, second, json.null())
-  |> should.equal(Error(presence.UnknownRef(second)))
+  |> should.equal(Error(presence.UnknownReference(second)))
   presence.untrack_all(tracker, "same") |> should.equal(Ok(Nil))
   process.receive(diffs, 0) |> should.equal(Error(Nil))
   presence.untrack(tracker, survivor) |> should.equal(Ok(Nil))
@@ -370,7 +370,7 @@ pub fn application_mutation_diffs_have_cluster_scope_test() -> Nil {
 }
 
 pub fn presence_start_test() -> Nil {
-  let #(tracker, spec) = presence.child_spec(test_config("node1"))
+  let #(tracker, spec) = presence.supervised(test_config("node1"))
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -379,7 +379,7 @@ pub fn presence_start_test() -> Nil {
 }
 
 pub fn presence_handle_and_reads_survive_supervised_restart_test() -> Nil {
-  let #(tracker, spec) = presence.child_spec(test_config("node1"))
+  let #(tracker, spec) = presence.supervised(test_config("node1"))
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(spec)
@@ -519,7 +519,7 @@ pub fn presence_untrack_same_tuple_ref_preserves_other_ref_test() -> Nil {
   let assert Ok(_) = presence.untrack(tracker, ref1)
 
   let assert [remaining] = presence_entries(tracker, "room:lobby")
-  let remaining_meta = json.to_string(remaining.meta)
+  let remaining_meta = json.to_string(remaining.metadata)
   remaining_meta |> string.contains(ref2) |> should.be_true
   remaining_meta |> string.contains(ref1) |> should.be_false
 
@@ -580,10 +580,10 @@ pub fn presence_update_replaces_one_ref_in_one_diff_test() -> Nil {
   process.receive(diff_subject, 0) |> should.be_error
   let assert [joined] = presence.diff_joins(diff, "room:lobby")
   let assert [left] = presence.diff_leaves(diff, "room:lobby")
-  json.to_string(joined.meta) |> string.contains("tablet") |> should.be_true
-  json.to_string(joined.meta) |> string.contains(new_ref) |> should.be_true
-  json.to_string(left.meta) |> string.contains("desktop") |> should.be_true
-  json.to_string(left.meta) |> string.contains(old_ref) |> should.be_true
+  json.to_string(joined.metadata) |> string.contains("tablet") |> should.be_true
+  json.to_string(joined.metadata) |> string.contains(new_ref) |> should.be_true
+  json.to_string(left.metadata) |> string.contains("desktop") |> should.be_true
+  json.to_string(left.metadata) |> string.contains(old_ref) |> should.be_true
 
   presence_count(tracker, "room:lobby") |> should.equal(2)
   let metas =
@@ -606,13 +606,13 @@ pub fn presence_update_unknown_or_stale_ref_is_error_test() -> Nil {
   let assert Ok(_) = process.receive(diff_subject, 1000)
 
   presence.update(tracker, "does-not-exist", json.null())
-  |> should.equal(Error(presence.UnknownRef("does-not-exist")))
+  |> should.equal(Error(presence.UnknownReference("does-not-exist")))
   process.receive(diff_subject, 0) |> should.be_error
 
   let assert Ok(new_ref) = presence.update(tracker, ref, json.null())
   let assert Ok(_) = process.receive(diff_subject, 1000)
   presence.update(tracker, ref, json.null())
-  |> should.equal(Error(presence.UnknownRef(ref)))
+  |> should.equal(Error(presence.UnknownReference(ref)))
   presence.untrack(tracker, new_ref)
   |> should.equal(Ok(Nil))
 }
@@ -655,7 +655,7 @@ pub fn public_mutations_preserve_runtime_owned_refs_test() -> Nil {
   list.length(entries) |> should.equal(2)
 
   presence.update(tracker, runtime_ref, json.null())
-  |> should.equal(Error(presence.UnknownRef(runtime_ref)))
+  |> should.equal(Error(presence.UnknownReference(runtime_ref)))
   presence_entries(tracker, "room:lobby") |> should.equal(entries)
 
   presence.untrack(tracker, runtime_ref) |> should.equal(Ok(Nil))
@@ -961,7 +961,7 @@ pub fn on_diff_callback_receives_local_track_diff_test() -> Nil {
   entry.session_id |> should.equal("socket-1")
   entry.key |> should.equal("user:1")
   // The tracked meta carries the original fields plus the injected phx_ref
-  let encoded_meta = json.to_string(entry.meta)
+  let encoded_meta = json.to_string(entry.metadata)
   encoded_meta
   |> string.contains("\"status\":\"online\"")
   |> should.be_true
@@ -999,7 +999,7 @@ pub fn on_diff_callback_receives_local_untrack_diff_test() -> Nil {
   entry.session_id |> should.equal("socket-1")
   entry.key |> should.equal("user:1")
   // The leave carries the same meta the track stored, including its phx_ref
-  let encoded_meta = json.to_string(entry.meta)
+  let encoded_meta = json.to_string(entry.metadata)
   encoded_meta
   |> string.contains("\"status\":\"online\"")
   |> should.be_true
@@ -1087,7 +1087,7 @@ pub fn diff_accessors_return_empty_lists_for_unmentioned_topics_test() -> Nil {
           presence.PresenceEntry(
             session_id: "socket-1",
             key: "user:1",
-            meta: json.null(),
+            metadata: json.null(),
           ),
         ]),
       ],
@@ -1180,7 +1180,7 @@ pub fn unavailable_presence_returns_a_typed_error_test() -> Nil {
   let config =
     presence.default_config("node1")
     |> presence.with_call_timeout(20)
-  let #(tracker, _spec) = presence.child_spec(config)
+  let #(tracker, _spec) = presence.supervised(config)
 
   presence.track(tracker, "room:lobby", "user:1", "socket-1", json.null())
   |> should.equal(

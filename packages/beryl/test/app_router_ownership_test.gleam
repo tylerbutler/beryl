@@ -121,7 +121,7 @@ fn with_presence_fixture(
     Some(handle) -> beryl.with_presence_handle(config, handle)
   }
   let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       config,
       init: fn(info) {
         process.send(started, Started(process.self(), info.self))
@@ -419,7 +419,7 @@ fn presence_refs(handle: presence.Presence) -> List(String) {
   list.map(entries, fn(entry) {
     let assert Ok(reference) =
       json.parse(
-        json.to_string(entry.meta),
+        json.to_string(entry.metadata),
         decode.at(["phx_ref"], decode.string),
       )
     reference
@@ -532,7 +532,7 @@ pub fn delayed_guardian_preserves_replacement_presence_test() -> Nil {
 pub fn router_death_reclaims_linked_topic_factory_and_worker_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(#(sockets, spec)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       channel_readme_example_test.room(),
     ])
   let assert Ok(root) =

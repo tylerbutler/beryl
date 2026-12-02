@@ -56,18 +56,18 @@ Distributed presence tracking with a CRDT
    presence.default_config("node1")
    |> presence.with_pubsub(replication)
    |> presence.with_broadcast_interval(1500)
- let #(presence_handle, presence_specification) = presence.child_spec(config)
+ let #(presence_handle, presence_specification) = presence.supervised(config)
  let assert Ok(_root) =
    static_supervisor.new(static_supervisor.OneForOne)
    |> static_supervisor.add(presence_specification)
    |> static_supervisor.start()
- let ref =
+ let reference =
    presence.track(
      presence_handle,
      "room:lobby",
      "user:1",
      "socket-1",
-     meta,
+     metadata,
    )
  let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
  ```
@@ -90,7 +90,6 @@ Distributed presence tracking with a CRDT
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
   <ul>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
 <li><a href="#api-function-count"><code>count</code></a></li>
 <li><a href="#api-function-default_config"><code>default_config</code></a></li>
 <li><a href="#api-function-diff"><code>diff</code></a></li>
@@ -101,6 +100,7 @@ Distributed presence tracking with a CRDT
 <li><a href="#api-function-get_by_key"><code>get_by_key</code></a></li>
 <li><a href="#api-function-list"><code>list</code></a></li>
 <li><a href="#api-function-queue_snapshot"><code>queue_snapshot</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
 <li><a href="#api-function-track"><code>track</code></a></li>
 <li><a href="#api-function-untrack"><code>untrack</code></a></li>
 <li><a href="#api-function-untrack_all"><code>untrack_all</code></a></li>
@@ -258,7 +258,7 @@ pub type PresenceEntry {
   PresenceEntry(
     session_id: String,
     key: String,
-    meta: json.Json
+    metadata: json.Json
   )
 }
 ```
@@ -305,7 +305,7 @@ The CRDT did not expose its local clock after joining. Nothing changed.
 
 ```gleam
 pub type PresenceUpdateError {
-  UnknownRef(ref: String)
+  UnknownReference(reference: String)
   RequestFailed(overload.CallError)
   UpdateInvalidCrdtState
 }
@@ -315,13 +315,13 @@ Errors from an update to a tracked presence.
 
 #### Constructors
 
-##### `UnknownRef`
+##### `UnknownReference`
 
 ```gleam
-UnknownRef(ref: String)
+UnknownReference(reference: String)
 ```
 
-The ref is unknown, already removed, or was not returned by `track`.
+The reference is unknown, already removed, or was not returned by `track`.
 
 ##### `RequestFailed`
 
@@ -337,23 +337,9 @@ Queue lookup or admission failed, the actor exited, or the request timed out.
 UpdateInvalidCrdtState
 ```
 
-The CRDT did not expose its local clock after joining. The old ref remains valid.
+The CRDT did not expose its local clock after joining. The old reference remains valid.
 
 ## Functions
-
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
-
-### `child_spec`
-
-```gleam
-pub fn child_spec(Config) -> #(Presence, supervision.ChildSpecification(process.Subject(Message)))
-```
-
-Build the supervised presence actor.
-
- Add the returned child specification to your application's supervisor.
- The returned handle is name-backed and works again after a supervised
- restart. A restart resets the in-memory presence entries and tracking refs.
 
 <div class="api-entry-anchor" id="api-function-count" aria-hidden="true"></div>
 
@@ -527,6 +513,20 @@ pub fn queue_snapshot(Presence) -> Result(overload.Occupancy, overload.Admission
 
 Read mutation and reserved-cleanup accounting without waiting for the actor.
 
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised(Config) -> #(Presence, supervision.ChildSpecification(process.Subject(Message)))
+```
+
+Build the supervised presence actor.
+
+ Add the returned child specification to your application's supervisor.
+ The returned handle is name-backed and works again after a supervised
+ restart. A restart resets the in-memory presence entries and tracking references.
+
 <div class="api-entry-anchor" id="api-function-track" aria-hidden="true"></div>
 
 ### `track`
@@ -546,10 +546,10 @@ Track a presence in a topic.
  `session_id` identifies the session, such as a socket, that owns this
  presence. `untrack_all` matches this value when the session disconnects.
 
- Returns a server-generated tracking ref. It is an opaque, unique handle for
- this presence. Pass it to `untrack` to remove this entry. The ref is not
+ Returns a server-generated tracking reference. It is an opaque, unique handle for
+ this presence. Pass it to `untrack` to remove this entry. The reference is not
  the session ID. The presence actor creates it, and it is meaningful only
- to that actor. The ref is also merged into object metas as `phx_ref` for
+ to that actor. The reference is also merged into object metas as `phx_ref` for
  Phoenix client compatibility.
 
  Returns `TrackRequestFailed` with `AdmissionRejected`, `OwnerUnavailable`,
@@ -571,10 +571,10 @@ pub fn untrack(
 ) -> Result(Nil, overload.CallError)
 ```
 
-Untrack a specific presence using the ref returned by `track`.
+Untrack a specific presence using the reference returned by `track`.
 
  Only entries created by public `track` or `update` can be removed here.
- An unknown, already-removed, or runtime-owned ref is a no-op that returns
+ An unknown, already-removed, or runtime-owned reference is a no-op that returns
  `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 
  Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
@@ -614,21 +614,21 @@ pub fn update(
 ) -> Result(String, PresenceUpdateError)
 ```
 
-Replace the meta of a presence created by `track`.
+Replace the metadata of a presence created by `track`.
 
- One diff contains the old ref's leave and the new ref's join. Subscribers
+ One diff contains the old reference's leave and the new reference's join. Subscribers
  do not observe an intermediate state without the presence key. Other
- tracked refs for the same key do not change.
+ tracked references for the same key do not change.
 
- Returns the replacement ref, which must be used for subsequent `update`
- or `untrack` calls. Returns `Error(UnknownRef(ref))` when `ref` is
+ Returns the replacement reference, which must be used for subsequent `update`
+ or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
  unknown, already removed, or belongs to the internal runtime.
 
  `RequestFailed` wraps `AdmissionRejected`, `OwnerUnavailable`, or
  `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
  `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
- entry and ref remain unchanged, and no diff is emitted.
+ entry and reference remain unchanged, and no diff is emitted.
 
 <div class="api-entry-anchor" id="api-function-with_broadcast_interval" aria-hidden="true"></div>
 
@@ -643,9 +643,9 @@ pub fn with_broadcast_interval(
 
 Set how often presence requests full snapshots from its PubSub peers.
 
- Requests run at startup and every `interval_ms` thereafter, including when
- no application state changes. Lost requests or replies are retried on later
- ticks. The default is 1500 ms; this is a repair cadence, not a convergence
+ Requests run at startup and every `interval_milliseconds` thereafter,
+ including when no application state changes. Lost requests or replies are
+ retried on later ticks. The default is 1500 ms; this is a repair cadence, not a convergence
  deadline. Delivery, membership propagation, and actor work can delay repair.
 
  A non-positive value disables periodic requests, not the initial request or
@@ -735,7 +735,7 @@ Set the callback for diffs from local changes, remote merges, or replica
 ```gleam
 pub fn with_pubsub(
   Config,
-  pubsub.PubSubConfig
+  pubsub.PubsubConfig
 ) -> Config
 ```
 
@@ -747,10 +747,10 @@ Enable PubSub replication for presence.
  The PubSub same-scope caller obligation also applies to presence; its
  envelope version is not runtime validation of arbitrary BEAM terms.
 
- Pass a `pubsub.PubSubConfig`, not a running PubSub handle. Presence starts
+ Pass a `pubsub.PubsubConfig`, not a running PubSub handle. Presence starts
  or attaches to this scope in each actor initializer and rejoins after a
  supervised restart, including after registry replacement. The original
- `Presence` handle works again; local entries and refs reset on restart.
+ `Presence` handle works again; local entries and references reset on restart.
  Application-held stale PubSub handles remain invalid.
 
  To migrate from the handle-based builder, pass the configuration previously

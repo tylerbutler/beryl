@@ -5,8 +5,8 @@
 //// wire codec, the frame builders, the frame decoder — and exactly **two**
 //// ways to build the system under test:
 ////
-////   * `beryl.child_spec` with a hand-written `update`, and
-////   * `channel.child_spec` with a handler table.
+////   * `beryl.supervised` with a hand-written `update`, and
+////   * `channel.supervised` with a handler table.
 ////
 //// Both implement the same application contract (see "The contract app"
 //// below), both are driven through `beryl/transport`, and both are
@@ -272,9 +272,9 @@ pub type System {
 /// The two systems every scenario is run against.
 pub fn variants() -> List(Variant) {
   [
-    Variant(name: "beryl.child_spec", start: fn(config) {
+    Variant(name: "beryl.supervised", start: fn(config) {
       let assert Ok(#(sockets, child_specification)) =
-        beryl.child_spec(
+        beryl.supervised(
           config,
           init: fn(_info: socket.ConnectInfo(Nil)) { #(Nil, []) },
           update: raw_update(),
@@ -287,9 +287,9 @@ pub fn variants() -> List(Variant) {
         as "the raw contract supervision tree starts"
       sockets
     }),
-    Variant(name: "channel.child_spec", start: fn(config) {
+    Variant(name: "channel.supervised", start: fn(config) {
       let assert Ok(#(sockets, child_specification)) =
-        channel.child_spec(config, handlers: handlers())
+        channel.supervised(config, handlers: handlers())
         as "the channel contract system builds"
       let assert Ok(_) =
         static_supervisor.new(static_supervisor.OneForOne)
@@ -440,7 +440,7 @@ pub fn fence(client: Client) -> Nil {
   send(client, heartbeat_frame(fence_ref))
   next(client)
   |> should.equal(Frame(
-    join_ref: None,
+    join_reference: None,
     ref: Some(fence_ref),
     topic: fixtures.heartbeat_topic,
     event: fixtures.reply_event,
@@ -469,7 +469,7 @@ pub fn close(client: Client) -> Nil {
 /// that two systems' observations compare structurally.
 pub type Frame {
   Frame(
-    join_ref: Option(String),
+    join_reference: Option(String),
     ref: Option(String),
     topic: String,
     event: String,
@@ -479,18 +479,28 @@ pub type Frame {
 
 /// A `phx_join` frame carrying `payload`.
 pub fn join_frame(
-  join_ref: String,
+  join_reference: String,
   ref: String,
   name: String,
   payload: json.Json,
 ) -> String {
-  encode_frame(Some(join_ref), Some(ref), name, fixtures.join_event, payload)
+  encode_frame(
+    Some(join_reference),
+    Some(ref),
+    name,
+    fixtures.join_event,
+    payload,
+  )
 }
 
 /// A `phx_leave` frame.
-pub fn leave_frame(join_ref: String, ref: String, name: String) -> String {
+pub fn leave_frame(
+  join_reference: String,
+  ref: String,
+  name: String,
+) -> String {
   encode_frame(
-    Some(join_ref),
+    Some(join_reference),
     Some(ref),
     name,
     fixtures.leave_event,
@@ -500,23 +510,23 @@ pub fn leave_frame(join_ref: String, ref: String, name: String) -> String {
 
 /// An application event frame that asks for a reply.
 pub fn event_frame(
-  join_ref: String,
+  join_reference: String,
   ref: String,
   name: String,
   event: String,
   payload: json.Json,
 ) -> String {
-  encode_frame(Some(join_ref), Some(ref), name, event, payload)
+  encode_frame(Some(join_reference), Some(ref), name, event, payload)
 }
 
 /// An application event frame with no reply ref.
 pub fn unrefed_event_frame(
-  join_ref: String,
+  join_reference: String,
   name: String,
   event: String,
   payload: json.Json,
 ) -> String {
-  encode_frame(Some(join_ref), None, name, event, payload)
+  encode_frame(Some(join_reference), None, name, event, payload)
 }
 
 /// A client heartbeat on the reserved `phoenix` topic.
@@ -533,7 +543,7 @@ pub fn heartbeat_frame(ref: String) -> String {
 /// A Phoenix V2 binary frame: `push` tag, then ref/topic/event lengths,
 /// then the bytes.
 pub fn binary_frame(
-  join_ref: String,
+  join_reference: String,
   ref: String,
   name: String,
   event: String,
@@ -541,11 +551,11 @@ pub fn binary_frame(
 ) -> BitArray {
   <<
     0,
-    bit_array.byte_size(<<join_ref:utf8>>),
+    bit_array.byte_size(<<join_reference:utf8>>),
     bit_array.byte_size(<<ref:utf8>>),
     bit_array.byte_size(<<name:utf8>>),
     bit_array.byte_size(<<event:utf8>>),
-    join_ref:utf8,
+    join_reference:utf8,
     ref:utf8,
     name:utf8,
     event:utf8,
@@ -554,7 +564,7 @@ pub fn binary_frame(
 }
 
 fn encode_frame(
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   name: String,
   event: String,
@@ -562,7 +572,7 @@ fn encode_frame(
 ) -> String {
   json.to_string(
     json.preprocessed_array([
-      optional_json(join_ref),
+      optional_json(join_reference),
       optional_json(ref),
       json.string(name),
       json.string(event),
@@ -580,14 +590,14 @@ fn optional_json(value: Option(String)) -> json.Json {
 
 fn decode_frame(raw: String) -> Frame {
   let decoder = {
-    use join_ref <- decode.subfield([0], decode.optional(decode.string))
+    use join_reference <- decode.subfield([0], decode.optional(decode.string))
     use ref <- decode.subfield([1], decode.optional(decode.string))
     use name <- decode.subfield([2], decode.string)
     use event <- decode.subfield([3], decode.string)
     use payload <- decode.subfield([4], decode.dynamic)
     let assert Ok(payload_json) = wire.dynamic_to_json(payload)
     decode.success(Frame(
-      join_ref: join_ref,
+      join_reference: join_reference,
       ref: ref,
       topic: name,
       event: event,

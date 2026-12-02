@@ -28,14 +28,14 @@ fn join_ok(
   frames: process.Subject(String),
   socket_id: String,
   topic_name: String,
-  join_ref: String,
+  join_reference: String,
 ) -> Nil {
   app_test_helper.join_ok(
     channels,
     frames,
     socket_id,
     topic_name,
-    join_ref,
+    join_reference,
     "r-join",
   )
   let assert Ok(Join(_, _, _)) = process.receive(events, 500)

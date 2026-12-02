@@ -54,7 +54,7 @@ beryl: type-safe real-time communication
      beryl.config(wire.phoenix_codec())
      |> beryl.with_pubsub(pubsub_handle)
    let assert Ok(#(sockets, child_specification)) =
-     beryl.child_spec(
+     beryl.supervised(
        config,
        init: fn(_info) { #(Nil, []) },
        update: fn(model, event) {
@@ -124,10 +124,10 @@ beryl: type-safe real-time communication
 <li><a href="#api-function-broadcast"><code>broadcast</code></a></li>
 <li><a href="#api-function-broadcast_from"><code>broadcast_from</code></a></li>
 <li><a href="#api-function-broadcast_presence_diff"><code>broadcast_presence_diff</code></a></li>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
 <li><a href="#api-function-config"><code>config</code></a></li>
 <li><a href="#api-function-logging_config"><code>logging_config</code></a></li>
 <li><a href="#api-function-stop"><code>stop</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
 <li><a href="#api-function-validate_config"><code>validate_config</code></a></li>
 <li><a href="#api-function-with_channel_rate"><code>with_channel_rate</code></a></li>
 <li><a href="#api-function-with_channel_rate_max_keys_per_socket"><code>with_channel_rate_max_keys_per_socket</code></a></li>
@@ -197,7 +197,7 @@ pub type ConfigError {
 
 Why an eagerly validated `Config` was rejected before any process started.
 
- `child_spec` validates the configuration before it allocates names or
+ `supervised` validates the configuration before it allocates names or
  starts the runtime. It returns an invalid configuration instead of
  crashing a supervised child during initialization.
 
@@ -209,8 +209,8 @@ Why an eagerly validated `Config` was rejected before any process started.
 HeartbeatTimeoutTooLow(minimum: Int)
 ```
 
-`heartbeat_timeout_ms` was below the minimum. The server derives its
- staleness check interval as `heartbeat_timeout_ms / 2` (integer
+The heartbeat timeout was below the minimum. The server derives its
+ staleness check interval as half the timeout (integer
  division). A timeout of 1 would round down to a check interval of 0 and
  disable heartbeat eviction. The wrapped `Int` is the
  smallest accepted timeout.
@@ -321,7 +321,7 @@ Logging configuration for beryl diagnostics.
 pub type LogLevel {
   DebugLevel
   InfoLevel
-  WarnLevel
+  WarningLevel
   ErrorLevel
 }
 ```
@@ -341,7 +341,7 @@ pub type Sockets
 
 A runtime system handle.
 
- `child_spec` returns this opaque handle with the supervised subtree. Pass
+ `supervised` returns this opaque handle with the supervised subtree. Pass
  it to broadcast, group, and transport functions. beryl hides its internals
  so they can change without breaking application code.
 
@@ -375,7 +375,7 @@ NotRunning
 ```
 
 The handle referred to a system that was not running: it was never
- started (for example, a `child_spec` handle whose supervisor was never
+ started (for example, a `supervised` handle whose supervisor was never
  added to a running tree) or it has already been stopped. `stop` is safe
  to call in these cases; it reports `NotRunning` rather than crashing.
 
@@ -485,51 +485,6 @@ Broadcast a Phoenix-compatible `presence_diff` event for a topic.
  Pass the original diff from `presence.with_on_diff`. Encoding or rebuilding
  the diff before an unconditional `broadcast` loses this routing metadata.
 
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
-
-### `child_spec`
-
-```gleam
-pub fn child_spec(
-  Config,
-  init: fn(socket.ConnectInfo(a)) -> #(b, List(socket.Effect)),
-  update: fn(b, socket.Input(a)) -> socket.Next(b)
-) -> Result(#(Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ConfigError)
-```
-
-Build the app-side dispatch supervision child specification.
-
- Add the returned specification to the application's supervision tree.
- This function validates the configuration before the application's
- supervisor starts. It returns an error instead of crashing a supervised
- child during initialization.
-
- The returned `Sockets` handle is name-backed and usable immediately, even
- before the supervision tree that owns the returned child specification is
- started. Before startup, during a runtime restart window, and after
- shutdown, sends return admission errors and connection admission fails.
-
- A successful call permanently allocates three Erlang registered-name
- atoms, or five when the connection limiter is enabled, before the
- supervisor starts. Dropping the specification does not reclaim them.
- Construct it once per long-lived system and reuse it across supervised
- restarts; restarting from the same specification allocates no new names.
- For config-only checks, use `validate_config`, which allocates no names.
-
- #### Example
-
- ```gleam
- let assert Ok(#(sockets, child_specification)) =
-   beryl.child_spec(beryl.config(wire.phoenix_codec()), init:, update:)
-
- let assert Ok(_root) =
-   static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(child_specification)
-   |> static_supervisor.start()
-
- // `sockets` is usable once the tree above is running.
- ```
-
 <div class="api-entry-anchor" id="api-function-config" aria-hidden="true"></div>
 
 ### `config`
@@ -589,6 +544,51 @@ Stop a beryl system.
  mailbox after `stop` returns. After a successful stop the handle should no
  longer be used.
 
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised(
+  Config,
+  init: fn(socket.ConnectInfo(a)) -> #(b, List(socket.Effect)),
+  update: fn(b, socket.Input(a)) -> socket.Next(b)
+) -> Result(#(Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ConfigError)
+```
+
+Build the app-side dispatch supervision child specification.
+
+ Add the returned specification to the application's supervision tree.
+ This function validates the configuration before the application's
+ supervisor starts. It returns an error instead of crashing a supervised
+ child during initialization.
+
+ The returned `Sockets` handle is name-backed and usable immediately, even
+ before the supervision tree that owns the returned child specification is
+ started. Before startup, during a runtime restart window, and after
+ shutdown, sends return admission errors and connection admission fails.
+
+ A successful call permanently allocates three Erlang registered-name
+ atoms, or five when the connection limiter is enabled, before the
+ supervisor starts. Dropping the specification does not reclaim them.
+ Construct it once per long-lived system and reuse it across supervised
+ restarts; restarting from the same specification allocates no new names.
+ For config-only checks, use `validate_config`, which allocates no names.
+
+ #### Example
+
+ ```gleam
+ let assert Ok(#(sockets, child_specification)) =
+   beryl.supervised(beryl.config(wire.phoenix_codec()), init:, update:)
+
+ let assert Ok(_root) =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(child_specification)
+   |> static_supervisor.start()
+
+ // `sockets` is usable once the tree above is running.
+ ```
+
 <div class="api-entry-anchor" id="api-function-validate_config" aria-hidden="true"></div>
 
 ### `validate_config`
@@ -600,7 +600,7 @@ pub fn validate_config(Config) -> Result(Nil, ConfigError)
 Validate a [`Config`](#config) without starting processes or allocating
  registered-name atoms.
 
- This checks that `heartbeat_timeout_ms` is at least 2, that every
+ This checks that the heartbeat timeout is at least 2, that every
  enabled rate limit is representable and has a non-negative burst, and
  that every per-topic rate-limit pattern is valid. A burst of 0 defaults
  to the per-second rate. Non-positive rates disable limiting and ignore
@@ -609,7 +609,7 @@ Validate a [`Config`](#config) without starting processes or allocating
  Concurrent connection ceilings must be non-negative; 0 means unlimited.
  The translated topic, event, channel, pending-operation, and heartbeat
  limits must also pass the portable protocol's validation. This does not
- validate a `channel.child_spec` handler table.
+ validate a `channel.supervised` handler table.
 
 <div class="api-entry-anchor" id="api-function-with_channel_rate" aria-hidden="true"></div>
 
@@ -747,13 +747,14 @@ Configure per-connection frame-rate limiting at the transport edge.
 ```gleam
 pub fn with_heartbeat(
   Config,
-  timeout_ms: Int
+  timeout_milliseconds: Int
 ) -> Config
 ```
 
 Configure the server-side heartbeat staleness window.
 
- The runtime evicts a socket that sends no heartbeat within `timeout_ms`.
+ The runtime evicts a socket that sends no heartbeat within
+ `timeout_milliseconds`.
  It checks at half this window, so values below 2 are rejected by
  `validate_config` with `HeartbeatTimeoutTooLow`. The default is 60000 ms.
 
@@ -1039,7 +1040,7 @@ Attach the presence actor used by socket presence effects and
 ```gleam
 pub fn with_pubsub(
   Config,
-  pubsub.PubSub(json.Json)
+  pubsub.Pubsub(json.Json)
 ) -> Config
 ```
 
@@ -1101,7 +1102,7 @@ pub fn with_topic_rate(
 ```
 
 Configure a per-topic-pattern message rate limit for an app-dispatch
- runtime built with `child_spec`.
+ runtime built with `supervised`.
 
  Patterns use the same syntax as topic routing (`"room:*"`,
  `"document:*:ops"`, `"*"`). The runtime checks limits in the order they

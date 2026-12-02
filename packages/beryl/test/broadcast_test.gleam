@@ -59,7 +59,7 @@ fn presence_diff() -> presence.Diff {
         presence.PresenceEntry(
           session_id: "socket-1",
           key: "user:1",
-          meta: json.object([#("status", json.string("online"))]),
+          metadata: json.object([#("status", json.string("online"))]),
         ),
       ]),
     ],

@@ -27,7 +27,7 @@ import gleam/otp/static_supervisor
 
 // Without PubSub (single-node only)
 let #(presence_handle, presence_specification) =
-  presence.child_spec(presence.default_config("node1"))
+  presence.supervised(presence.default_config("node1"))
 
 // With PubSub for cross-node replication
 let replication = pubsub.config_with_scope("my_app_presence")
@@ -35,7 +35,7 @@ let config =
   presence.default_config("node1")
   |> presence.with_pubsub(replication)
   |> presence.with_broadcast_interval(1500)
-let #(presence_handle, presence_specification) = presence.child_spec(config)
+let #(presence_handle, presence_specification) = presence.supervised(config)
 
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
@@ -50,7 +50,7 @@ Presence mutations wait up to 5 seconds for the actor by default. Use
 let config =
   presence.default_config("node1")
   |> presence.with_call_timeout(10_000)
-let #(presence_handle, presence_specification) = presence.child_spec(config)
+let #(presence_handle, presence_specification) = presence.supervised(config)
 let assert Ok(_root) =
   static_supervisor.new(static_supervisor.OneForOne)
   |> static_supervisor.add(presence_specification)
@@ -62,7 +62,7 @@ queue lookup or admission failures, `OwnerUnavailable` if the queue owner exits
 while the caller waits, or `RequestTimedOut` if no reply arrives in time.
 An actor that is already unavailable can cause `AdmissionRejected(Unavailable)`.
 `track` wraps call failures in `TrackRequestFailed`; `update` wraps them in
-`RequestFailed` and also reports `UnknownRef`. `untrack` and `untrack_all` return
+`RequestFailed` and also reports `UnknownReference`. `untrack` and `untrack_all` return
 call errors directly. A failed CRDT clock lookup returns
 `TrackInvalidCrdtState` or `UpdateInvalidCrdtState` without changing entries.
 A timeout cancels pending work, but a running mutation may still complete.
@@ -76,7 +76,7 @@ Track a user's presence when they join a channel:
 import gleam/json
 
 // Track a user in a topic
-let assert Ok(ref) = presence.track(
+let assert Ok(reference) = presence.track(
   presence_handle,
   "room:lobby",   // topic
   "user:alice",    // key (groups multiple connections)
@@ -96,32 +96,32 @@ connection and is usually the socket ID.
 Replace one presence entry's metadata without removing its key from the roster:
 
 ```gleam
-let assert Ok(new_ref) =
+let assert Ok(new_reference) =
   presence.update(
     presence_handle,
-    ref,
+    reference,
     json.object([#("status", json.string("away"))]),
   )
 ```
 
-`update` emits the old ref's leave and the new ref's join in one diff, while
-leaving other refs for the same key unchanged. Keep the returned ref for the
-next `update` or `untrack`; the previous ref becomes stale. An unknown, removed,
-or non-public ref returns `Error(presence.UnknownRef(ref))`.
+`update` emits the old reference's leave and the new reference's join in one diff, while
+leaving other references for the same key unchanged. Keep the returned reference for the
+next `update` or `untrack`; the previous reference becomes stale. An unknown, removed,
+or non-public reference returns `Error(presence.UnknownReference(reference))`.
 
 ## Remove presence entries
 
 ```gleam
-// Remove a specific presence, using the ref returned by `track`
-let assert Ok(Nil) = presence.untrack(presence_handle, new_ref)
+// Remove a specific presence, using the reference returned by `track`
+let assert Ok(Nil) = presence.untrack(presence_handle, new_reference)
 
 // Remove all presences for a session ID / socket (e.g., on disconnect)
 let assert Ok(Nil) = presence.untrack_all(presence_handle, socket_id)
 ```
 
 `untrack` removes only entries created by public `track` or `update`. Keep the
-latest returned ref to remove that entry. An unknown, removed, or runtime-owned
-ref returns `Ok(Nil)` without changing presence. A published `phx_ref` does not
+latest returned reference to remove that entry. An unknown, removed, or runtime-owned
+reference returns `Ok(Nil)` without changing presence. A published `phx_ref` does not
 permit public removal of a live socket's runtime-owned entry; use runtime
 presence effects instead.
 
@@ -134,12 +134,12 @@ string identifies the logical session, not a BEAM process.
 ```gleam
 // Get all presences in a topic
 let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
-// Returns: [PresenceEntry(session_id: "socket_1", key: "user:alice", meta: ...)]
+// Returns: [PresenceEntry(session_id: "socket_1", key: "user:alice", metadata: ...)]
 
 // Get presences for a specific key
 let assert Ok(alice_sessions) =
   presence.get_by_key(presence_handle, "room:lobby", "user:alice")
-// Returns: [#("socket_1", meta), #("socket_2", meta)]
+// Returns: [#("socket_1", metadata), #("socket_2", metadata)]
 
 // Count without materializing the entry list
 let assert Ok(online_count) = presence.count(presence_handle, "room:lobby")
@@ -165,7 +165,7 @@ state across nodes instead of moving the handle itself.
 
 The handle is backed by stable process and ETS names, so it reaches the
 replacement actor and read model after a supervised restart. Presence entries
-and tracking refs are in-memory state and reset on restart; connected clients
+and tracking references are in-memory state and reset on restart; connected clients
 must re-track their presence.
 
 Presence starts or attaches to its configured PubSub scope in each actor
@@ -175,7 +175,7 @@ application supervisor; re-track local entries after recovery. Application-held
 stale PubSub handles remain invalid.
 
 To migrate from the handle-based `presence.with_pubsub` builder, pass the
-`pubsub.PubSubConfig` previously given to `pubsub.start`, not its returned
+`pubsub.PubsubConfig` previously given to `pubsub.start`, not its returned
 handle. Presence owns its replication subscription. Callers do not need to
 name or annotate its internal payload type. Reserve a separate fixed scope
 for presence; do not share the JSON broadcast scope used by `beryl.with_pubsub`.
@@ -334,7 +334,7 @@ When you configure PubSub, the presence actor:
 3. Merges remote state with the AWORSet merge algorithm.
 4. Calls `on_diff` for changes from the merge.
 
-Requests exclude the actor itself and carry a unique reply ref. Periodic
+Requests exclude the actor itself and carry a unique reply reference. Periodic
 requests repair missed delivery and late joins without a new `track`. The
 interval is a repair cadence, not a maximum convergence time; membership and
 delivery must recover, and actors must finish processing their work.
@@ -386,7 +386,7 @@ pub fn room() -> channel.Handler {
     channel.accept(Nil)
     |> channel.with_presence(
       key: context.socket_id,
-      meta: json.object([#("status", json.string("online"))]),
+      metadata: json.object([#("status", json.string("online"))]),
     )
   })
 }
@@ -395,18 +395,18 @@ pub fn room() -> channel.Handler {
 The builder tracks this connection on the joined topic, then sends it a
 Phoenix-compatible `presence_state` snapshot. Use an authenticated user ID as
 the key to group that user's connections under one roster entry. Each
-connection has its own metadata and tracking ref.
+connection has its own metadata and tracking reference.
 
 ### Equivalent actions
 
-`channel.with_presence(key: key, meta: meta)` adds exactly these actions:
+`channel.with_presence(key: key, metadata: metadata)` adds exactly these actions:
 
 ```gleam
 import beryl/presence/wire as presence_wire
 
 channel.accept(state)
 |> channel.with_actions([
-  channel.presence_track(key, meta),
+  channel.presence_track(key, metadata),
   channel.push_presence("presence_state", presence_wire.encode_state),
 ])
 ```
@@ -530,7 +530,7 @@ calling the synchronous public mutation functions:
 socket.Join(topic, _payload, reference) ->
   socket.Next(model, [
     socket.AcceptJoin(reference, option.None),
-    socket.PresenceTrack(topic, model.user_id, meta),
+    socket.PresenceTrack(topic, model.user_id, metadata),
     socket.BroadcastPresence(topic, "presence_list", encode_presence),
   ])
 
@@ -556,14 +556,14 @@ With `beryl/channel`, use the corresponding
 `broadcast_presence` actions. They convert to the same effects, preserve the
 same order, and wait for asynchronous presence changes.
 
-The runtime owns refs created by `PresenceTrack` and automatically removes any
-remaining refs when the topic closes. Public synchronous `presence.track`
+The runtime owns references created by `PresenceTrack` and automatically removes any
+remaining references when the topic closes. Public synchronous `presence.track`
 calls remain available to application actors and code outside the socket runtime;
-their refs are independently addressable and are not part of runtime cleanup.
+their references are independently addressable and are not part of runtime cleanup.
 Repeating `PresenceTrack` for the same topic and key replaces the runtime-owned
 metadata atomically. Code outside the socket runtime should use
 `presence.update` with the
-ref returned by `presence.track`.
+reference returned by `presence.track`.
 
 ## Next steps
 

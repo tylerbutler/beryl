@@ -44,7 +44,7 @@ import gleam/option.{Some}
 pub fn main() -> Nil {
   let assert Ok(config) =
     protocol.config()
-    |> protocol.with_heartbeat_timeout(timeout_ms: 30_000)
+    |> protocol.with_heartbeat_timeout(timeout_milliseconds: 30_000)
   let assert Ok(state) = protocol.new(config, "connection-1", 0)
 
   // 1. The client asks to join "room:lobby".
@@ -52,8 +52,8 @@ pub fn main() -> Nil {
     protocol.Join(
       topic: "room:lobby",
       payload: dynamic.nil(),
-      join_ref: Some("1"),
-      ref: Some("1"),
+      join_reference: Some("1"),
+      reference: Some("1"),
     )
   let assert Ok(#(state, [protocol.DeliverJoin(operation:, ..), _deadline])) =
     protocol.step(state, protocol.Receive(join), 10)
@@ -87,7 +87,7 @@ the protocol in a Cloudflare Durable Object with the Phoenix JavaScript client.
 ## Write a host
 
 1. Make one state for each connection with `new`.
-2. For each event, call `step(state, input, now_ms)`.
+2. For each event, call `step(state, input, now_milliseconds)`.
 3. Keep the state that `step` returns. Run its actions in list order.
 4. When an action asks for a result, send the result back with `step`.
 
@@ -142,8 +142,8 @@ when the channel starts to close:
 - Give each connection a new epoch: a string of 1 to 256 bytes. Do not use the
   same epoch again, also not on reconnect. Do not use socket IDs or client
   references as epochs.
-- Give `now_ms` in milliseconds. Time must not go backward. A backward clock
-  can return `InvalidClock`.
+- Give the current time in `now_milliseconds`. Time must not go backward. A
+  backward clock can return `InvalidClock`.
 - Send operations back exactly as the actions gave them. Do not make them from
   wire references.
 - An operation that is no longer current is not an error. `step` accepts it and
@@ -177,12 +177,12 @@ you use them.
 Use `export` and `restore` to keep a connection across a host restart, for
 example when a Durable Object hibernates.
 
-`export(state, now_ms)` returns a JSON string of no more than 1 MiB. It does not
+`export(state, now_milliseconds)` returns a JSON string of no more than 1 MiB. It does not
 contain application payloads or callbacks. Save a trusted wall-clock time with
 it.
 
-`restore(snapshot, elapsed_ms, now_ms)` returns a state and actions. Set
-`elapsed_ms` to the wall-clock time since the export. Run the actions before
+`restore(snapshot, elapsed_milliseconds, now_milliseconds)` returns a state and actions. Set
+`elapsed_milliseconds` to the wall-clock time since the export. Run the actions before
 other inputs.
 
 - If the wall clock went backward or is not available, do not restore. Close

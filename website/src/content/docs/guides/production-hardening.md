@@ -278,7 +278,7 @@ for the full distribution security reference.
   over-rate traffic before routing. Applications that send one event to
   many subscribers may need several channel systems divided by topic so one
   router does not handle every subscriber.
-- The runtime always starts supervised (`child_spec` has no unsupervised
+- The runtime always starts supervised (`supervised` has no unsupervised
   mode); restarts are bounded at 3 per 5 seconds, after which the crash
   propagates through the application's supervision tree. See the
   [Supervision guide](/guides/supervision/).

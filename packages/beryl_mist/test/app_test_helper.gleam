@@ -8,7 +8,7 @@ pub fn start(
   init init: fn(socket.ConnectInfo(message)) -> #(model, List(socket.Effect)),
   update update: fn(model, socket.Input(message)) -> socket.Next(model),
 ) -> Result(beryl.Sockets, beryl.ConfigError) {
-  use #(sockets, specification) <- result.try(beryl.child_spec(
+  use #(sockets, specification) <- result.try(beryl.supervised(
     config,
     init:,
     update:,

@@ -3,15 +3,15 @@ title: Supervision
 description: Add beryl processes to an OTP supervisor and understand restart and shutdown behavior.
 ---
 
-beryl has no unsupervised mode. `beryl.child_spec` returns a stable `Sockets`
+beryl has no unsupervised mode. `beryl.supervised` returns a stable `Sockets`
 handle and a child specification. Add the specification to your application's
 OTP supervisor. The specification contains your `init` and `update` functions.
-`channel.child_spec` returns the same handle and specification shape. It first
+`channel.supervised` returns the same handle and specification shape. It first
 converts the handler table to a core `init` and `update` pair.
 
 ## Construct once and reuse
 
-A successful `beryl.child_spec` or `channel.child_spec` call allocates three
+A successful `beryl.supervised` or `channel.supervised` call allocates three
 Erlang atoms for registered names before the supervisor starts. Enabling the
 connection limiter adds two names: one for the limiter and one for its
 checkpoint manager. These atoms remain for the lifetime of the BEAM node,
@@ -25,7 +25,7 @@ as a repeated configuration check.
 
 For a core configuration check, call `beryl.validate_config(config)`. It
 allocates no registered-name atoms and starts no processes. It does not check
-channel handlers. `channel.child_spec` also checks handler pattern syntax and
+channel handlers. `channel.supervised` also checks handler pattern syntax and
 duplicate registrations before it checks the core configuration.
 
 ## Processes in the child specification
@@ -138,7 +138,7 @@ for the supported controls and the boundaries that remain unbounded.
 
 ## Supervise presence and groups
 
-`presence.child_spec` and `group.child_spec` return stable handles and child
+`presence.supervised` and `group.supervised` return stable handles and child
 specifications, as the socket runtime does. Add all three specifications to
 your application supervisor:
 
@@ -151,11 +151,11 @@ import gleam/otp/static_supervisor
 
 pub fn main() -> Nil {
   let #(presence_actor, presence_specification) =
-    presence.child_spec(presence.default_config("node1"))
-  let #(groups, groups_specification) = group.child_spec()
+    presence.supervised(presence.default_config("node1"))
+  let #(groups, groups_specification) = group.supervised()
 
   let assert Ok(#(channels, beryl_specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: init,
       update: update,
@@ -192,14 +192,14 @@ start the scope again and rejoin. Configure the runtime's PubSub handle with
 
 ## Startup errors
 
-`child_spec` validates its configuration before allocating the subtree:
+`supervised` validates its configuration before allocating the subtree:
 
 ```gleam
-case beryl.child_spec(config, init: init, update: update) {
+case beryl.supervised(config, init: init, update: update) {
   Ok(#(sockets, runtime_specification)) ->
     add_to_supervisor(sockets, runtime_specification)
   Error(beryl.HeartbeatTimeoutTooLow(_minimum)) ->
-    // heartbeat_timeout_ms below 2 would silently disable eviction
+    // a heartbeat timeout below 2 would silently disable eviction
     panic as "fix the heartbeat config"
   Error(beryl.NegativeConnectionLimit(_limit, _value)) ->
     panic as "use zero or a positive connection ceiling"

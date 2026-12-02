@@ -65,7 +65,7 @@ pub fn start_with_config(config: beryl.Config) -> System {
     ))
 
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       config,
       handlers: showcase.handlers(showcase.Dependencies(
         presence: presence_tracker,
@@ -158,10 +158,10 @@ pub fn leave(
   system: System,
   socket_id: String,
   topic: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
 ) -> Nil {
-  frame(system, socket_id, join_ref, ref, topic, "phx_leave", "{}")
+  frame(system, socket_id, join_reference, ref, topic, "phx_leave", "{}")
 }
 
 /// Send a client event that asks for a reply.
@@ -194,7 +194,7 @@ pub fn push_refless(
 fn frame(
   system: System,
   socket_id: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
   topic: String,
   event: String,
@@ -204,7 +204,7 @@ fn frame(
     system,
     socket_id,
     "[\""
-      <> join_ref
+      <> join_reference
       <> "\",\""
       <> ref
       <> "\",\""

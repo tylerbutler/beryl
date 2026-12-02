@@ -15,19 +15,19 @@ pub fn main() -> Nil {
 // ── Helper ──────────────────────────────────────────────────────────
 
 /// Create a unique PubSub scope per test to avoid cross-test interference
-fn test_pubsub(name: String) -> pubsub.PubSubConfig {
+fn test_pubsub(name: String) -> pubsub.PubsubConfig {
   pubsub.config_with_scope("test_presence_repl_" <> name)
 }
 
 fn sync_pubsub(
-  config: pubsub.PubSubConfig,
-) -> pubsub.PubSub(presence.SyncPayload) {
+  config: pubsub.PubsubConfig,
+) -> pubsub.Pubsub(presence.SyncPayload) {
   let assert Ok(instance) = pubsub.start(config)
   instance
 }
 
 fn test_config(
-  pubsub_instance: pubsub.PubSubConfig,
+  pubsub_instance: pubsub.PubsubConfig,
   replica: String,
   interval_ms: Int,
 ) -> presence.Config {

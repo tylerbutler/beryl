@@ -18,13 +18,13 @@ fn start_system(events: process.Subject(socket.Input(Nil))) -> beryl.Sockets {
 }
 
 fn event_frame(
-  join_ref: String,
+  join_reference: String,
   ref: String,
   topic_name: String,
   event_name: String,
 ) -> String {
   "[\""
-  <> join_ref
+  <> join_reference
   <> "\",\""
   <> ref
   <> "\",\""

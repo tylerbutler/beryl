@@ -9,7 +9,7 @@
 //// ## Example
 ////
 //// ```gleam
-//// let #(groups, groups_specification) = group.child_spec()
+//// let #(groups, groups_specification) = group.supervised()
 //// let assert Ok(_root) =
 ////   static_supervisor.new(static_supervisor.OneForOne)
 ////   |> static_supervisor.add(groups_specification)
@@ -115,8 +115,8 @@ pub fn default_config() -> Config {
 /// `list_groups`. These functions return `GroupCallFailed` if no reply arrives
 /// in time. The caller retains no monitor and receives no late reply.
 /// A timed-out mutation may still be applied.
-pub fn with_call_timeout(_config: Config, timeout_ms: Int) -> Config {
-  Config(call_timeout_ms: timeout_ms)
+pub fn with_call_timeout(_config: Config, timeout_milliseconds: Int) -> Config {
+  Config(call_timeout_ms: timeout_milliseconds)
 }
 
 /// Build the supervised groups actor with the default configuration.
@@ -125,15 +125,15 @@ pub fn with_call_timeout(_config: Config, timeout_ms: Int) -> Config {
 /// The returned handle is name-backed, so it reaches the replacement actor
 /// after a supervised restart. Group definitions are in-memory state and are
 /// reset by a restart.
-pub fn child_spec() -> #(
+pub fn supervised() -> #(
   Groups,
   supervision.ChildSpecification(Subject(Message)),
 ) {
-  child_spec_with_config(default_config())
+  supervised_with_config(default_config())
 }
 
 /// Build the supervised groups actor with a custom configuration.
-pub fn child_spec_with_config(
+pub fn supervised_with_config(
   config: Config,
 ) -> #(Groups, supervision.ChildSpecification(Subject(Message))) {
   let name = process.new_name("beryl_groups")

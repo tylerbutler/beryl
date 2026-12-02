@@ -21,7 +21,7 @@ import beryl_protocol as protocol
 
 let assert Ok(config) =
   protocol.config()
-  |> protocol.with_heartbeat_timeout(timeout_ms: 15_000)
+  |> protocol.with_heartbeat_timeout(timeout_milliseconds: 15_000)
 ```
 
 `with_max_topic_bytes`, `with_max_event_bytes`, `with_max_channels`, and

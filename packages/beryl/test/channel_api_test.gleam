@@ -65,7 +65,7 @@ fn describe(effect: socket.Effect) -> String {
     socket.ReplyError(payload: payload, ..) ->
       "reply_error/" <> json.to_string(payload)
     socket.DiscardReply(..) -> "discard_reply"
-    socket.PresenceTrack(key: key, meta: meta, ..) ->
+    socket.PresenceTrack(key: key, metadata: meta, ..) ->
       "presence_track/" <> key <> "/" <> json.to_string(meta)
     socket.PresenceUntrack(key: key, ..) -> "presence_untrack/" <> key
     socket.PushPresence(event: event, encode: encode, ..) ->
@@ -482,8 +482,8 @@ pub fn actions_cover_the_core_effect_capabilities_test() -> Nil {
   let reply =
     socket.make_reply_reference(
       topic: "room:lobby",
-      join_ref: option.Some("1"),
-      message_ref: option.Some("2"),
+      join_reference: option.Some("1"),
+      message_reference: option.Some("2"),
     )
 
   let built = [
@@ -526,8 +526,8 @@ pub fn optional_reply_with_a_ref_lowers_in_order_test() -> Nil {
   let reply =
     socket.make_reply_reference(
       topic: "room:lobby",
-      join_ref: option.Some("1"),
-      message_ref: option.Some("2"),
+      join_reference: option.Some("1"),
+      message_reference: option.Some("2"),
     )
 
   [

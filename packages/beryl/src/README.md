@@ -9,10 +9,10 @@ integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS owner
 ## Interface
 
 - `beryl.Config`, `LoggingConfig`, and `Sockets` are opaque. Construct them with
-  `config(codec)`, `logging_config`, and `child_spec`; `LogLevel` selects
+  `config(codec)`, `logging_config`, and `supervised`; `LogLevel` selects
   diagnostic severity (`beryl.gleam:Config`, `beryl.gleam:LoggingConfig`,
   `beryl.gleam:Sockets`, `beryl.gleam:config`, `beryl.gleam:logging_config`,
-  `beryl.gleam:child_spec`, `beryl.gleam:LogLevel`).
+  `beryl.gleam:supervised`, `beryl.gleam:LogLevel`).
 - Configuration builders cover router/socket/worker/effect queues, PubSub,
   presence, telemetry/logging, heartbeat, connection limits, frame/message/
   join/channel rates, topic rules, and frame/topic/event sizes
@@ -56,7 +56,7 @@ integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS owner
   Non-positive rates mean unlimited; the first matching topic rule wins
   (`beryl.gleam:config`, `beryl.gleam:validate_config`,
   `beryl.gleam:with_topic_rate`).
-- `child_spec` builds a specification; a supervisor starts it. Name-backed
+- `supervised` builds a specification; a supervisor starts it. Name-backed
   handles survive runtime restarts. The factory starts before the runtime,
   so shutdown drains the runtime first (`beryl.gleam:build_app_subtree`,
   `beryl.gleam:child_spec_supervisor`).
@@ -89,7 +89,7 @@ integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS owner
 - Building the child specification allocates names and may warn about disabled
   abuse controls. Starting it creates the supervised runtime, factory, and
   optional limiter. `stop` drains sockets and closes transports; it does not
-  stop the separately owned presence process (`beryl.gleam:child_spec`,
+  stop the separately owned presence process (`beryl.gleam:supervised`,
   `beryl.gleam:build_app_subtree`, `beryl.gleam:child_spec_supervisor`,
   `beryl.gleam:stop`).
 - Native calls send messages, monitor processes, update checkpoint
