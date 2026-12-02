@@ -45,7 +45,7 @@ pub type HostError {
 @external(javascript, "./portable_channels_ffi.mjs", "parse")
 fn parse_payload(value: String) -> Result(json.Json, Nil)
 
-/// Create one connection with host-issued identity and bounded protocol work.
+/// Create one connection with host-issued identity and protocol limits.
 pub fn new_connection(
   epoch: String,
   heartbeat_timeout_ms: Int,

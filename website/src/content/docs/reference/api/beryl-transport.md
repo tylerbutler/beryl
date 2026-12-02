@@ -212,7 +212,7 @@ Try to acquire a configured connection slot for a transport.
  This low-level function accepts the supplied key without validating it.
  Return `Error(Nil)` when the configured per-IP or
  per-system limit on this node is already reached, its per-IP rate is
- exhausted, or bounded pending admission fails. The pending queue includes
+ exhausted, or pending admission fails its limit. The pending queue includes
  reserved cancellation work; configure it with
  `beryl.with_connection_queue_limits`. The call waits at most 100 ms after
  publication. Full or oversized requests fail without entering the mailbox.
@@ -342,8 +342,7 @@ pub fn route_decoded_binary(
 Route a transport-decoded binary message while preserving its binary
  frame classification for runtime telemetry and rate accounting.
 
- This function supplements `route_decoded`. The text semantics of
- `route_decoded` remain unchanged for third-party transport compatibility.
+ Use `route_decoded` for messages decoded from text frames.
 
 <div class="api-entry-anchor" id="api-function-runtime_pid" aria-hidden="true"></div>
 
@@ -372,9 +371,10 @@ pub fn socket_disconnected(
 
 Announce that a socket's connection has closed.
 
- Previously admitted inbound work drains before `Closed`, including work
- waiting in the router. Existing limits, faults, timeouts, and shutdown still
- apply. This does not confirm delivery of replies to the closed connection.
+ Inbound work admitted before this call drains before `Closed`, including
+ work waiting in the router. Limits, faults, timeouts, and shutdown can still
+ interrupt the drain. This does not confirm delivery of replies to the closed
+ connection.
 
 <div class="api-entry-anchor" id="api-function-telemetry" aria-hidden="true"></div>
 
@@ -387,9 +387,9 @@ pub fn telemetry(
 ) -> Telemetry
 ```
 
-Create a telemetry context from the channels configuration.
+Create a telemetry context from the socket system's configuration.
 
- Third-party transports use `telemetry(channels, Custom)` with the public
+ Third-party transports use `telemetry(sockets, Custom)` with the public
  shared server pipeline. Enabled events use the fixed `custom` transport
  label. Disabled contexts still support shared setup and frame routing
  without emitting transport events.

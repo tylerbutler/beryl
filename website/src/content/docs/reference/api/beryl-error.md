@@ -98,7 +98,7 @@ Describe an actor-call failure, including its original exit reason.
 pub fn describe_operation_failure(OperationFailure) -> String
 ```
 
-Describe a native failure with bounded nesting and output length.
+Describe a native failure with limited nesting and output length.
 
 <div class="api-entry-anchor" id="api-function-describe_start_failure" aria-hidden="true"></div>
 
@@ -112,7 +112,7 @@ Return a human-readable description of a startup failure.
 
  Abnormal exits retain their underlying reason internally. Their description
  includes a depth- and length-limited rendering so large exit terms cannot
- produce unbounded diagnostic output.
+ produce diagnostic output of any size.
 
 <div class="api-entry-anchor" id="api-function-from_actor_start_error" aria-hidden="true"></div>
 

@@ -46,7 +46,7 @@ Distributed PubSub with Erlang `pg`
    pubsub.start(pubsub.config_with_scope("my_app_text"))
  ```
 
- These names are a bounded set of deployment constants, not names derived
+ These names are a fixed set of deployment constants, not names derived
  from requests or tenants. A type annotation on a handle does not register
  or validate a schema. Violating this contract can deliver a value of the
  wrong type or crash a subscriber. Only trusted BEAM peers may participate.
@@ -56,8 +56,8 @@ Distributed PubSub with Erlang `pg`
  Each node runs a shared beryl PubSub supervisor. Each scope has its own
  supervisor, membership registry, and `pg` process. The service outlives
  the process that calls `start`. A `pg` restart preserves the registry,
- which restores the topics of live local subscriber owners. Existing
- handles remain valid, and repeated joins still create one membership.
+ which restores the topics of live local subscriber owners. Handles stay
+ valid across the restart, and repeated joins still create one membership.
 
  Broadcasts are best-effort. During recovery, broadcasts and subscriber
  queries return `Error(ScopeRecovering)` until local replay restores the
@@ -151,13 +151,13 @@ A PubSub message delivered to subscribers.
 
  beryl sends broadcasts **raw between nodes** through `pg` as a five-element
  tuple. The PubSub scope atom comes first. The four message fields follow in
- order. This scope-tagged runtime shape is the frozen wire contract for each
+ order. This scope-tagged tuple format is the frozen wire contract for each
  `payload` type. The contract also applies to `PubsubFrom`.
 
  Payloads travel as native terms, not in a self-describing format such as
- JSON. A change to the *shape* of your `payload` type is therefore a wire
+ JSON. A change to the *structure* of your `payload` type is therefore a wire
  change. Add your own version, for example an explicit `v` field, if the
- shape must change during a rolling upgrade. Receive broadcasts with
+ structure must change during a rolling upgrade. Receive broadcasts with
  `selecting`. It adds the subscriber's raw mailbox messages to a typed
  `Selector` under the same-scope payload contract. It does not validate
  field types or payloads. Do not match the raw process message yourself.
@@ -350,10 +350,10 @@ Create a PubSub configuration with a custom scope name.
 
  The scope name is converted to an Erlang atom via `binary_to_atom`.
  Atoms are never garbage-collected, so the scope name must be a
- **static, bounded deployment or configuration value**. Never use raw
+ **static deployment or configuration value from a fixed set**. Never use raw
  user-derived, per-request, per-tenant, database-derived, or otherwise
- unbounded high-cardinality runtime input. A deployment-controlled value
- is acceptable only when validated or selected from a fixed bounded set.
+ high-cardinality runtime input. A deployment-controlled value
+ is acceptable only when validated or selected from a fixed set.
  A malicious or high-cardinality source can exhaust the BEAM atom table
  and crash the VM.
 
@@ -361,7 +361,7 @@ Create a PubSub configuration with a custom scope name.
  // Correct: static deployment constant
  pubsub.config_with_scope("my_app_pubsub")
 
- // Correct: deployment-controlled and selected from a fixed bounded set
+ // Correct: deployment-controlled and selected from a fixed set
  // pubsub.config_with_scope(config.pubsub_scope())
 
  // WRONG: never do this
@@ -387,7 +387,7 @@ Create a default PubSub configuration with scope `beryl_pubsub`.
 pub fn describe_error(PubsubError) -> String
 ```
 
-Describe an operation failure, preserving bounded underlying diagnostics.
+Describe an operation failure, preserving length-limited underlying diagnostics.
 
 <div class="api-entry-anchor" id="api-function-join" aria-hidden="true"></div>
 

@@ -215,22 +215,6 @@ The `showcase` example composes three topic families with `beryl/channel`.
 The `cursors` example stays on raw dispatch and matches its single
 `cursor:*` pattern directly with `beryl/topic`.
 
-### Migrating from `beryl/socket/router`
-
-There is no replacement router API. Let the compiler find every old import
-and choose one of the two models:
-
-- For one topic family, match `socket.Input` directly and use
-  `topic.matches` or `topic.extract_wildcards`.
-- For several topic families, replace each `Namespace` with a
-  `channel.Handler`, move its state into `channel.accept`, and start the table
-  with `channel.supervised`.
-
-Delete calls to `namespace`, `accept_only`, `unknown_topic`, and `route`; do
-not rebuild similar routing code. `gleam check` then points to the
-remaining `Match` and `Namespace` types that need direct topic values or
-`JoinContext.parameters`.
-
 ## Typed server-side messages
 
 `socket.ConnectInfo.self` gives each socket a typed `socket.Sender(msg)`. A
@@ -287,6 +271,6 @@ the final push before the topic's `Closed` input and terminal close frame.
 
 ## Next steps
 
-- [WebSocket Transport](/guides/websocket/): connect browsers and set `ConnectInfo.seed.metadata`
+- [WebSocket transport](/guides/websocket/): connect browsers and set `ConnectInfo.seed.metadata`
 - [Presence](/guides/presence/): keep synchronous presence work outside runtime actors
-- [Socket Processes & Restarts](/architecture/runtime/): socket behavior, effect order, and shutdown details
+- [Runtime](/architecture/runtime/): socket behavior, effect order, and shutdown details

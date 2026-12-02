@@ -16,7 +16,7 @@ pub type CallError {
 /// with `describe_operation_failure`; the original reason remains intact.
 pub type OperationFailure
 
-/// Describe a native failure with bounded nesting and output length.
+/// Describe a native failure with limited nesting and output length.
 @external(erlang, "beryl_error_ffi", "describe_operation_failure")
 pub fn describe_operation_failure(failure: OperationFailure) -> String
 
@@ -47,7 +47,7 @@ type StartFailureReason {
 ///
 /// Abnormal exits retain their underlying reason internally. Their description
 /// includes a depth- and length-limited rendering so large exit terms cannot
-/// produce unbounded diagnostic output.
+/// produce diagnostic output of any size.
 pub fn describe_start_failure(failure: StartFailure) -> String {
   case failure.reason {
     StartTimedOut -> "actor init timed out"

@@ -99,7 +99,7 @@ benchmark results; run `just bench-codec-deps` before retrying.
 | Text encode | `wire.encode`, `wire.push`, `wire.reply_json` | The same prebuilt payloads and inbound values |
 | Binary decode | `wire.decode_binary_message` | Client-push frames with 128 B, 4 KiB, and 64 KiB payloads |
 | Binary encode | `wire.binary_push`, `wire.binary_reply`, `wire.binary_broadcast` | The same prebuilt binary payloads |
-| Text rejection | `wire.decode_message/reject` | Malformed JSON, incorrect array shape, invalid topic type, and depth 65 |
+| Text rejection | `wire.decode_message/reject` | Malformed JSON, incorrect array structure, invalid topic type, and depth 65 |
 | Binary rejection | `wire.decode_binary_message/reject`, `wire.binary_push/reject` | Truncated metadata, unsupported kind, invalid UTF-8 topic, and a 256-byte topic |
 
 The text size cases contain an ASCII `body` field. `body_bytes` counts its

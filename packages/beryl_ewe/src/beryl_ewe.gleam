@@ -14,10 +14,8 @@
 //// the Ewe-specific glue: the WebSocket upgrade call, frame sending, and
 //// peer IP extraction.
 ////
-//// Origin policy migration: `beryl/transport/origin.SameOrigin` is now
-//// `SameAuthority`. Update explicit constructor references; calls to
-//// `server.default_config` need no change. The default still compares host
-//// and explicit port, ignores scheme, and admits requests without `Origin`.
+//// The default origin policy, `beryl/transport/origin.SameAuthority`,
+//// compares host and explicit port, ignores scheme, and admits requests without `Origin`.
 //// It does not normalize default ports or trust forwarded-host headers.
 //// Use `server.with_allowed_origins` for exact scheme/host/port matching;
 //// that policy rejects requests without `Origin`.
@@ -67,7 +65,7 @@ import gleam/result
 /// This is runtime-exit cancellation, not a general write deadline.
 pub fn upgrade(
   request: Request(Connection),
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   next: fn() -> Response(Body),
 ) -> Response(Body) {
@@ -85,10 +83,10 @@ pub fn upgrade(
     }
     False -> request
   }
-  let telemetry = transport.telemetry(channels, transport.Ewe)
+  let telemetry = transport.telemetry(sockets, transport.Ewe)
   server.upgrade(
     request: request,
-    sockets: channels,
+    sockets: sockets,
     config: config,
     telemetry: telemetry,
     request_ip: request_ip,
@@ -96,7 +94,7 @@ pub fn upgrade(
     accept: fn(metadata, connection_permit) {
       do_upgrade(
         request,
-        channels,
+        sockets,
         config,
         metadata,
         connection_permit,
@@ -139,7 +137,7 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
 /// |> ewe.start
 /// ```
 pub fn handler(
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   http_fallback: fn(Request(Connection)) -> Response(Body),
 ) -> fn(Request(Connection)) -> Response(Body) {
@@ -147,8 +145,7 @@ pub fn handler(
     case
       request.method == http.Connect || server.is_websocket_request(request)
     {
-      True ->
-        upgrade(request, channels, config, fn() { http_fallback(request) })
+      True -> upgrade(request, sockets, config, fn() { http_fallback(request) })
       False -> http_fallback(request)
     }
   }
@@ -157,7 +154,7 @@ pub fn handler(
 /// Perform the actual WebSocket upgrade
 fn do_upgrade(
   request: Request(Connection),
-  channels: Sockets,
+  sockets: Sockets,
   config: server.TransportConfig(Connection),
   connect_metadata: List(#(String, String)),
   connection_permit: transport.ConnectionPermit,
@@ -173,11 +170,11 @@ fn do_upgrade(
       // messages.
       let owner = process.self()
       case method {
-        http.Connect -> watch_runtime(channels, owner)
+        http.Connect -> watch_runtime(sockets, owner)
         _ -> Nil
       }
       server.init_connection(
-        sockets: channels,
+        sockets: sockets,
         seed: seed,
         connection_permit: connection_permit,
         base_selector: base_selector,
@@ -198,8 +195,8 @@ type LifecycleExit {
   ConnectionExited
 }
 
-fn watch_runtime(channels: Sockets, owner: process.Pid) -> Nil {
-  case transport.runtime_pid(channels) {
+fn watch_runtime(sockets: Sockets, owner: process.Pid) -> Nil {
+  case transport.runtime_pid(sockets) {
     Error(Nil) -> process.kill(owner)
     Ok(runtime) -> {
       // Ewe's pending-write receive cannot select the runtime's DOWN message.

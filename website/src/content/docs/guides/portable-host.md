@@ -1,5 +1,5 @@
 ---
-title: Portable channel hosts
+title: Host the channel protocol yourself
 description: Run the channel protocol on Erlang or JavaScript with host-owned I/O.
 ---
 
@@ -8,37 +8,12 @@ JavaScript. A host supplies decoded inputs and time, then executes the returned
 actions in order. The core does not read a clock, write a socket, authenticate
 a user, or run an application callback.
 
-The BEAM `beryl` package uses the same transitions while retaining its actors,
-supervision, queue budgets, PubSub, and presence. Mist and Ewe continue to use
-the public transport SPI.
-
-## Configure one limit
-
-Use a focused builder to change one setting and keep the other defaults:
-
-```gleam
-import beryl_protocol as protocol
-
-let assert Ok(config) =
-  protocol.config()
-  |> protocol.with_heartbeat_timeout(timeout_milliseconds: 15_000)
-```
-
-`with_max_topic_bytes`, `with_max_event_bytes`, `with_max_channels`, and
-`with_max_pending` follow the same pattern. Each builder preserves prior
-overrides and the topicless-event setting. Use `with_limits` to set all five
-limits together. Both forms return `Error(InvalidConfig(limit, value))` for an
-unsupported value, with a typed `ConfigLimit` that identifies the setting.
-
-## Framing
-
-The core works with normalized messages rather than bytes. The BEAM runtime
-keeps its existing pluggable codec API, including Phoenix text and binary
-support. The JavaScript example uses Roost for Phoenix framing.
-
-See the
+The `beryl` package runs on the same transitions, with its own actors,
+supervision, queue budgets, PubSub, and presence. Use `beryl_protocol`
+directly when you write your own host. The
 [Durable Object example](https://github.com/tylerbutler/beryl/tree/main/examples/portable_channels)
-for a host that uses the official Phoenix JavaScript client.
+is one: it runs one Durable Object per match, with a counter and a persistent
+roster, and works with the official Phoenix JavaScript client.
 
 ## Execute actions in order
 
@@ -54,8 +29,33 @@ need explicit host handling. Do not continue with a partially executed action
 list after an error.
 
 The portable pending-operation limit bounds the core's ledger. A host must
-also bound inbound frames, application queues, and retained bytes. The BEAM
-runtime retains its existing count and byte admission budgets.
+also bound inbound frames, application queues, and retained bytes. On the
+BEAM, beryl adds count and byte admission budgets; see
+[Handle overload](/guides/overload/).
+
+## Framing
+
+The core works with normalized messages rather than bytes. On the BEAM, beryl
+frames messages with its pluggable codec API, including Phoenix text and binary
+support. The JavaScript example uses Roost for Phoenix framing.
+
+## Configure limits
+
+Use a focused builder to change one setting and keep the other defaults:
+
+```gleam
+import beryl_protocol as protocol
+
+let assert Ok(config) =
+  protocol.config()
+  |> protocol.with_heartbeat_timeout(timeout_milliseconds: 15_000)
+```
+
+`with_max_topic_bytes`, `with_max_event_bytes`, `with_max_channels`, and
+`with_max_pending` follow the same pattern. Each builder keeps earlier
+overrides and the topicless-event setting. Use `with_limits` to set all five
+limits together. Both forms return `Error(InvalidConfig(limit, value))` for an
+unsupported value, with a typed `ConfigLimit` that identifies the setting.
 
 ## Reply capabilities
 
@@ -70,11 +70,12 @@ Return the separate `AdmissionKind` handle from `AdmitJoin` in
 `AdmissionFinished`. `DeliverMessage` supplies an optional `ReplyKind` handle
 for `Reply` or `Discard`. `CloseChannel` supplies a `CleanupKind` handle for
 `DrainFinished` and `CleanupFinished`. The compiler rejects a handle of the
-wrong kind; a stale handle of the correct kind remains a successful no-op.
+wrong kind; a stale handle of the correct kind is a successful no-op.
 
-The BEAM adapter preserves the existing opaque `JoinReference` and `ReplyReference` API.
-Applications return the exact handle they received. A stale completion must
-not consume a newer request, even if the client reuses its wire references.
+On the BEAM, applications see these handles as the opaque `JoinReference` and
+`ReplyReference` types. Applications return the exact handle they received. A
+stale completion must not consume a newer request, even if the client reuses
+its wire references.
 
 ## Deadlines and restoration
 
@@ -104,5 +105,5 @@ a lost reply or reconnect. Persist the mutation and its deduplication record
 in the same transaction. The core cannot provide exactly-once application
 execution or replace authorization and sequence checks.
 
-The example uses one Durable Object per match, with a counter and a persistent
-roster. It demonstrates hibernation, retries, and rejoin recovery.
+The Durable Object example demonstrates hibernation, retries, and rejoin
+recovery.

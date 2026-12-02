@@ -59,7 +59,7 @@ for (const demo of demos) {
 				await root.getByRole("radio", { name: "Raw dispatch", exact: true }).focus();
 				await page.keyboard.press("ArrowRight");
 				await expect(root.getByRole("radio", { name: "Channels", exact: true })).toBeChecked();
-				await expect(root.locator("[data-model]")).toContainText("Accepted instances");
+				await expect(root.locator("[data-model]")).toContainText("Accepted channels");
 				expect(await root.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 			}
 		});

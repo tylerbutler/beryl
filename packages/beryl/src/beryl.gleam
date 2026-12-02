@@ -119,7 +119,7 @@ import gleam/result
 
 /// Logging verbosity for beryl's internal loggers.
 ///
-/// The variants carry a `Level` suffix so `ErrorLevel` does not shadow the
+/// The variants have a `Level` suffix so `ErrorLevel` does not shadow the
 /// prelude's `Result` `Error` constructor when imported unqualified.
 pub type LogLevel {
   DebugLevel
@@ -143,12 +143,12 @@ pub type LogLevel {
 /// error. Diagnostic string fields are limited to 256 UTF-8 bytes, including
 /// a trailing `...` when truncated. Control characters become `?`.
 /// Explicitly enabled frame previews have their own grapheme-length limit.
-/// Callback crash descriptions retain their separate bounded crash format.
+/// Callback crash descriptions keep their separate length-limited format.
 pub opaque type LoggingConfig {
   LoggingConfig(
     /// Minimum level emitted by beryl's namespaced loggers.
     level: LogLevel,
-    /// Whether debug diagnostics may include bounded payload/frame previews.
+    /// Whether debug diagnostics may include length-limited payload/frame previews.
     include_payloads: Bool,
     /// Maximum number of grapheme clusters included in payload previews.
     payload_preview_bytes: Int,
@@ -240,7 +240,7 @@ pub opaque type Config {
 /// Build a logging configuration.
 ///
 /// Payloads are excluded by default to avoid accidental sensitive-data
-/// exposure. Use `with_payload_preview_graphemes` to adjust the bounded preview
+/// exposure. Use `with_payload_preview_graphemes` to adjust the preview
 /// size when payload previews are enabled.
 ///
 /// With `include_payloads: True`, debug text-frame decode failures include a
@@ -543,11 +543,8 @@ pub fn with_payload_preview_graphemes(
 }
 
 // nolint: unused_exports -- deprecated compatibility API; tested through its Erlang export
-/// Compatibility alias for `with_payload_preview_graphemes`.
-///
-/// Replace `with_payload_preview_bytes(bytes: n)` with
-/// `with_payload_preview_graphemes(graphemes: n)`. Despite its name, `bytes`
-/// counts grapheme clusters, not UTF-8 bytes. The preview behavior is unchanged.
+/// Alias for `with_payload_preview_graphemes`. Despite its name, `bytes`
+/// counts grapheme clusters, not UTF-8 bytes.
 @deprecated("Use with_payload_preview_graphemes(graphemes:) instead; the limit counts grapheme clusters, not bytes.")
 pub fn with_payload_preview_bytes(
   logging: LoggingConfig,
@@ -738,8 +735,8 @@ fn optional_limits(
 ///
 /// This edge bucket is independent of the runtime's message-rate bucket.
 @internal
-pub fn frame_limits(channels: Sockets) -> Option(rate_limit.RateLimitConfig) {
-  optional_limits(channels.config.frame_rate, channels.config.frame_burst)
+pub fn frame_limits(sockets: Sockets) -> Option(rate_limit.RateLimitConfig) {
+  optional_limits(sockets.config.frame_rate, sockets.config.frame_burst)
 }
 
 /// A runtime system handle.
@@ -812,32 +809,32 @@ pub type StatsError {
 
 /// The wire codec configured for this system.
 @internal
-pub fn configured_codec(channels: Sockets) -> codec.Codec {
-  channels.config.codec
+pub fn configured_codec(sockets: Sockets) -> codec.Codec {
+  sockets.config.codec
 }
 
 @internal
-pub fn channels_telemetry_enabled(channels: Sockets) -> Bool {
-  channels.config.telemetry
+pub fn channels_telemetry_enabled(sockets: Sockets) -> Bool {
+  sockets.config.telemetry
 }
 
 /// Whether upgrade admission requires a trustworthy client address.
 @internal
-pub fn client_ip_required(channels: Sockets) -> Bool {
-  channels.config.max_connections_per_ip > 0
-  || channels.config.connection_rate_per_ip > 0
+pub fn client_ip_required(sockets: Sockets) -> Bool {
+  sockets.config.max_connections_per_ip > 0
+  || sockets.config.connection_rate_per_ip > 0
 }
 
 @internal
 pub fn configured_connection_limiter(
-  channels: Sockets,
+  sockets: Sockets,
 ) -> Option(connection_limit.ConnectionLimiter) {
-  channels.connection_limiter
+  sockets.connection_limiter
 }
 
 @internal
-pub fn configured_max_inbound_frame_bytes(channels: Sockets) -> Int {
-  channels.config.max_inbound_frame_bytes
+pub fn configured_max_inbound_frame_bytes(sockets: Sockets) -> Int {
+  sockets.config.max_inbound_frame_bytes
 }
 
 /// Why an eagerly validated `Config` was rejected before any process started.
@@ -1540,18 +1537,18 @@ fn send_runtime(
 }
 
 @internal
-pub fn app_runtime_pid(channels: Sockets) -> Result(process.Pid, Nil) {
-  channels.app.runtime_owner()
+pub fn app_runtime_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
+  sockets.app.runtime_owner()
 }
 
 /// The pid of the app subtree's optional connection limiter, if running.
 @internal
-pub fn app_limiter_pid(channels: Sockets) -> Result(process.Pid, Nil) {
+pub fn app_limiter_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   use <- bool.guard(
-    when: !is_local(channels),
+    when: !is_local(sockets),
     return: internal.result_error(Nil),
   )
-  app_limiter_owner(channels.connection_limiter)
+  app_limiter_owner(sockets.connection_limiter)
 }
 
 /// Whether this socket system belongs to the calling BEAM node.
@@ -1562,8 +1559,8 @@ pub fn is_local(sockets: Sockets) -> Bool {
 
 /// The pid of the app subtree's socket factory supervisor, if running.
 @internal
-pub fn app_socket_factory_pid(channels: Sockets) -> Result(process.Pid, Nil) {
-  channels.app.socket_factory_owner()
+pub fn app_socket_factory_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
+  sockets.app.socket_factory_owner()
 }
 
 fn to_runtime_config(config: Config) -> runtime.Config {
@@ -1644,12 +1641,12 @@ pub fn app_dispatch(sockets: Sockets) -> AppHandle {
 /// )
 /// ```
 pub fn broadcast(
-  channels: Sockets,
+  sockets: Sockets,
   topic_name: String,
   event: String,
   payload: json.Json,
 ) -> Result(Nil, overload.AdmissionError) {
-  channels.app.broadcast(topic_name, event, payload, None)
+  sockets.app.broadcast(topic_name, event, payload, None)
 }
 
 /// Broadcast a Phoenix-compatible `presence_diff` event for a topic.
@@ -1672,16 +1669,15 @@ pub fn broadcast(
 /// Pass the original diff from `presence.with_on_diff`. Encoding or rebuilding
 /// the diff before an unconditional `broadcast` loses this routing metadata.
 pub fn broadcast_presence_diff(
-  channels: Sockets,
+  sockets: Sockets,
   topic_name: String,
   diff: Diff,
 ) -> Result(Nil, overload.AdmissionError) {
   let payload = presence_wire.encode_diff(diff, topic_name)
   case presence.diff_scope(diff) {
-    presence.Cluster ->
-      broadcast(channels, topic_name, "presence_diff", payload)
+    presence.Cluster -> broadcast(sockets, topic_name, "presence_diff", payload)
     presence.LocalNode ->
-      channels.app.broadcast_local(topic_name, "presence_diff", payload)
+      sockets.app.broadcast_local(topic_name, "presence_diff", payload)
   }
 }
 
@@ -1704,11 +1700,11 @@ pub fn broadcast_presence_diff(
 /// )
 /// ```
 pub fn broadcast_from(
-  channels: Sockets,
+  sockets: Sockets,
   except_socket_id: String,
   topic_name: String,
   event: String,
   payload: json.Json,
 ) -> Result(Nil, overload.AdmissionError) {
-  channels.app.broadcast(topic_name, event, payload, Some(except_socket_id))
+  sockets.app.broadcast(topic_name, event, payload, Some(except_socket_id))
 }

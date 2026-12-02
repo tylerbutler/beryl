@@ -24,7 +24,7 @@ The main difference is who routes topics.
 | serves several topic namespaces on one socket | [Channel layer](/guides/channels/) |
 | is a port of a Phoenix Channels design | [Channel layer](/guides/channels/) |
 | wants colocated per-topic callbacks and state | [Channel layer](/guides/channels/) |
-| consumes channels published by someone else | [Channel layer](/guides/channels/) |
+| adds channel handlers from another package | [Channel layer](/guides/channels/) |
 | serves exactly one topic family | [Raw dispatch](/guides/dispatch/) |
 | needs total control over routing and effect order | [Raw dispatch](/guides/dispatch/) |
 | wants one model that spans every topic on a socket | [Raw dispatch](/guides/dispatch/) |
@@ -33,7 +33,7 @@ The main difference is who routes topics.
 
 |  | Channel layer | Raw dispatch |
 |---|---|---|
-| Package | `beryl` | `beryl` |
+| Modules | `beryl/channel` | `beryl` and `beryl/socket` |
 | Entry point | `channel.supervised(config, handlers:)` | `beryl.supervised(config, init:, update:)` |
 | Routing | Handler table, first matching pattern wins | Your `update`, pattern matching on topics |
 | Per-topic state | One private value per joined topic, pruned on close | Your own model; you prune it in the `Closed` branch |
@@ -41,7 +41,7 @@ The main difference is who routes topics.
 | Side effects | Ordered `Action(Active)` lists scoped to the channel's topic | `socket.Effect` values naming any topic |
 | Cleanup | `on_terminate` per channel | `socket.Closed(topic, reason)` in your `update` |
 | Cross-topic effects | External `Sockets` APIs only | Direct, in any effect list |
-| Routing code as channels grow | Handler list stays the same shape | More topic families require more branches |
+| Routing code as channels grow | Each topic family adds one handler | More topic families require more branches |
 
 ## Use channel handlers for separate topic features
 
@@ -68,12 +68,13 @@ socket-level model and message type. This design lets each channel keep private
 state. Do not embed a channel system in a hand-written `update`. Different
 endpoints can use different APIs and share presence, PubSub, and group actors.
 
-A later migration changes routing code only. Both APIs use the same wire
-format, join rules, presence payloads, and client code.
+You can switch APIs later without changing clients. Switching rewrites the
+server handlers, but both APIs use the same wire format, join rules, and
+presence payloads.
 
 ## Next steps
 
-- [Channels](/guides/channels/) — the full channel-layer guide
-- [Raw Dispatch](/guides/dispatch/) — route socket events in one update function
-- [Build a live poll](/tutorial/): learn both APIs through one runnable app
+- [Channel handlers](/guides/channels/) — the full channel-layer guide
+- [Raw dispatch](/guides/dispatch/) — route socket events in one update function
+- [Build a live poll](/tutorial/) — learn both APIs through one runnable app
 - [Coming from Phoenix](/guides/coming-from-phoenix/) — the concept map for both

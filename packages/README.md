@@ -69,8 +69,8 @@ the root workspace controls release bundling and test tasks.
 Run commands from the repository root:
 
 - `just test` runs workspace tests, including beryl serial and distributed lanes.
-- `just test beryl`, `just test beryl_mist`, or `just test beryl_ewe` scopes the
-  package test recipe.
+- `just test beryl`, `just test beryl_heirloom`, `just test beryl_mist`, or
+  `just test beryl_ewe` scopes the package test recipe.
 - `just protocol-test` builds strictly and tests the protocol on Erlang and
   JavaScript.
 - `just beam-check` checks Erlang FFI through Dialyzer and Xref.

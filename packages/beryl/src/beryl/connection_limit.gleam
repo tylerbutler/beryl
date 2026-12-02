@@ -1016,7 +1016,7 @@ pub fn bind_optional(permit: Option(Permit)) -> Result(Nil, Nil) {
   bind_optional_with_cancel_hook(permit, fn() { Nil })
 }
 
-/// Test seam for interruption after failed-bind cancellation, before notification.
+/// Test hook for interruption after failed-bind cancellation, before notification.
 @internal
 pub fn bind_optional_with_cancel_hook(
   permit: Option(Permit),
@@ -1033,7 +1033,7 @@ fn pin_subject(
   subject: Subject(message),
 ) -> Result(#(Subject(message), Pid), Nil)
 
-/// Test seam for interruption after release cancellation, before notification.
+/// Test hook for interruption after release cancellation, before notification.
 @internal
 pub fn release_with_cancel_hook(
   permit: Permit,

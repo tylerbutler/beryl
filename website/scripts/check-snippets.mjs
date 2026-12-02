@@ -3,8 +3,8 @@
 // Sources: complete quick starts in the root README and core module docs, plus
 // the hand-written pages under website/src/content/docs (the
 // generated reference/api pages are skipped — they hold signature fragments,
-// not code) and the ```gleam blocks inside `///` doc comments in
-// packages/*/src.
+// not code), the ```gleam fences in each packages/*/README.md, and the
+// ```gleam blocks inside `///` doc comments in packages/*/src.
 //
 // Complete quick starts compile verbatim before the partial examples below.
 // Every partial snippet on one page shares that page's scope, the way a reader reads
@@ -97,17 +97,19 @@ async function packageDirectories() {
 	).filter((name) => name !== null);
 }
 
-// Returns [{ line, code }] for every ```gleam fence, where `line` is the
-// 1-based line of the fence itself in `text`.
-function fencedGleamBlocks(text) {
+// Returns [{ line, code }] for every ```gleam fence, including fences with a
+// title or other meta. `line` is the 1-based line of the fence itself in `text`.
+// Fences with `file=` meta are filled at build time from source that the Gleam
+// compiler already checks, so they are skipped.
+export function fencedGleamBlocks(text) {
 	const lines = text.split("\n");
 	const blocks = [];
 	let open = null;
 	for (const [index, line] of lines.entries()) {
 		if (open === null) {
-			if (/^\s*```gleam\s*$/.test(line)) {
+			if (/^\s*```gleam(\s+.*)?$/.test(line)) {
 				const previous = lines[index - 1] ?? "";
-				if (previous.includes(SKIP_MARKER)) {
+				if (previous.includes(SKIP_MARKER) || /\sfile="/.test(line)) {
 					open = { skip: true };
 					continue;
 				}
@@ -236,7 +238,21 @@ async function collectSources() {
 		if (blocks.length > 0) sources.push({ file, blocks });
 	}
 
-	const packageDirs = (await packageDirectories()).map((name) =>
+	const packageNames = (await packageDirectories()).sort();
+	for (const name of packageNames) {
+		const file = path.join(packagesRoot, name, "README.md");
+		let text;
+		try {
+			text = await readFile(file, "utf8");
+		} catch (error) {
+			if (error?.code === "ENOENT") continue;
+			throw error;
+		}
+		const blocks = fencedGleamBlocks(text);
+		if (blocks.length > 0) sources.push({ file, blocks });
+	}
+
+	const packageDirs = packageNames.map((name) =>
 		path.join(packagesRoot, name, "src"),
 	);
 	for (const dir of packageDirs) {

@@ -22,10 +22,14 @@ pub type VoteError {
   PollClosed
 }
 
+// #region close-result
+// `ClosedNow` means this call closed the poll, so only that caller broadcasts.
 pub type CloseResult {
   ClosedNow(Poll)
   AlreadyClosed(Poll)
 }
+
+// #endregion close-result
 
 pub type Command {
   GetState
@@ -51,6 +55,9 @@ pub fn room_name(topic: String) -> Result(String, Nil) {
   }
 }
 
+// #region command
+// The raw handler calls `command`, which turns any decoding failure into
+// `Unsupported`.
 pub fn command(event: String, payload: Dynamic) -> Command {
   decode_command(event, payload) |> result.unwrap(Unsupported)
 }
@@ -64,6 +71,7 @@ pub fn decode_command(
     "get_state" -> Ok(GetState)
     "close_poll" -> Ok(Close)
     "vote" -> {
+      // Read the payload's "option" field as a string.
       let option = {
         use value <- decode.field("option", decode.string)
         decode.success(value)
@@ -71,12 +79,15 @@ pub fn decode_command(
       case decode.run(payload, option) {
         Ok("gleam") -> Ok(Vote(Gleam))
         Ok("erlang") -> Ok(Vote(Erlang))
+        // A missing field or an unknown choice is an error, not a vote.
         Ok(_) | Error(_) -> Error(InvalidChoice)
       }
     }
     _ -> Error(UnknownEvent(event))
   }
 }
+
+// #endregion command
 
 pub fn vote(poll: Poll, choice: Choice) -> Result(Poll, VoteError) {
   case poll.status, choice {
@@ -86,12 +97,15 @@ pub fn vote(poll: Poll, choice: Choice) -> Result(Poll, VoteError) {
   }
 }
 
+// #region close
 pub fn close(poll: Poll) -> CloseResult {
   case poll.status {
     Open -> ClosedNow(Poll(..poll, status: Closed))
     Closed -> AlreadyClosed(poll)
   }
 }
+
+// #endregion close
 
 pub fn to_json(poll: Poll) -> json.Json {
   json.object([

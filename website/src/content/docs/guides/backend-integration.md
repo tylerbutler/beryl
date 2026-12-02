@@ -20,9 +20,11 @@ Browser ──WebSocket──► beryl ◄──HTTP POST /internal/publish─�
                          └── broadcasts to topic subscribers     └── owns auth + DB
 ```
 
-Either API can provide the `beryl.Sockets` handle.
-`beryl.supervised` and `channel.supervised` return the same handle type.
-`beryl.broadcast` works the same with both APIs.
+Your backend stays the source of truth for authentication and database
+writes. Trusted HTTP handlers, workers, and webhook consumers can publish
+updates. With PubSub, one `beryl.broadcast` reaches subscribers on every
+connected node. Either API can provide the `beryl.Sockets` handle:
+`beryl.supervised` and `channel.supervised` return the same type.
 
 ## Add a private publish endpoint
 
@@ -51,6 +53,10 @@ fn handler(
       }
     _, _ -> empty_response(404)
   }
+}
+
+fn empty_response(status: Int) -> Response(ewe.Body) {
+  response.new(status) |> response.set_body(ewe.Empty)
 }
 ```
 
@@ -127,16 +133,6 @@ fn authorized_internal(http_request: Request(body)) -> Bool {
 Keep this endpoint on a private network or behind a trusted proxy. Do not let
 browsers access it.
 
-## Send an empty response
-
-```gleam
-import gleam/http/response.{type Response}
-
-fn empty_response(status: Int) -> Response(ewe.Body) {
-  response.new(status) |> response.set_body(ewe.Empty)
-}
-```
-
 ## Send typed updates to one socket
 
 Use `beryl.broadcast` when the backend sends JSON payloads by topic.
@@ -153,12 +149,6 @@ handled. The producer must handle rejection when the target is closed,
 unavailable, or full, or when the message is too large. A channel sender
 belongs to one join and cannot deliver to a later join of the same topic.
 
-### Migrating from `beryl/bridge`
-
-`beryl/bridge` was removed before 1.0, including `Bridge`, `StartError`,
-`start`, `subject`, `pid`, and `stop`. beryl no longer starts a forwarding
-process for an external actor's subscription.
-
 Direct notification works when the producer accepts a typed sender or a
 callback that can map its event to your application message and return the
 notification result. Neither `socket.Sender` nor `channel.Sender` is a
@@ -171,11 +161,7 @@ forwarder must handle message conversion, admission errors, unsubscription,
 and cleanup when the socket or join ends. Direct notification does not supply
 that lifecycle policy.
 
-## Why publish from the backend
+## Next steps
 
-Your backend remains the source of truth for authentication and database
-writes. Trusted HTTP handlers, workers, and webhook consumers can publish
-updates. With PubSub, one `beryl.broadcast` reaches subscribers on every
-connected node.
-
-For connect-time verification of the tokens your backend issues, see [Authentication](/guides/authentication/).
+- [Authentication](/guides/authentication/): verify the tokens your backend issues when the socket connects
+- [PubSub](/guides/pubsub/#connect-beryl-to-pubsub): reach subscribers on every node with one `beryl.broadcast`

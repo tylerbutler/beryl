@@ -1,5 +1,5 @@
 ---
-title: Groups
+title: Broadcast to groups of topics
 description: Name sets of topics and send one event to every topic in a set.
 ---
 
@@ -49,7 +49,7 @@ take effect. `broadcast` first
 performs the same synchronous topic lookup, then sends each topic broadcast
 without waiting for delivery.
 
-## Creating and deleting groups
+## Create and delete groups
 
 ```gleam
 // Create a group
@@ -75,7 +75,7 @@ case group.delete(groups, "team:gone") {
 }
 ```
 
-## Adding and removing topics
+## Add and remove topics
 
 Topics are strings that match channel topics. Groups do not check whether a
 topic has subscribers. They store sets of strings.
@@ -120,7 +120,7 @@ A missing group returns
 ```gleam
 let assert Ok(Nil) = group.broadcast(
   groups,
-  channels,
+  sockets,
   "team:engineering",
   "deploy_started",
   json.object([#("env", json.string("production"))]),
@@ -175,7 +175,7 @@ let assert Ok(Nil) = group.add(groups, "team:eng", "room:backend")
 // Later: broadcast deployment notice to all engineering rooms
 let assert Ok(Nil) = group.broadcast(
   groups,
-  channels,
+  sockets,
   "team:eng",
   "deploy_complete",
   json.object([
@@ -201,4 +201,4 @@ reach the owning actor and return a call error. `broadcast` wraps that error in
 `GroupLookupFailed`. Group definitions and memberships are not
 replicated between nodes.
 
-See the [Supervision guide](/guides/supervision) for the overall startup pattern.
+See the [Supervision guide](/guides/supervision/) for the overall startup pattern.

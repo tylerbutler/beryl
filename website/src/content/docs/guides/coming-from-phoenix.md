@@ -55,13 +55,10 @@ define an order between different topics on one socket. The worker runs `join`
 during startup. The socket actor waits for it, as the Phoenix socket waits for
 `join/3`.
 
-beryl also catches callback panics. A `join` panic rejects that join. An
-`on_message` or `on_info` panic closes that topic and still runs
-`on_terminate`. An `on_terminate` panic discards that callback's actions. The
-runtime still completes the close. If a worker stops unexpectedly, the runtime
-closes its topic with `phx_error` and does not run `on_terminate`. Similarly,
-a Phoenix channel crash skips `terminate/2`. See
-[callback panics](/guides/channels/#when-callbacks-panic).
+beryl catches callback panics and closes only the affected join or topic. A
+worker that stops unexpectedly does not run `on_terminate`, just as a Phoenix
+channel crash skips `terminate/2`. See
+[When callbacks panic](/guides/channels/#when-callbacks-panic).
 
 ## Phoenix-to-beryl comparison
 
@@ -77,7 +74,7 @@ a Phoenix channel crash skips `terminate/2`. See
 | `{:error, %{reason: ...}}` | `channel.reject(reason)` | `socket.RejectJoin(reference, reason)` |
 | `handle_in/3` | `channel.on_message` | `socket.Message(topic, event, payload, reference)` |
 | `{:reply, {:ok, payload}, socket}` | `channel.reply_ok(message.reply, payload)` / `channel.reply_error(message.reply, payload)` action | `socket.ReplyOk(reference, payload)` / `socket.ReplyError(reference, payload)` |
-| `{:noreply, socket}` (no later reply) | `channel.next(state, [channel.discard_reply(message.reply)])` | `socket.DiscardReply(reference)` when a reply reference is present |
+| `{:noreply, socket}` (no later reply) | `channel.next(state, [channel.discard_reply(message.reply)])` | `socket.discard_reply(reference)` |
 | `socket_ref/1` + `Phoenix.Channel.reply/2` (reply later) | keep `Option(ReplyReference)` in the channel's state and call `reply_ok` from a later active callback | store the `ReplyReference` in your model, `socket.ReplyOk` from a later `update` turn |
 | `push(socket, event, payload)` | `channel.push(event, payload)` action | `socket.Push(topic, event, payload)` effect |
 | `broadcast!/3` | `channel.broadcast(event, payload)` action | `socket.Broadcast(topic, event, payload)` effect |
@@ -184,7 +181,7 @@ topic on every effect:
 ```gleam
 import beryl/socket
 import gleam/json
-import gleam/option.{None, Some}
+import gleam/option.{Some}
 
 pub type Message {
   Tick(Int)
@@ -216,14 +213,11 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
     socket.Message(topic, "typing", _payload, reference) ->
       socket.Next(model, [
         socket.BroadcastFrom(topic, "typing", json.object([])),
-        ..case reference {
-          Some(reference) -> [socket.DiscardReply(reference)]
-          None -> []
-        }
+        ..socket.discard_reply(reference)
       ])
 
-    socket.Message(_, _, _, Some(reference)) ->
-      socket.Next(model, [socket.DiscardReply(reference)])
+    socket.Message(_, _, _, reference) ->
+      socket.Next(model, socket.discard_reply(reference))
 
     socket.Info(Tick(at)) ->
       socket.Next(model, [
@@ -234,10 +228,7 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
         ),
       ])
 
-    socket.Join(..)
-    | socket.Message(_, _, _, None)
-    | socket.Binary(..)
-    | socket.Closed(..) ->
+    socket.Join(..) | socket.Binary(..) | socket.Closed(..) ->
       socket.Next(model, [])
   }
 }
@@ -335,7 +326,7 @@ type-check there. See
 [Handle channel termination](/guides/channels/#handle-channel-termination).
 
 The wire payloads (`presence_state`, `presence_diff`) match Phoenix Presence's
-shapes. See the [Presence guide](/guides/presence/) for setup and cross-node
+format. See the [Presence guide](/guides/presence/) for setup and cross-node
 replication.
 
 ## Broadcast from outside a socket
@@ -367,7 +358,7 @@ message arrives as a typed `on_info` call. With raw dispatch, keep the
 ## Next steps
 
 - [Channels](/guides/channels/): build handlers with private state and callbacks
-- [Raw Dispatch](/guides/dispatch/): route socket events and order effects
+- [Raw dispatch](/guides/dispatch/): route socket events and order effects
 - [Choose an API](/choosing-an-api/): compare channels and raw dispatch
 - [WebSocket transport](/guides/websocket/): connect beryl to Ewe or Mist
 - [Presence](/guides/presence/): track users and synchronize nodes

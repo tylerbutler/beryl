@@ -9,9 +9,9 @@ verifies it as typed **claims**, which are identity and authorization data. It
 stores the claims in the socket model. Then `update` uses them to authorize
 topic joins.
 
-For the mechanics of `with_on_connect` and rejection behavior, see the
-[WebSocket Transport guide](/guides/websocket#authenticate-before-the-upgrade). This page focuses
-on complete token verification.
+For the `with_on_connect` hook and the `ConnectSeed` it fills, see
+[Authenticate before the upgrade](/guides/websocket/#authenticate-before-the-upgrade).
+This page builds a complete token check on top of it.
 
 ## 1. Define the verified identity data
 
@@ -101,15 +101,10 @@ fn claims_metadata(claims: Claims) -> List(#(String, String)) {
 }
 ```
 
-Return `Error(server.ConnectRejected)` to send HTTP 403 before the upgrade.
-The app does not receive an unauthenticated connection.
-
-`Ok(metadata)` accepts the connection and hands that list to the app. This passes the verified identity from the transport to the application.
-Verify the token in `on_connect`, then use the claims metadata in `init` and
-`update`. `init` still receives the
-original request headers and query through `ConnectInfo.seed`, so do not assume
-the raw token was removed. Return `Ok([])` to accept a connection with no
-metadata.
+`Error(server.ConnectRejected)` sends HTTP 403 before the upgrade, so the app
+never receives an unauthenticated connection. `Ok(metadata)` accepts the
+connection and passes the verified claims to the app. `init` also receives
+the original request headers and query, including the raw token.
 
 ## 4. Build the socket model from verified data
 
@@ -155,9 +150,12 @@ fn decode_roles(metadata: List(#(String, String))) -> List(String) {
 
 Signature and expiry checks stay in `on_connect`, where they run once per
 socket. This `init` reads only verified metadata, so a wrong or expired token
-cannot produce an authenticated model. The `Anonymous` branch covers a socket that connected without `on_connect`
-configured. With the configuration above, the branch is unreachable and
-rejects every join.
+cannot produce an authenticated model.
+
+With the configuration above, every accepted connection has verified
+metadata, so `init` never builds `Anonymous`. The branch keeps the app
+fail-closed if `on_connect` is ever removed: `update` rejects every join from
+an `Anonymous` socket.
 
 The seed's `headers` and `query` remain available to `init`, for request data
 that authentication does not produce, such as a locale, client version, or room
@@ -184,11 +182,13 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
   }
 }
 
-/// Example policy: "room:<user_id>:*" is private to that user.
+/// Example policy: "lobby" is open to any signed-in user, "room:<user_id>:*"
+/// is private to that user, and every other topic is denied.
 fn authorized_for_topic(claims: Claims, topic: String) -> Bool {
   case string.split(topic, ":") {
+    ["lobby"] -> True
     ["room", owner, ..] -> owner == claims.user_id || has_role(claims, "admin")
-    _ -> True
+    _ -> False
   }
 }
 
@@ -212,7 +212,7 @@ authorization and store the typed claims with `channel.accept`.
 
 Put signature and expiry checks in `with_on_connect`. In each join callback,
 only read the metadata and apply authorization rules.
-See [Use the typed sender](/guides/channels/#read-joincontext-and-use-its-typed-sender).
+See [Read `JoinContext`](/guides/channels/#read-joincontext-and-use-its-typed-sender).
 
 ## Authentication rules
 
@@ -223,6 +223,6 @@ See [Use the typed sender](/guides/channels/#read-joincontext-and-use-its-typed-
   instead of a token, keep the default same-authority policy or configure an
   explicit `with_allowed_origins` list to prevent Cross-Site WebSocket
   Hijacking. See
-  [Block Cross-Site WebSocket Hijacking](/guides/websocket#block-cross-site-websocket-hijacking-cswsh).
+  [Block cross-site WebSocket hijacking](/guides/websocket/#block-cross-site-websocket-hijacking-cswsh).
 - **Rejection response.** For the client-visible error when a join or connection is
-  refused, see [Reject a connection during authentication](/guides/error-handling#reject-a-connection-during-authentication).
+  refused, see [Reject a connection during authentication](/guides/error-handling/#reject-a-connection-during-authentication).

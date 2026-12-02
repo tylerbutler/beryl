@@ -928,7 +928,7 @@ fn http2_send_close(client: tcp_socket.Socket, stream: Int) -> Nil {
   |> should.equal(Ok(Nil))
 }
 
-// A timeout is success only for this bounded post-reset observation, never
+// A timeout is success only for this time-limited post-reset observation, never
 // for detecting cancellation. Reject DATA (including old stream 5), resets,
 // GOAWAY, or anything other than known connection-maintenance frames.
 fn http2_no_late_data(

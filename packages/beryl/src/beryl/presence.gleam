@@ -834,10 +834,7 @@ pub fn with_local_clock_lookup(
 /// or attaches to this scope in each actor initializer and rejoins after a
 /// supervised restart, including after registry replacement. The original
 /// `Presence` handle works again; local entries and references reset on restart.
-/// Application-held stale PubSub handles remain invalid.
-///
-/// To migrate from the handle-based builder, pass the configuration previously
-/// supplied to `pubsub.start` directly to `with_pubsub`. No application type
+/// Application-held stale PubSub handles remain invalid. No application type
 /// annotation for the internal replication payload is needed.
 ///
 /// Remote visibility follows monitored actor ownership and the local `pg`
@@ -933,7 +930,7 @@ pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
 /// `list`/`get_by_key`/`count` calls from other processes do not use the
 /// mailbox and are not delayed. A socket with an active presence effect waits
 /// for the callback. Callers of synchronous mutations also wait for their
-/// replies. Enqueue a small message to a bounded application-owned worker and
+/// replies. Enqueue a small message to an application-owned worker with a queue limit and
 /// return. Do not make network calls or synchronously mutate the same presence
 /// actor from this callback.
 ///
@@ -2279,7 +2276,7 @@ type Supersede {
   /// The public synchronous `track`: supersede nothing. Callers of the
   /// public API own their references and remove them explicitly with `untrack`,
   /// and several references for one key (each with its own `phx_ref` metadata) is a
-  /// meaningful, supported shape there.
+  /// meaningful, supported case there.
   SupersedeNothing
   /// The public synchronous `update`: supersede exactly the reference supplied by
   /// its owner, leaving every other public reference for the same key unchanged.

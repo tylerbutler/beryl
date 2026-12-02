@@ -90,7 +90,7 @@ No test needs a Cloudflare account.
 
 ## Subdirectories and boundaries
 
-- [Protocol bridge](./src/README.md): bounded Gleam transitions, host actions,
+- [Protocol bridge](./src/README.md): Gleam protocol transitions, host actions,
   JSON FFI, and the Roost framing adapter.
 
 ## Interface

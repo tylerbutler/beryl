@@ -5,6 +5,12 @@ description: Move from one socket-wide update function to channel handlers that 
 
 import TopicCompositionDemo from '../../../components/TopicCompositionDemo.astro';
 
+The poll works the same in this chapter as in chapter 3. What changes is the
+code. This chapter rewrites the poll with `beryl/channel` and adds a second
+topic called `guide`. The guide channel sends each browser one tip when it
+joins. It has no other job. It exists to show two handlers with different
+state and message types side by side.
+
 In Elm and Lustre, a parent component owns its children. The parent model
 stores each child model. The parent message type has one variant for each child
 message type. The parent update function looks at the message and sends it to
@@ -33,27 +39,10 @@ work. It also works well when one effect list must coordinate several topics.
 
 The live-poll example already shows the start of this cost:
 
-```gleam
-import gleam/erlang/reference.{type Reference} as erlang_reference
-
-pub type Stage {
-  ReadOnly
-  Voting
-  Timed
-}
-
-pub type Message {
-  ClosePoll(topic: String, generation: Reference)
-}
-
-pub type Model {
-  Model(sender: socket.Sender(Message), topics: Set(String))
-}
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#message,model"
 ```
 
-This excerpt comes from
-[`raw.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/raw.gleam).
-Add a second, unrelated `guide` topic and three things grow. `Message` gets
+Add the `guide` topic and three things grow. `Message` gets
 more variants. `Model` gets more fields. The update function gets more
 branches.
 
@@ -77,33 +66,22 @@ starts at zero.
 
 ## Channel handlers route topics for you
 
-For apps with many topic families, or apps shaped like Phoenix Channels, use
+For apps with many topic families, or apps structured like Phoenix Channels, use
 `beryl/channel`. Step 4 of the example starts it like this:
 
-```gleam
-let assert Ok(#(sockets, child_specification)) =
-  channel.supervised(
-    beryl.config(wire.phoenix_codec()),
-    handlers: channel_handler.handlers(polls, clock, 60_000),
-  )
+```gleam file="examples/live_poll/src/live_poll/step_04.gleam#child-spec"
 ```
 
-This excerpt comes from
-[`step_04.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/step_04.gleam).
 `channel.supervised` takes the same `beryl.Config` as `beryl.supervised`. It
 returns the same two values: a `beryl.Sockets` handle and a child specification
 for your supervisor.
 
+The channel version has no stage. Its poll handler always schedules the timer
+and accepts `close_poll`, like the `Timed` stage from chapter 3.
+
 You give it a list of handlers. The example has two:
 
-```gleam
-pub fn handlers(
-  polls: store.Store,
-  clock: timer.Timer,
-  duration_ms: Int,
-) -> List(channel.Handler) {
-  [poll_channel(polls, clock, duration_ms), guide_channel()]
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#handlers"
 ```
 
 One handler owns the `poll:*` topics. The other owns `guide`. Each one uses a
@@ -114,68 +92,13 @@ different state type and a different info type. Both still fit in one
 
 A handler has two parts: a topic pattern and a join function. When a client
 joins a topic that matches the pattern, beryl calls the join function with a
-`channel.JoinContext`. The join function returns the new channel.
+`channel.JoinContext`. The join function returns the new channel. Each
+accepted channel runs in its own worker process, which holds its state and
+runs its callbacks.
 
-```gleam
-pub type PollInfo {
-  ClosePoll
-}
-
-fn poll_channel(
-  polls: store.Store,
-  clock: timer.Timer,
-  duration_ms: Int,
-) -> channel.Handler {
-  channel.handler("poll:*", fn(context) {
-    case poll.room_name(context.topic) {
-      Error(Nil) ->
-        channel.reject(json.object([#("reason", json.string("unknown_topic"))]))
-      Ok(room) -> {
-        // The store monitors this worker; cleanup also happens if it is killed.
-        let generation = store.join(polls, room)
-        timer.after(clock, duration_ms, fn() {
-          case channel.notify(context.self, ClosePoll) {
-            Ok(Nil) -> Nil
-            Error(error) ->
-              io.println_error(
-                "[live_poll] timer notification rejected: "
-                <> overload.describe(error),
-              )
-          }
-        })
-
-        channel.accept(room)
-        |> channel.on_decoded_message(
-          decode: poll.decode_command,
-          handle: fn(room, command, reply) {
-            handle_command(polls, room, command, reply)
-          },
-          on_error: handle_invalid_message,
-        )
-        |> channel.on_info(fn(room, message) {
-          let ClosePoll = message
-          case store.expire(polls, room, generation) {
-            Ok(state) -> {
-              let #(event, payload) = encode_event(PollClosed(state))
-              channel.next(room, [
-                channel.broadcast(event, payload),
-              ])
-            }
-            Error(Nil) -> channel.stay(room)
-          }
-        })
-        |> channel.on_terminate(fn(room, _reason) {
-          store.leave(polls, room)
-          []
-        })
-      }
-    }
-  })
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#poll-info,poll-channel"
 ```
 
-This exact excerpt comes from
-[`channel_handler.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/channel_handler.gleam).
 Read it from the top:
 
 - `channel.handler` pairs the pattern `poll:*` with the join function.
@@ -183,8 +106,9 @@ Read it from the top:
   joins the store or schedules a timer. It accepts one non-empty room segment,
   just as the raw handler does. The wildcard alone also matches embedded colons.
 - `context.self` is a typed sender for this channel. The timer uses it to send
-  `ClosePoll` later. The callback keeps the generation from `store.join`, so
-  `store.expire` cannot close a replacement poll.
+  `ClosePoll` later.
+- `on_info` passes `store.expire` the generation that `store.join` returned.
+  The closure keeps that value for the life of the channel.
 - `channel.accept(room)` accepts the join. The argument is the channel's
   starting state. Here, the state is the room name.
 - Each `on_*` call adds a callback. A callback receives the current state and
@@ -194,6 +118,18 @@ Read it from the top:
 
 The state type is `String`. The info type is `PollInfo`. Neither type appears
 in a socket-wide `Model` or `Message`. They belong to this handler only.
+
+Compare `PollInfo` with chapter 3's raw `Message`. The raw version is
+`ClosePoll(topic, generation)`. It names the topic because one update
+function receives info for every topic on the socket. It includes the
+generation so that update function can check it. The channel version is a
+bare `ClosePoll`. The channel already knows its topic, and the `on_info`
+closure already holds the generation from its own join.
+
+The per-join sender also changes why the generation matters. `channel.notify`
+returns an error once this channel's worker has closed. If a socket leaves the
+room and joins it again, the old timer cannot reach the new channel. Here, the
+generation check from chapter 3 is a second safeguard.
 
 ## Keep different state types in one handler list
 
@@ -206,9 +142,10 @@ store the state and callbacks inside more closures. Each `channel.next` does
 the same with the new state. The types stay concrete inside those closures.
 From the outside, every handler has the same type.
 
-In the experiment above, compare the poll instance's `String` state and
-`PollInfo` with guide's `Int` state and `GuideInfo`. A guide tip changes only
-guide's count. Poll totals belong to the shared store, not either instance.
+In the experiment above, compare the poll channel's `String` state and
+`PollInfo` with the guide channel's `Int` state and `GuideInfo`. A guide tip
+changes only the guide channel's count. Poll totals belong to the shared
+store, not to either channel.
 
 beryl does not turn your state or info messages into `Dynamic`. Only the
 client payload is `Dynamic`, because it comes from the wire. That is true for
@@ -221,39 +158,17 @@ its own raw `init` and `update` pair. It does not go around the runtime.
 
 The guide handler uses different types from the poll handler:
 
-```gleam
-type GuideInfo {
-  Ready(String)
-}
-
-fn guide_channel() -> channel.Handler {
-  channel.handler("guide", fn(context) {
-    timer_message(context.self)
-    channel.accept(0)
-    |> channel.on_info(fn(count, message) {
-      let Ready(text) = message
-      channel.next(count + 1, [
-        channel.push(
-          "tip",
-          json.object([
-            #("text", json.string(text)),
-            #("delivery", json.int(count + 1)),
-          ]),
-        ),
-      ])
-    })
-  })
-}
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#guide-info,guide-channel"
 ```
 
-This exact excerpt also comes from `channel_handler.gleam`. The guide channel
-uses an `Int` for state and `GuideInfo` for info. The poll channel uses a
+The guide channel uses an `Int` for state and `GuideInfo` for info. The poll channel uses a
 `String` and `PollInfo`. You do not write `Model(PollState, GuideState)` or
 `Message(PollMessage | GuideMessage)`. You put the two handlers in a list.
 
-The browser joins `guide` after it joins its poll topic. The `Ready` message
-becomes a `tip` push. The client stores the tip as the `title` of its status
-element.
+When a browser joins `guide`, the join function sends the new channel a
+`Ready` message right away. The `on_info` callback turns it into a `tip` push
+and counts the tips it has sent. The browser joins `guide` after its poll
+topic and shows the tip as a tooltip on its status line.
 
 ## Actions apply to one channel
 
@@ -273,8 +188,7 @@ The channel already knows its topic. Your callback code is shorter, and an
 action cannot go to the wrong topic by mistake.
 
 Switch the experiment's view after a guide tip or vote. The raw output names
-`guide` or `poll:demo`; the channel action uses the topic of its accepted
-instance. The recipient and payload stay the same.
+`guide` or `poll:demo`; the channel action uses its own channel's topic. The recipient and payload stay the same.
 
 This is a real limit. A raw update function can act on several topics in one
 effect list. A channel callback can act only on its own channel. To publish
@@ -290,12 +204,7 @@ the compiler rejects them. Broadcast and presence cleanup still work.
 
 The vote branch returns:
 
-```gleam
-Ok(state) ->
-  channel.next(room, [
-    channel.reply_ok(message.reply, poll.to_json(state)),
-    channel.broadcast_from("poll_state", poll.to_json(state)),
-  ])
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#vote"
 ```
 
 The channel layer turns each action into one core `socket.Effect`. It keeps the
@@ -310,15 +219,25 @@ arrive before its own join acknowledgment.
 
 ## Pick one API for each endpoint
 
-Raw dispatch is the core programming model and the clearest one to learn from.
-Choose it when you have one topic family, a small protocol, or work that spans
-topics.
+Both APIs share the wire codec, runtime, presence, PubSub, abuse controls, and
+transport. The choice is where the routing lives.
 
-Choose `beryl/channel` when a socket serves several topic namespaces, when you
-port Phoenix Channels, or when each handler should keep its own state and info
-types. Both APIs share the wire codec, runtime, presence, PubSub, abuse
-controls, and transport. Use one API for each socket endpoint. Do not mix raw
-update logic into a channel system.
+Use raw dispatch when:
+
+- the endpoint serves one topic family;
+- one socket-wide model is natural;
+- one effect list must act on several topics;
+- you want to write the routing yourself.
+
+Use `beryl/channel` when:
+
+- the endpoint serves several topic namespaces;
+- the design follows Phoenix Channels;
+- each channel should own its own state and info type;
+- you want to compose handlers as values.
+
+Use one API for each socket endpoint. Do not mix raw update logic into a
+channel system. See [Choose a beryl API](/choosing-an-api/) for more detail.
 
 The next chapter follows both APIs down into the shared runtime. It shows where
 the Elm analogy stops.
@@ -339,7 +258,6 @@ cd examples/live_poll && gleam run -m live_poll/step_04
 Open `http://localhost:8104` in two tabs, join `demo`, and vote. Replies and
 peer broadcasts work as in step 03. Now `beryl/channel` owns the routing and
 the channel state. Select **Close poll now** or wait 60 seconds. The browser
-also joins the `guide` channel. Inspect the `title` attribute of the status
-paragraph to see its typed info message.
+also joins the `guide` channel. Hover over the status line to see its tip.
 
 Next: [Where the analogy ends](/tutorial/where-the-analogy-ends/).

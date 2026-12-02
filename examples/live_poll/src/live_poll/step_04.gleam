@@ -9,11 +9,15 @@ import live_poll/timer
 pub fn main() -> Nil {
   let assert Ok(polls) = store.start()
   let assert Ok(clock) = timer.start()
+  // #region child-spec
   let assert Ok(#(sockets, child_specification)) =
+    // The same config as raw dispatch. The handler list replaces `init` and
+    // `update`.
     channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: channel_handler.handlers(polls, clock, 60_000),
     )
+  // #endregion child-spec
   server.run(
     sockets,
     child_specification,

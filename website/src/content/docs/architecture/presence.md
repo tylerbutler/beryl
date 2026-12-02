@@ -2,243 +2,30 @@
 title: Presence
 ---
 
-## How presence stores changes
+Each node runs one presence actor. The actor owns the entries tracked on its
+node and publishes them to an ETS read model. With PubSub configured, it also
+exchanges snapshots with the presence actors on other nodes.
 
-beryl presence uses an OTP actor and an **add-wins, observed-remove
-conflict-free replicated data type (CRDT)** from
+State is stored in an **add-wins, observed-remove conflict-free replicated
+data type (CRDT)** from
 [`lattice_presence/presence_state`](https://hex.pm/packages/lattice_presence).
-Each actor owns its local entries and accepts full snapshots from the other
-owners it can reach. Causal merge handles repeated and reordered snapshots
-within an incarnation. Admission and retirement rules determine which
-incarnations may contribute state.
+Causal merge handles snapshots that arrive twice or out of order.
 
-Each tracked entry has a **replica name**, set by the `replica` argument to
-`default_config/1`. Use a unique name for each cluster node. The CRDT uses this
-name to identify remote state.
+## Key terms
 
-## Add presence to an app
+- **Replica**: one node's presence state. Set its name with the `replica`
+  argument to `default_config`. The CRDT uses this name to identify remote
+  state, so give each cluster node a unique name. The code also calls this
+  name the replica *base*.
+- **Incarnation**: one run of a replica's actor. Every actor start creates a
+  new incarnation with empty state. The incarnation identity keeps CRDT clocks
+  apart, but it does not show which incarnation is newer.
+- **Read model**: the ETS tables the actor publishes after each change.
+  Queries read these tables directly instead of messaging the actor.
+- **Diff**: the joins and leaves produced by one change. Each diff has a
+  `Cluster` or `LocalNode` scope.
 
-The application builds the presence actor with `presence.supervised`. Add the
-child to the supervision tree. Then pass its handle to `beryl.Config` with
-`with_presence_handle`.
-
-Raw dispatch uses `PresenceTrack`, `PresenceUntrack`, `PushPresence`, and
-`BroadcastPresence` effects. The runtime sends mutations to the presence actor. The actor acknowledges a
-mutation after it updates the CRDT and ETS read model. Until then, the runtime
-pauses later effects and inputs for that socket. Other sockets, broadcasts,
-heartbeats, and shutdown work continue.
-
-Snapshot effects read the actor-owned ETS model directly, so they do not wait
-on the actor mailbox. Re-tracking a runtime-owned key is one atomic
-leave-plus-join transition, and topic close cleans up that socket's remaining
-runtime references in one batch. Tracking references resolve to exact local CRDT tags, so a
-late runtime acknowledgement cannot remove an independently owned public
-`presence.track` entry with the same session, topic, and key.
-
-The public `track`, `untrack`, and `untrack_all` APIs remain synchronous for
-application actors and other out-of-band workflows. Public `list`,
-`get_by_key`, and `count` calls read ETS directly and retain immediate
-read-after-write behavior.
-
-## Channel observers
-
-`channel.on_presence` subscribes a topic's existing worker to the presence
-actor. Registration and the initial snapshot happen in one actor turn.
-Committed changes are sent after read-model publication, separately from the
-legacy `with_on_diff` callback. Remote merge and replica pruning produce one
-net observer change per affected topic after processing succeeds.
-
-The socket actor monitors the source incarnation. The presence actor monitors
-the worker. Topic close removes the subscription; abrupt worker death removes
-it through the monitor. A source restart closes observing topics rather than
-silently attaching them to a new, empty actor.
-
-Each subscription has one outstanding event and a FIFO of at most 64 pending
-change batches. Credit returns when the callback's effects finish. Overflow
-notifies the socket actor directly so it can close the topic even if the
-worker is blocked. No observer process or JSON round-trip is added.
-
-Local mutations share a finite item/byte budget. Each runtime-owned session
-also retains a cleanup reservation until it ends. Pending call timeouts
-cancel work; running calls can still complete. Generic PubSub sync has no
-pre-receipt admission bound. See [overload handling](/guides/overload/).
-
-## Presence functions
-
-### Starting presence
-
-| Function | Description |
-|---|---|
-| `supervised(config)` | Return a stable presence handle and its supervised child specification |
-
-The handle keeps working after an actor restart on the same node. The process
-and ETS read model use stable names. The replacement actor starts with empty
-in-memory CRDT state and tracking references. The handle works only on its node.
-PubSub copies presence state between nodes.
-
-### Configuration builders
-
-| Function | Description |
-|---|---|
-| `default_config(replica)` | Create a config with no PubSub and a 1500 ms interval that remains unused until PubSub is attached |
-| `with_pubsub(config, pubsub_config)` | Configure a PubSub scope reacquired on each presence actor start |
-| `with_broadcast_interval(config, interval_milliseconds)` | Set the snapshot repair cadence in milliseconds; `0` disables periodic requests |
-| `with_on_diff(config, callback)` | Register a callback invoked whenever a local change or merge produces a non-empty diff |
-| `with_queue_limits(config, limits)` | Set positive local mutation and cleanup budgets |
-| `with_telemetry(config)` | Enable queue occupancy events |
-
-### Tracking
-
-| Function | Description |
-|---|---|
-| `track(presence, topic, key, session_id, metadata)` | Add a presence entry; returns a server-generated tracking reference for later `untrack` |
-| `untrack(presence, reference)` | Remove one tracked entry by the reference returned from `track` |
-| `untrack_all(presence, session_id)` | Remove all entries for a session id |
-
-### Querying
-
-| Function | Description |
-|---|---|
-| `list(presence, topic)` | Return all `PresenceEntry` values for a topic |
-| `get_by_key(presence, topic, key)` | Return `{session_id, metadata}` pairs for a specific key within a topic |
-
-### Diff helpers
-
-`on_diff` callbacks receive an opaque `Diff`. Use these accessors:
-
-| Function | Description |
-|---|---|
-| `diff(joins, leaves)` | Construct a `Cluster` application diff from topic-grouped join and leave lists |
-| `diff_scope(diff)` | Read `Cluster` or `LocalNode` delivery scope |
-| `diff_topics(diff)` | List every topic touched by this diff |
-| `diff_joins(diff, topic)` | Get joined entries for a topic |
-| `diff_leaves(diff, topic)` | Get departed entries for a topic |
-
-## Sync between nodes
-
-Each presence actor owns its local tracked entries and references. A successful
-mutation commits that actor's CRDT and ETS read model before it returns.
-Remote entries form an eventually convergent view of other actors' state;
-a local read does not certify a cluster-wide snapshot or a remote session's
-liveness. Replicas converge after mutations stop if they continue to exchange
-snapshots over direct connections.
-
-When you configure `with_pubsub`, the presence actor requests snapshots once
-at startup and then at the configured interval, which defaults to 1500 ms:
-
-1. Each tick reads the current `pg` membership of `"beryl:presence:sync"`.
-   The actor sends each other member a request with a unique reference and a reply
-   subject. It keeps one outstanding reference per member and retries unanswered
-   requests, so a slow reply can span multiple ticks.
-2. Each member replies with its own entries and causal context, even when it
-   has no new mutations. The requester accepts only a reply to that member's
-   current request, removes any forwarded replica state, merges the owner's
-   snapshot, and updates its read model.
-   A request permits one reciprocal request, so a replica with its periodic
-   timer disabled can still receive updates. Reciprocal requests do not repeat.
-3. If the merge changes membership, the actor calls `on_diff` with the
-   resulting `Diff`. It calls the function for each merge, so rapid merges do
-   not lose diffs.
-
-This repairs late joins, missed delivery, and restored `pg` membership without
-an unrelated application mutation. The interval is a retry cadence, not a
-convergence deadline: membership propagation, network delivery, and actor work
-can take longer. Repair requires continued successful exchanges. Replicas need
-direct Erlang distribution connections and shared `pg` membership to see each
-other; an intermediate peer does not extend remote visibility across a
-partition.
-
-Use `with_broadcast_interval(0)` to disable periodic requests. The initial
-request and replies to peers still run, but quiet recovery is not guaranteed.
-Without PubSub, the configured interval is unused.
-
-When upgrading from version 1 to version 2 of the presence sync protocol,
-upgrade all replicas in a presence scope together. Version 1 sends snapshots
-without a request. Version 2 accepts snapshots only in response to a request,
-so replicas using different versions cannot sync.
-
-## Replica availability
-
-After a successful snapshot exchange, beryl associates the replica identity
-with the source actor's PID and monitors that process. A process exit or an
-Erlang distribution disconnection hides that replica's entries and emits
-matching leave diffs. Repair and retention ticks also check `pg` membership,
-so scope recovery or membership loss can hide an actor that still runs.
-
-beryl uses the CRDT's `replica_down` for these local visibility changes.
-It retains the entries and causal context during the retention window below.
-Peer snapshots cannot make an
-unavailable or unconfirmed replica visible. Diffs compare the visible state
-before and after the complete transition, so removing a hidden entry does
-not emit a second leave.
-
-Replica-view diffs have `LocalNode` scope. This includes remote merges,
-failure detection, and reconnects, even when one commit also contains causal
-data changes. `beryl.broadcast_presence_diff` keeps them on the observing node
-instead of publishing its availability decision to healthy peers. Application
-mutations and explicitly constructed diffs retain `Cluster` delivery.
-
-The runtime admits both kinds through its queue. Local-view delivery uses
-the same per-socket encoding path and forwards only to other local runtimes
-in the application PubSub scope. Phoenix frames and the PubSub wire tuple
-do not change. Custom callbacks must preserve `diff_scope`; see
-[sending presence diffs](/guides/presence/#send-phoenix-compatible-presence_diff-events).
-
-A temporary partition can make a remote session appear offline while its
-source node still lists it. Local tracking and local reads remain available.
-On reconnect, membership alone does not restore visibility: a fresh snapshot
-from the same actor first incorporates changes made during the partition,
-then restores its current entries with join diffs. This favors local
-availability over a single cluster-wide online/offline decision.
-
-Actor restart creates a new incarnation with empty local state and new
-tracking references. Clients must re-track their local presence. Failure detection
-depends on Erlang process/distribution signals and actor progress; the repair
-interval does not bound node-failure detection time.
-
-## Incarnation freshness and retirement
-
-Use one live actor per replica base in a scope. The per-start incarnation
-identity separates CRDT clocks; it does not prove which incarnation is newer.
-
-The receiver orders its own snapshot requests and keeps one confirmed owner
-per base. A different incarnation can replace that owner only by answering a
-later-issued request. An old process cannot answer a request issued after its
-replacement started. A delayed answer to an older request cannot displace the
-confirmed replacement, even if the receiver had never confirmed the old
-process. Concurrent live actors with one base violate this ownership rule.
-
-beryl uses the CRDT's `supersede`, `replica_down`, and `remove_down_replica`
-operations with these compaction conditions:
-
-1. A confirmed replacement retires the previous incarnation's values. The
-   CRDT keeps that incarnation's high-water clock, which is what rejects a
-   later replay of its history. The receiver also removes its owner monitor
-   and pending request.
-2. Without a replacement, beryl retains an unavailable owner's state for
-   **60 seconds**. A separate **one-second** tick checks retention, even with
-   periodic snapshot requests disabled. Unanswered requests to missing members
-   also expire after 60 seconds. Actor work can delay this check.
-3. Before forgetting an unavailable owner's freshness record, beryl revokes
-   **all outstanding snapshot requests**. A returning owner must answer a new
-   request with its current full local snapshot. Delayed replies from before
-   compaction no longer match a request.
-
-The 60-second limit alone would not make forgetting causal history safe.
-beryl also rejects unsolicited snapshots and removes forwarded owners' entries
-and clocks from accepted snapshots. A lagging third peer therefore cannot
-restore retired state. A long partition can expire the receiver's retained
-history; the source still owns its current entries and clocks and supplies
-them through a fresh exchange on reconnect.
-
-This policy retains at most one confirmed incarnation per base, and keeps
-unavailable history only for the retention window plus the next runnable
-check. A retired incarnation still leaves one high-water clock behind, so
-clock storage grows with the number of retired incarnations. It does not impose a global memory bound on peer count, entry count,
-metadata size, or work blocked in callbacks. Each reply copies the source's
-owned entries and requires a scan of its retained state.
-
-## Request and sync flow
+## How the pieces fit
 
 ```mermaid
 sequenceDiagram
@@ -262,9 +49,276 @@ sequenceDiagram
   Pres-->>App: on_diff(diff)
 ```
 
+The application starts the actor with `presence.supervised`, adds it to its
+supervision tree, and passes the handle to `beryl.Config` with
+`with_presence_handle`. See the [presence guide](/guides/presence/) for setup.
+
+## Local changes
+
+### Changes from socket effects
+
+Raw dispatch changes presence with the `PresenceTrack`, `PresenceUntrack`,
+`PushPresence`, and `BroadcastPresence` effects.
+
+1. The runtime sends the mutation to the presence actor.
+2. The actor updates the CRDT and the read model, then acknowledges.
+3. Until the acknowledgement arrives, the runtime holds later effects and
+   inputs for that socket. Other sockets, broadcasts, heartbeats, and shutdown
+   work continue.
+
+Some guarantees follow from this design:
+
+- Snapshot effects read the read model directly, so they never wait on the
+  actor's mailbox.
+- Re-tracking a key that the runtime owns is one atomic leave-plus-join.
+- Closing a topic removes the socket's remaining runtime references in one batch.
+- Each tracking reference points to an exact CRDT tag. A late acknowledgement
+  therefore cannot remove a separate `presence.track` entry that has the same
+  session, topic, and key.
+
+### Changes from the public API
+
+`track`, `untrack`, and `untrack_all` are synchronous. Use them from
+application actors and other code outside the socket runtime.
+
+`list`, `get_by_key`, and `count` read the read model directly. A read made
+after a successful mutation sees that mutation.
+
+### Queue limits
+
+- Local mutations share a fixed budget of items and bytes.
+- Each runtime-owned session holds a cleanup reservation until it ends.
+- A call that times out while still queued is cancelled. A call that is
+  already running can still complete.
+- Sync messages from peers are not limited before the actor receives them.
+
+See [overload handling](/guides/overload/).
+
+## Channel observers
+
+`channel.on_presence` subscribes a topic's existing worker to the presence
+actor. The actor registers the worker and sends the initial snapshot in the
+same actor turn. After that, it sends each committed change once the read
+model is updated. This delivery is separate from the `with_on_diff` callback.
+
+A remote merge or replica pruning sends one net change for each affected
+topic, after processing succeeds.
+
+### Lifecycle
+
+- The socket actor monitors the presence actor's incarnation.
+- The presence actor monitors the worker.
+- Closing the topic removes the subscription. If the worker dies, its monitor
+  removes the subscription.
+- If the presence actor restarts, observing topics close. They are not
+  silently attached to the new, empty actor.
+
+### Backpressure
+
+- Each subscription has at most one event in flight and queues up to 64
+  pending change batches.
+- The next event is sent when the callback's effects finish.
+- On overflow, the presence actor tells the socket actor directly, so the
+  socket actor can close the topic even if the worker is blocked.
+
+Observers add no extra process and no JSON encoding round trip.
+
+## Sync between nodes
+
+A successful local mutation updates the actor's CRDT and read model before
+it returns. Remote entries are an eventually consistent view of the other
+actors' state. A local read is not a cluster-wide snapshot, and it does not
+prove that a remote session is still alive. Replicas converge once mutations
+stop, as long as they keep exchanging snapshots over direct connections.
+
+### Snapshot exchange
+
+With `with_pubsub` configured, the actor requests snapshots once at startup,
+then on every interval tick. The default interval is 1500 ms.
+
+1. The actor reads the current `pg` members of `"beryl:presence:sync"` and
+   sends each other member a request with a unique reference and a reply subject.
+   It keeps one outstanding request per member and retries unanswered ones,
+   so a slow reply can span several ticks.
+2. Each member replies with its own entries and causal context, even when
+   nothing has changed.
+3. The requester accepts a reply only if it answers its current request to
+   that member. It drops state the member forwarded from other replicas,
+   merges the member's own snapshot, and updates the read model.
+4. If the merge changes membership, the actor calls `on_diff` with the
+   resulting `Diff`. It calls `on_diff` once per merge, so rapid merges do
+   not lose diffs.
+
+A request can trigger one request back to the sender, so a replica with its
+periodic timer disabled still receives updates. That return request does not
+trigger another.
+
+### What sync repairs
+
+Periodic exchange repairs late joins, missed deliveries, and restored `pg`
+membership, without waiting for an application change.
+
+- The interval is a retry cadence, not a deadline. Membership changes,
+  network delivery, and actor work can take longer.
+- Repair continues only while exchanges succeed.
+- Replicas see each other only through a direct Erlang distribution
+  connection and shared `pg` membership. A third node cannot relay
+  visibility across a partition.
+
+`with_broadcast_interval(0)` turns off periodic requests. The startup request
+and replies to peers still run, but recovery without new changes is no longer
+guaranteed. Without PubSub, the interval is unused.
+
+## Replica availability
+
+After the first successful exchange with a replica, the actor links that
+replica to the sending actor's PID and monitors the process.
+
+The actor hides a replica's entries, and emits leave diffs for them, when:
+
+- the remote actor exits,
+- the Erlang distribution connection drops, or
+- a repair or retention tick finds the replica missing from `pg`. This can
+  hide an actor that is still running, for example during scope recovery.
+
+Hiding uses the CRDT's `replica_down`. The actor keeps the hidden entries and
+their causal context for the [retention window](#incarnation-freshness-and-retirement).
+Snapshots from other peers cannot make a hidden or unconfirmed replica
+visible again. Diffs compare what was visible before and after the whole
+transition, so removing a hidden entry later does not emit a second leave.
+
+### Diff scope
+
+| Scope | Produced by | Delivery by `beryl.broadcast_presence_diff` |
+|---|---|---|
+| `LocalNode` | Remote merges, failure detection, and reconnects, even when the same commit also changes causal data | Stays on the observing node |
+| `Cluster` | Application mutations and diffs built with `presence.diff` | Published to the cluster |
+
+This keeps one node's decision that a replica is unavailable from reaching
+healthy peers. Both scopes go through the runtime's queue and the
+same per-socket encoding. `LocalNode` diffs are forwarded only to other
+runtimes on the same node in the application's PubSub scope. Both scopes use
+the same Phoenix frames and PubSub wire tuple.
+
+Custom `on_diff` callbacks must preserve `diff_scope`. See
+[sending presence diffs](/guides/presence/#send-phoenix-compatible-presence_diff-events).
+
+### Partitions
+
+During a temporary partition, a remote session can look offline here while
+its own node still lists it. Local tracking and local reads keep working.
+
+Restored membership alone does not make the replica visible again. The same
+actor must first answer a fresh snapshot request. That snapshot
+includes changes made during the partition, and its current entries return
+with join diffs. This design favors local availability over a single
+cluster-wide answer to who is online.
+
+### Actor restarts
+
+A restart starts a new incarnation with empty local state and new tracking
+references, so clients must re-track their presence. The handle from `supervised`
+keeps working on the same node because the actor and its ETS tables use
+stable names. The handle works only on the node that started it.
+
+Failure detection depends on Erlang process and distribution signals and on
+the actor making progress. The repair interval does not limit how long
+detection takes.
+
+## Incarnation freshness and retirement
+
+Run one live actor per replica name in each scope. Two live actors with the
+same name break the rules below.
+
+### Confirming a replacement
+
+Each receiver orders its own snapshot requests and keeps one confirmed owner
+per replica name. A different incarnation replaces that owner only by
+answering a newer request than the one that confirmed the current owner.
+Arrival order does not matter.
+
+- An old process cannot answer a request issued after its replacement
+  started.
+- A late answer to an older request cannot displace a confirmed replacement,
+  even if the receiver never confirmed the old process.
+
+### Retiring old state
+
+beryl uses the CRDT's `supersede`, `replica_down`, and `remove_down_replica`
+operations:
+
+1. **Replaced owner.** A confirmed replacement retires the previous
+   incarnation's entries. The CRDT keeps that incarnation's high-water clock,
+   which rejects any later replay of its history. The receiver also drops its
+   monitor and pending request for the old owner.
+2. **Unavailable owner.** Without a replacement, beryl keeps an unavailable
+   owner's state for **60 seconds**. A separate **one-second** tick checks
+   this, even with periodic requests turned off. Unanswered requests to
+   missing members also expire after 60 seconds. Busy actor work can delay
+   the check.
+3. **Forgetting an owner.** Before it forgets an unavailable owner, beryl
+   cancels **every outstanding snapshot request**. A returning owner must
+   answer a new request with its full current snapshot. Replies to requests
+   from before the cleanup no longer match and are ignored.
+
+### Why forgetting is safe
+
+The 60-second window alone would not make it safe to forget causal history.
+Two more rules close the gap:
+
+- beryl rejects snapshots it did not request.
+- beryl drops entries and clocks that a peer forwarded from other replicas.
+
+A lagging third peer therefore cannot bring retired state back. A long
+partition can outlast the retained history. That is fine: the source still
+owns its current entries and clocks and sends them in a fresh exchange after
+reconnecting.
+
+### Memory use
+
+- At most one confirmed incarnation per replica name is kept.
+- History for an unavailable owner is kept only for the retention window plus
+  the next check.
+- Each retired incarnation leaves one high-water clock, so clock storage grows
+  with the number of retired incarnations.
+- There is no global bound on peer count, entry count, metadata size, or work
+  blocked in callbacks.
+- Each reply copies the source's own entries and scans its retained state.
+
+## API summary
+
+See the [`beryl/presence` reference](/reference/api/beryl-presence/) for full
+signatures.
+
+| Function | Description |
+|---|---|
+| `supervised(config)` | Return a stable presence handle and its supervised child specification |
+| `default_config(replica)` | Create a config with no PubSub and a 1500 ms interval, unused until PubSub is attached |
+| `with_pubsub(config, pubsub_config)` | Set the PubSub scope the actor joins on each start |
+| `with_broadcast_interval(config, ms)` | Set the snapshot repair interval in ms; `0` turns off periodic requests |
+| `with_on_diff(config, callback)` | Call `callback` whenever a local change or merge produces a non-empty diff |
+| `with_queue_limits(config, limits)` | Set positive local mutation and cleanup budgets |
+| `with_telemetry(config)` | Enable queue occupancy events |
+| `track(presence, topic, key, session_id, metadata)` | Add an entry; returns a tracking reference for `untrack` |
+| `untrack(presence, reference)` | Remove the entry for a tracking reference |
+| `untrack_all(presence, session_id)` | Remove every entry for a session |
+| `list(presence, topic)` | Return every `PresenceEntry` for a topic |
+| `get_by_key(presence, topic, key)` | Return `{session_id, metadata}` pairs for one key in a topic |
+| `count(presence, topic)` | Return the number of entries for a topic |
+
+`on_diff` callbacks receive an opaque `Diff`:
+
+| Function | Description |
+|---|---|
+| `diff(joins, leaves)` | Build a `Cluster` diff from join and leave lists grouped by topic |
+| `diff_scope(diff)` | Return the `Cluster` or `LocalNode` scope |
+| `diff_topics(diff)` | List every topic in the diff |
+| `diff_joins(diff, topic)` | Return the joined entries for a topic |
+| `diff_leaves(diff, topic)` | Return the departed entries for a topic |
+
 ## Source files
 
 | File | Role |
 |---|---|
 | `packages/beryl/src/beryl/presence.gleam` | OTP actor, public API, CRDT wiring, PubSub subscription and broadcast |
-| `packages/beryl/src/beryl/presence/wire.gleam` | Wire helpers for encoding and decoding presence diffs over the channel protocol |
+| `packages/beryl/src/beryl/presence/wire.gleam` | Encode and decode presence diffs for the channel protocol |

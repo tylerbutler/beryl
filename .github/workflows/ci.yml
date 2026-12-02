@@ -55,6 +55,7 @@ jobs:
             docs:
               - '.github/actions/restore-gleam-deps/**'
               - 'README.md'
+              - 'examples/live_poll/**'
               - '.github/workflows/ci.yml'
               - 'packages/**'
               - 'website/**'

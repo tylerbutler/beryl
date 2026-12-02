@@ -95,7 +95,7 @@ pub fn debug_lazy(
   emit(logger, Debug, message, metadata())
 }
 
-/// Log an expected client rejection at debug with bounded string fields.
+/// Log an expected client rejection at debug with length-limited string fields.
 pub fn rejection(
   logger: Logger,
   message: String,

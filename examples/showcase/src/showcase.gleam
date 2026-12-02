@@ -194,8 +194,7 @@ fn server_tree() -> static_supervisor.Builder {
   // `lobby` room list).
   let assert Ok(hub) = hub.start()
 
-  // Per-topic-pattern rate limits replace the old single global
-  // channel-rate compromise: cursors stream fast, chat and docs do not.
+  // Per-topic-pattern rate limits: cursors stream fast, chat and docs do not.
   // The frame budget sits modestly above the decoded-message budget to
   // account for joins and malformed frames.
   let config =

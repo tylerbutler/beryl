@@ -8,9 +8,9 @@ come from `beryl/transport/server`.
 
 ## Interface
 
-- `upgrade(request, channels, config, next)` performs an upgrade or calls the
+- `upgrade(request, sockets, config, next)` performs an upgrade or calls the
   supplied continuation (`beryl_ewe.gleam:upgrade`).
-- `handler(channels, config, http_fallback)` combines WebSocket handling with
+- `handler(sockets, config, http_fallback)` combines WebSocket handling with
   regular HTTP handling (`beryl_ewe.gleam:handler`).
 - Callers use the imported `server.TransportConfig` builders; this adapter
   defines no separate configuration type (`beryl_ewe.gleam:upgrade`).
@@ -42,7 +42,7 @@ come from `beryl/transport/server`.
 - The force-close callback kills the connection-owner process
   (`beryl_ewe.gleam:force_close`).
 - HTTP/2 lifecycle watchers end when their runtime or stream worker exits.
-  HTTP/1 keeps its existing selector-based runtime monitor
+  HTTP/1 connections use a selector-based runtime monitor
   (`beryl_ewe.gleam:watch_runtime`, `beryl_ewe.gleam:do_upgrade`).
 - Shared server calls perform beryl admission, routing, and disconnect cleanup
   (`beryl_ewe.gleam:upgrade`, `beryl_ewe.gleam:on_message`).

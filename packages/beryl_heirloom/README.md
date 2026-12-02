@@ -2,6 +2,10 @@
 
 Typed ETS tables with heirs and ownership transfers, for Gleam on the BEAM.
 
+> [!IMPORTANT]
+> beryl is not yet 1.0. Minor releases can change the API or remove features,
+> and beryl is not ready for production. Try it and send feedback.
+
 ## Overview
 
 ETS deletes a table when the process that owns it exits. If the table has an
@@ -18,16 +22,10 @@ The package runs on the Erlang target only. It depends on `gleam_stdlib` and
 
 ## Installation
 
-beryl includes this package. The package has no separate release. To use it
-without beryl, add a git dependency:
-
-```toml
-[dependencies]
-beryl_heirloom = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl_heirloom" }
-```
-
-Import the module as `beryl_heirloom`. It does not conflict with modules named
-`heirloom` or `heirloom_ffi` in your project.
+beryl includes this package, and it has no separate release. To use it
+without beryl, add it as a Git dependency with
+`path = "packages/beryl_heirloom"`, using the `git` and `ref` values from the
+[installation guide](https://beryl.tylerbutler.com/installation/).
 
 ## Create and use a table
 
@@ -176,9 +174,17 @@ contain a table ID. `select_transfers` returns `InvalidTable` if:
   table instance.
 - The original table no longer exists, even if a new table has its name.
 
+## Documentation
+
+- [API reference](https://beryl.tylerbutler.com/reference/api/beryl_heirloom/)
+
 ## Development
 
 From the repository root:
 
 - `just test beryl_heirloom` runs the tests.
 - `just beam-check` runs the BEAM FFI checks.
+
+## License
+
+MIT

@@ -164,9 +164,10 @@ site-reference: docs
 site-reference-test:
     pnpm -C website test:reference
 
-# Test snippet extraction and strict compilation regressions
+# Test snippet extraction, source-region excerpts, and strict compilation regressions
 site-snippets-test:
     pnpm -C website test:snippets
+    pnpm -C website test:regions
 
 # Type-check documentation fragments and complete published quick starts
 site-snippets: gleam-docs site-snippets-test

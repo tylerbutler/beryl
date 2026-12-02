@@ -209,7 +209,7 @@ pub type Error {
   SnapshotTooLarge
 }
 
-/// Shared validation errors, translated by beryl's existing public helpers.
+/// Validation errors that beryl translates for its public API.
 pub type ValidationError {
   EmptyTopic
   InvalidFormat(String)
@@ -292,7 +292,7 @@ pub fn config() -> Config {
 }
 
 /// Set finite limits. Pending operations include joins and deferred replies;
-/// cleanup barriers are bounded separately by the channel limit.
+/// the channel limit caps cleanup barriers separately.
 ///
 /// Topic and event byte limits must be 0..9_007_199_254_740_991. Channel and
 /// pending-operation limits must be 1..9_007_199_254_740_991. The heartbeat
@@ -504,8 +504,8 @@ pub fn valid_topic(config: Config, topic: String) -> Bool {
   topic_allowed(topic, config.max_topic_bytes)
 }
 
-// nolint: unused_exports -- host API used by beryl's existing configuration
-/// Shared inbound topic check for hosts with existing configuration types.
+// nolint: unused_exports -- host API used by beryl's configuration
+/// Inbound topic check for hosts that keep limits in their own configuration.
 pub fn topic_allowed(topic: String, max_bytes: Int) -> Bool {
   string.byte_size(topic) <= max_bytes && result.is_ok(validate_topic(topic))
 }
@@ -521,8 +521,8 @@ pub fn valid_event(config: Config, event: String) -> Bool {
   event_allowed(event, config.max_event_bytes)
 }
 
-// nolint: unused_exports -- host API used by beryl's existing configuration
-/// Shared inbound event check for hosts with existing configuration types.
+// nolint: unused_exports -- host API used by beryl's configuration
+/// Inbound event check for hosts that keep limits in their own configuration.
 pub fn event_allowed(event: String, max_bytes: Int) -> Bool {
   string.byte_size(event) <= max_bytes
   && !string.starts_with(event, "phx_")
@@ -1412,7 +1412,7 @@ type ExportedState {
   )
 }
 
-/// Export bounded version-1 JSON, without callbacks, application payloads or
+/// Export size-limited version-1 JSON, without callbacks, application payloads or
 /// clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
 /// string in the host attachment envelope.
 pub fn export(state: State, now_milliseconds: Int) -> Result(String, Error) {

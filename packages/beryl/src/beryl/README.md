@@ -150,12 +150,12 @@ internal module remains an implementation detail.
   frame/byte capacity (`connection_limit.gleam:acquire_optional`,
   `connection_limit.gleam:bind_holder`, `atomic_token.gleam:claim_if_owner_alive`,
   `outbound_budget.gleam:reserve_and_send`).
-- `work_queue` wraps native bounded queues; `pubsub_membership` and
+- `work_queue` wraps native queues with capacity limits; `pubsub_membership` and
   `pubsub_native` reconcile local membership and pg readiness
   (`work_queue.gleam:publish`, `pubsub_membership.gleam:replay`,
   `pubsub_native.gleam:publish_readiness`).
 - `rate_limit` supplies caller-owned token buckets. `internal`, `log`, and
-  `telemetry` provide callback rescue, bounded diagnostics, and instrumentation
+  `telemetry` provide callback rescue, length-limited diagnostics, and instrumentation
   (`rate_limit.gleam:take`, `internal.gleam:rescue`, `log.gleam:field`,
   `telemetry.gleam:execute`).
 
@@ -195,7 +195,7 @@ internal module remains an implementation detail.
   (`presence.gleam:DiffScope`, `presence.gleam:untrack_all`).
 - PubSub's raw wire tuple is `(scope, topic, event, payload, from)`. A scope
   requires compatible payload representations across participants. Configure
-  scopes with bounded static names because Erlang atoms are not collected
+  scopes with a fixed set of static names because Erlang atoms are not collected
   (`pubsub.gleam:send_to_pid`, `pubsub.gleam:start`,
   `pubsub.gleam:config_with_scope`).
 - Membership recovery replays live owners' intent before publishing readiness.

@@ -56,7 +56,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 		<p class="demo-caption">This demo runs in your browser. <strong>Send guide tip</strong> simulates
 			a message from the server. The runnable app has no button for it.</p>
 		<noscript><p>Raw dispatch routes client messages, typed Info, and Closed events in your update
-			function. Channels select a handler at join, then dispatch to that accepted instance.
+			function. Channels select a handler at join, then dispatch to that accepted channel.
 			Leaving poll:demo removes the sole poll member and its room, while guide and the connection
 			remain active. Rejoining starts a poll with zero votes.</p></noscript>
 	</figure>
@@ -86,7 +86,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 				element(this, "[data-connection]", HTMLElement).textContent =
 					`One connection: connected. Topics: ${joined ? "poll:demo, guide" : "guide"}.`;
 				element(this, "[data-poll-state]", HTMLElement).textContent = joined
-					? channels ? 'Joined. Instance state String = "demo".' : "Joined. Topic stored in Model.topics."
+					? channels ? 'Joined. Channel state String = "demo".' : "Joined. Topic stored in Model.topics."
 					: "Not joined; poll state removed.";
 				element(this, "[data-guide-state]", HTMLElement).textContent = `Joined. Deliveries: ${deliveries}.`;
 				element(this, "[data-room]", HTMLElement).textContent = joined
@@ -96,10 +96,10 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 				element(this, "[data-leave]", HTMLButtonElement).disabled = !joined;
 				element(this, "[data-rejoin]", HTMLButtonElement).disabled = joined;
 				element(this, "[data-owner]", HTMLElement).textContent = channels
-					? "Library-owned routing; separate typed instances (pseudocode)"
+					? "Library-owned routing; separate typed channels (pseudocode)"
 					: "Application-owned routing and private state (pseudocode)";
 				element(this, "[data-model]", HTMLElement).textContent = channels
-					? `Join-time table (first matching handler wins):\n  poll:* -> poll:demo\n  guide -> guide\nAccepted instances:\n  ${joined ? 'poll:demo: state String = "demo"; info PollInfo = ClosePoll' : "poll:demo: no instance"}\n  guide: state Int = ${deliveries}; info GuideInfo = Ready(String)`
+					? `Join-time table (first matching handler wins):\n  poll:* -> poll:demo\n  guide -> guide\nAccepted channels:\n  ${joined ? 'poll:demo: state String = "demo"; info PollInfo = ClosePoll' : "poll:demo: no channel"}\n  guide: state Int = ${deliveries}; info GuideInfo = Ready(String)`
 					: `Model(sender, topics: {${joined ? '"poll:demo", ' : ""}"guide"}, guide_deliveries: ${deliveries})\nMessage = ClosePollTopic(topic) | GuideReady(generation, text)\nGuide join generation omitted from this model subset.`;
 
 				const routes = {
@@ -107,16 +107,16 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 						? "Join-time matching: poll:* accepts poll:demo; guide accepts guide. Ready then reaches guide.on_info."
 						: "Join branches register poll and guide. Info(GuideReady) selects the guide branch.",
 					vote: channels
-						? `vote ${voteChoice} -> accepted poll:demo instance -> on_message -> shared store. No handler rematch.`
+						? `vote ${voteChoice} -> accepted poll:demo channel -> on_message -> shared store. No handler rematch.`
 						: `Message("poll:demo", "vote", ${voteChoice}, reply) -> update's poll branch -> shared store.`,
 					tip: channels
-						? "Ready(text) -> accepted guide instance -> on_info. Poll state is unchanged; no handler rematch."
+						? "Ready(text) -> accepted guide channel -> on_info. Poll state is unchanged; no handler rematch."
 						: 'Info(GuideReady(generation, text)) -> update checks the guide join -> increments guide_deliveries.',
 					leave: channels
-						? "poll:demo -> on_terminate -> store.leave -> remove poll instance. Guide instance and connection remain."
+						? "poll:demo -> on_terminate -> store.leave -> close poll channel. Guide channel and connection remain."
 						: 'Closed("poll:demo", Normal) -> store.leave -> delete topic from Model.topics. Guide and connection remain.',
 					rejoin: channels
-						? 'Join-time match poll:* -> new poll:demo instance, state "demo". get_state fetches a new zero-vote room.'
+						? 'Join-time match poll:* -> new poll:demo channel, state "demo". get_state fetches a new zero-vote room.'
 						: 'Join("poll:demo") -> store.join -> add topic to Model.topics -> AcceptJoin. get_state fetches zero totals.',
 				};
 				route.textContent = routes[action];

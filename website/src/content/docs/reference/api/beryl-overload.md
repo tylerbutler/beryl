@@ -92,7 +92,7 @@ pub type CallError {
 }
 ```
 
-A bounded request failed before admission or while awaiting completion.
+A time-limited request failed before admission or while awaiting completion.
 
 #### Constructors
 

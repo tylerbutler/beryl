@@ -1,100 +1,109 @@
 # beryl
 
-Type-safe app-side real-time sockets and presence for Gleam on the BEAM.
+Type-safe real-time channels and presence for Gleam, compatible with Phoenix
+clients.
 
 > [!IMPORTANT]
-> beryl is not yet 1.0. The API is unstable, features may be removed in minor
-> releases, and quality should not be considered production-ready. We welcome
-> usage and feedback in the meantime!
+> beryl is not yet 1.0. Minor releases can change the API or remove features,
+> and beryl is not ready for production. Try it and send feedback.
 
 ## Overview
 
-beryl is the core real-time library. Applications can use raw app-side
-dispatch with one `init`/`update` pair, or the `beryl/channel` handler layer.
-Both share the Phoenix-compatible wire protocol, topic matching, broadcasts,
-CRDT-backed presence, pg-based PubSub, and built-in abuse controls.
+beryl is the core real-time library. Register one channel handler for each
+topic pattern with `beryl/channel`, the recommended API. Each channel keeps
+private, typed state. For full control of routing, use raw dispatch: one
+`init` and `update` pair for every socket. Both APIs share the
+Phoenix-compatible wire protocol, topic matching, broadcasts, CRDT-backed
+presence, `pg`-based PubSub, and built-in abuse controls.
 
-To serve sockets over WebSockets, the examples pair beryl with
-[`beryl_ewe`](https://github.com/tylerbutler/beryl/tree/main/packages/beryl_ewe).
-beryl packages are currently distributed from GitHub, not Hex:
+beryl runs only on the **Erlang (BEAM)** target.
 
-```toml
-[dependencies]
-beryl = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl" }
-beryl_ewe = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl_ewe" }
-ewe = ">= 9.0.0 and < 10.0.0"
+## Installation
+
+beryl packages install as Git dependencies from GitHub; they are not on Hex.
+Add beryl and a WebSocket transport to `gleam.toml`. The
+[installation guide](https://beryl.tylerbutler.com/installation/) shows the entries for the latest
+release, the Gleam and Erlang/OTP versions beryl needs, and how to pin a
+commit. Use the same ref for beryl and its transport.
+
+## Usage
+
+```gleam
+import beryl
+import beryl/channel
+import beryl/transport/server
+import beryl/wire
+import beryl_ewe
+import ewe
+import gleam/erlang/process
+import gleam/http/request
+import gleam/http/response
+import gleam/json
+import gleam/otp/static_supervisor
+
+fn room() -> channel.Handler {
+  channel.handler("room:*", fn(context: channel.JoinContext(Nil)) {
+    channel.accept(Nil)
+    |> channel.on_message(fn(state, message: channel.Message) {
+      // Relay each client event to the other sockets in the room.
+      channel.next(state, [
+        channel.broadcast_from(
+          message.event,
+          json.object([#("from", json.string(context.socket_id))]),
+        ),
+        channel.discard_reply(message.reply),
+      ])
+    })
+  })
+}
+
+pub fn main() -> Nil {
+  let assert Ok(#(sockets, specification)) =
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [room()])
+  let assert Ok(_supervisor) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(specification)
+    |> static_supervisor.start()
+
+  // The Phoenix JS client connects to "/socket" plus "/websocket".
+  let assert Ok(_) =
+    beryl_ewe.handler(
+      sockets,
+      server.default_config("/socket/websocket"),
+      not_found,
+    )
+    |> ewe.new
+    |> ewe.listening(on: 8000)
+    |> ewe.start
+
+  process.sleep_forever()
+}
+
+fn not_found(
+  _request: request.Request(ewe.Connection),
+) -> response.Response(ewe.Body) {
+  response.new(404)
+  |> response.set_body(ewe.Empty)
+}
 ```
-
-Use the same git ref for beryl and your transport package. See the
-[installation guide](https://beryl.tylerbutler.com/installation/) for Mist,
-API-choice, and release-tag guidance.
-
-beryl targets the **Erlang/BEAM** runtime only. It does not support the
-JavaScript target.
-
-## Interface
-
-- `beryl.config(codec)` and `beryl.supervised` build typed app dispatch;
-  configuration builders set limits, PubSub, presence, logging, and telemetry.
-  `stop`, `broadcast`, `broadcast_from`, and `broadcast_presence_diff` operate
-  on opaque `Sockets` (`src/beryl.gleam:config`, `src/beryl.gleam:supervised`,
-  `src/beryl.gleam:stop`, `src/beryl.gleam:broadcast`,
-  `src/beryl.gleam:broadcast_from`, `src/beryl.gleam:broadcast_presence_diff`).
-- [Source contracts](./src/README.md) index the entry module, native support,
-  and nested socket/channel, presence, PubSub, wire, and transport APIs.
-- The package depends on the workspace `beryl_protocol` and `beryl_heirloom`
-  packages. The root workspace bundles those dependencies into beryl releases
-  (`gleam.toml:dependencies`, `/gleam.toml:tools.trellis.publish.bundle`).
-- Manifest `internal_modules` and declaration-level `@internal` annotations
-  exclude runtime helpers from the supported API
-  (`gleam.toml:internal_modules`, `src/beryl.gleam:app_dispatch`).
-
-## Invariants
-
-- Supply a codec; beryl has no implicit default
-  (`src/beryl.gleam:config`).
-- Start the returned child specification under supervision. Name-backed
-  handles remain stable across runtime restarts
-  (`src/beryl.gleam:build_app_subtree`, `src/beryl.gleam:child_spec_supervisor`).
-- Return exact join/reply capability values. Effects run in list order;
-  presence operations pause the socket's remaining effects until resolution
-  (`src/beryl/socket.gleam:JoinReference`,
-  `src/beryl/socket.gleam:ReplyReference`, `src/beryl/runtime.gleam:run_effects`).
-- Keep local presence diffs local. PubSub participants sharing a scope require
-  compatible payload representations and the scoped five-element wire tuple
-  (`src/beryl/presence.gleam:DiffScope`, `src/beryl/pubsub.gleam:start`,
-  `src/beryl/pubsub.gleam:send_to_pid`).
-
-## Side effects
-
-Starting the child specification creates supervised actors, queues, monitors,
-and timers. Runtime operations invoke application callbacks, send frames,
-publish through pg/PubSub, and update configured presence. Native helpers
-maintain ETS/atomic state and emit diagnostics; beryl does not configure the
-host's OTP Logger (`src/beryl.gleam:child_spec_supervisor`,
-`src/beryl/runtime.gleam:execute_socket_update`,
-`src/beryl/runtime.gleam:send_frame`, `src/beryl/presence.gleam:do_track`,
-`src/beryl/pubsub.gleam:broadcast`, `src/beryl/log.gleam:emit`).
-
-## Verification
-
-From the repository root: `just test beryl` includes the core parallel, serial,
-and distributed test lanes. Use `just protocol-test` for the bundled protocol
-on both targets, and `just beam-check` for Erlang FFI boundaries.
 
 ## Documentation
 
-- Guides and API reference: <https://beryl.tylerbutler.com>
-- Package API: <https://beryl.tylerbutler.com/reference/api/beryl/>
-- Repository: <https://github.com/tylerbutler/beryl> (monorepo; this package
-  lives in `packages/beryl`)
+- [Build a live poll](https://beryl.tylerbutler.com/tutorial/): learn beryl
+  through one runnable app
+- [Documentation site](https://beryl.tylerbutler.com): guides for channels,
+  presence, PubSub, authentication, and production setup
+- [API reference](https://beryl.tylerbutler.com/reference/api/beryl/)
+- [Source contracts](./src/README.md): module interfaces, invariants, and side
+  effects for contributors
 
-## Writing a custom transport
+## Write a custom transport
 
 The `beryl/transport` module is the public SPI for transport authors: socket
 lifecycle announcements, inbound routing, codec access, and per-connection
-rate limiting. See `beryl_ewe` and `beryl_mist` for working implementations.
+rate limiting. `beryl_ewe` and `beryl_mist` are working implementations. See
+[Build your own transport](https://beryl.tylerbutler.com/architecture/wire-and-transport/#build-your-own-transport).
 
-## Licence
+## License
 
 MIT

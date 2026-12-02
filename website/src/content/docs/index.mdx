@@ -1,6 +1,6 @@
 ---
 title: beryl
-description: Type-safe real-time channels and presence for Gleam.
+description: Type-safe real-time channels and presence for Gleam, compatible with Phoenix clients.
 # Override the computed "beryl | beryl" tab title on the one page where the
 # page title and site title are the same word.
 head:
@@ -8,7 +8,7 @@ head:
     content: "beryl — type-safe real-time channels for Gleam"
 template: splash
 hero:
-  tagline: Type-safe real-time channels and presence for Gleam, targeting the Erlang (BEAM) runtime.
+  tagline: Type-safe real-time channels and presence for Gleam, compatible with Phoenix clients. Runs on the Erlang (BEAM) runtime.
   image:
     file: ../../assets/beryl.webp
   actions:
@@ -51,7 +51,7 @@ import { Aside } from '@astrojs/starlight/components';
   .beryl-path li:first-child {
     border-top: none;
   }
-  /* Real ordered sequence, so the leading numeral carries information. */
+  /* Real ordered sequence, so the leading numeral means something. */
   .beryl-path li::before {
     content: counter(step, decimal-leading-zero);
     position: absolute;

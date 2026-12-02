@@ -118,7 +118,7 @@ pub fn phoenix_codec_preserves_missing_ref_reply_shape_test() -> Nil {
   )
 }
 
-// === Inbound shape ===
+// === Inbound type ===
 
 pub fn inbound_record_holds_normalized_fields_test() -> Nil {
   let payload = dynamic.string("body")

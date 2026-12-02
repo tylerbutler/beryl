@@ -46,7 +46,7 @@ test("switching views only changes routing and output explanations", async ({ pa
 	await expect(root.locator("[data-output]")).toContainText('BroadcastFrom("poll:demo"');
 	await root.getByRole("button", { name: "Leave poll" }).click();
 	await root.getByRole("radio", { name: "Channels", exact: true }).check();
-	await expect(root.locator("[data-model]")).toContainText("poll:demo: no instance");
+	await expect(root.locator("[data-model]")).toContainText("poll:demo: no channel");
 	await expect(root.locator("[data-guide-state]")).toContainText("Deliveries: 1");
 	await expect(root.locator("[data-room]")).toHaveText("Room removed. Room members: 0.");
 });

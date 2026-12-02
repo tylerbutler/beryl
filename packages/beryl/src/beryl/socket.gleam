@@ -134,6 +134,7 @@ pub type StopReason {
   EncodingFailed(codec.EncodeError)
 }
 
+// #region input
 /// Everything the runtime delivers to the app's `update` function.
 pub type Input(message) {
   /// A client asked to join a topic. Return an `AcceptJoin` or `RejectJoin`
@@ -160,6 +161,8 @@ pub type Input(message) {
   /// `ConnectInfo.self` and `notify`).
   Info(message)
 }
+
+// #endregion input
 
 /// The result of one `update` call.
 ///
@@ -371,7 +374,7 @@ pub type ConnectInfo(message) {
 }
 
 // ---------------------------------------------------------------------------
-// Topic worker seam
+// Topic worker interface
 //
 // These package-internal types connect the runtime to `beryl/channel`. The
 // runtime starts one worker for each accepted join. The worker owns one topic

@@ -3,221 +3,215 @@ title: Where the analogy ends
 description: Follow a frame through beryl and learn where frontend model-update ideas stop matching runtime behavior.
 ---
 
-The model-update words from the last chapters help you organize your code.
-But they can give you the wrong idea about how beryl runs that code. beryl
-gives each socket its own actor. An actor is a process with a mailbox that
-handles one message at a time. But beryl does not draw a view from your model.
-It does not bring your socket state back after a crash. One router actor keeps
-the list of sockets and sends broadcasts to them. Each socket actor calls your
-update function and runs the effects it returns, in order.
+The poll works the same in this chapter as in chapter 4. The chapter 5
+checkpoint adds limits: a heartbeat timeout, connection caps, a frame size
+limit, and rate limits. It also serves a `/healthz` endpoint. To choose limits
+like these, you need to know how beryl runs your code.
 
-The frontend analogy does not cover beryl's runtime and failure behavior.
+The model-update vocabulary from the last chapters helps you organize your
+code, but it can mislead you about how beryl runs that code. beryl does not
+render a view, and it does not bring socket state back after a crash. Each
+socket has its own actor, one router forwards messages between them, and with
+channel handlers each joined topic has its own worker.
+
+This chapter covers the runtime behavior the analogy leaves out. The
+[architecture pages](/architecture/overview/) go into more detail.
 
 ## Follow one frame
 
-A frame is one WebSocket message. For a text frame, the path is:
+A frame is one WebSocket message. A text frame takes this path:
 
 ```text
 transport connection
   -> configured wire codec
   -> beryl router actor
   -> socket actor
-  -> app update or channel callback
+  -> app update, or the topic's channel worker
   -> returned effects or actions
   -> encoded WebSocket frame or broadcast to subscribers
 ```
 
-The transport owns the WebSocket connection. It does the first checks: is the
-frame too large, and is the client sending too many frames? Then it decodes the
-frame with your wire codec and sends the result to the router. Bad input and
-decode work stay in the connection process. They do not reach your code.
+1. The transport owns the WebSocket connection. It enforces the frame size and
+   frame rate limits, then decodes each frame with your codec. Bad input never
+   reaches your code.
+2. The router forwards the decoded value to the socket's actor, which checks
+   the protocol state and builds a `socket.Input`.
+3. With raw dispatch, your `update` receives that input. With `beryl/channel`,
+   the socket actor passes it to the topic's worker, which runs the callback
+   and sends its actions back.
+4. The socket actor runs the effects in list order. A reply or push becomes an
+   encoded frame. A broadcast goes to the router, which sends it to local
+   sockets and, if configured, to PubSub.
 
-The router sends the decoded value to the socket actor. That actor checks the
-protocol state and builds a `socket.Input`. With raw dispatch, your update
-function receives that input. With `beryl/channel`, the channel layer finds the
-live channel for that topic, calls its callback, and turns the actions into core
-effects.
+The client payload is the only `Dynamic` value on this path. See
+[how beryl handles a message](/architecture/message-lifecycle/) for every
+phase of a connection.
 
-The socket actor then runs the effects in list order. A reply or push becomes an
-encoded frame. A broadcast goes to the router. The router sends it to the local
-sockets, and to PubSub if you configured it.
+## One actor per socket, one worker per channel
 
-The client payload is the only `Dynamic` value on this path. Your model and
-message types stay inside typed closures. The channel layer does the same for
-each handler's state and info type.
+Raw `init` runs once per socket and returns one `Model`, which the socket
+actor stores. The socket actor handles its mailbox one message at a time, so
+its view of the model, topics, and heartbeat time is always consistent,
+without locks.
 
-## Each socket model has one actor
+With channels, each accepted topic gets its own worker process. The worker
+holds that channel's state and runs its callbacks. The socket actor still owns
+the connection and writes every frame.
 
-Raw `init` runs once for each socket. It returns one `Model`. With channels,
-each accepted topic gets its own state value. Those values are separate from
-each other, but one socket actor stores all of them for its socket.
+This changes what a slow callback blocks:
 
-The socket actor handles its mailbox one message at a time. So it always has a
-consistent view of its model, its topics, and its heartbeat time. It needs no
-locks. The router has its own mailbox for the socket list and topic subscriber
-sets. If your update function blocks, only that socket waits. But that socket's
-later messages, effects, and heartbeat checks also wait.
+- A slow raw `update` holds up everything on its socket: later messages,
+  effects, and heartbeat checks. Other sockets are not affected.
+- A slow channel callback holds up only its own topic. The socket's other
+  topics keep going.
+- The socket actor still waits while a channel's `join` runs and while a
+  closing worker finishes, for up to five seconds each.
 
-The live-poll example follows that rule:
-
-- `store.Store` keeps the shared poll state in its own actor;
-- `timer.Timer` waits and runs delayed callbacks in its own actor;
-- beryl callbacks make short calls, pick the next state, and return effects.
-
-If some work takes a long time, do not run it in a callback. Run it under your
-own supervision. Then send a typed result back through `socket.Sender` or
-`channel.Sender`.
+So keep slow work out of callbacks, as
+[chapter 3](/tutorial/typed-messages-from-your-gleam-system/#keep-slow-work-outside-socket-callbacks)
+showed. The live poll keeps shared state in `store.Store`, runs delayed work in
+`timer.Timer`, and makes only short calls from its callbacks.
 
 ## A callback crash closes the smallest affected part
 
-In Erlang, "let it crash" means: let a process die and let its supervisor
-restart it. If beryl did that here, one bad callback would close every topic on
-its socket. Instead, beryl catches the crash. What happens next depends on
-which input failed:
+In Erlang, "let it crash" means letting a process die so that its supervisor
+restarts it. If beryl did that, one bad callback would close every topic on
+its socket. Instead, beryl catches the crash and closes only what it affected:
 
-| Callback or raw input | Runtime behavior |
+| Crash in | Result |
 |---|---|
-| raw `init` | Leave the socket unregistered |
-| `Join`, or a channel `join` | Reject that join |
-| topic-scoped `Message`, or `on_message` | Close that topic |
-| `Info`, or channel `on_info` | Tear down that socket |
-| `Closed`, or channel `on_terminate` | Log the crash and continue teardown |
+| raw `init` | The socket is not registered. |
+| raw `Join`, or channel `join` | The join is rejected. |
+| raw `Message` or `Binary`, or channel `on_message`, `on_info`, or `on_presence` | That topic closes. |
+| raw `Info` | The whole socket closes. |
+| raw `Closed` | The crash is logged, and teardown continues. |
+| channel `on_terminate` | The crash is logged, and the close finishes without its actions. |
 
-Other socket actors keep running. If a socket actor crashes somewhere else,
-only that actor stops. The router sees this, closes the connection, and removes
-the socket from its list. beryl cuts long crash descriptions before it logs
-them.
+beryl does not know which topic a raw `Info` message is for, even when your
+message includes one, as `ClosePoll(topic, generation)` does. So it cannot
+narrow the crash to one topic. A channel's info message belongs to one
+channel. Chapter 4's bare `ClosePoll` has no topic, and an `on_info` crash
+still closes only that channel.
 
-The `on_terminate` case has one special behavior in the channel layer. If the
-callback panics, beryl drops the router update and the actions it returned.
-The channel's sender can still reach the old channel until the client joins the
-topic again or the socket ends. Client traffic cannot reach it, because the
-topic is closed. Keep `on_terminate` small. Do not do half-finished work there.
+When a channel callback crashes, its worker keeps the state from before the
+callback, so `on_terminate` still runs. After `on_terminate`, the worker stops,
+and the channel's sender delivers nothing more. Keep `on_terminate` small. If a
+worker stops unexpectedly instead, the topic closes with `phx_error` and
+`on_terminate` cannot run, because the worker held the channel's state.
 
-The runtime limits callback crashes to the affected join, topic, or socket.
+The live poll handles that case. Its store monitors every member process, and
+the `OwnerDown` message from chapter 3 removes a member that exits. A worker
+that stops without running `on_terminate`, and so never calls `store.leave`,
+still leaves its room.
+
+Other sockets keep running in every case. See
+[what closes after a callback crash](/architecture/runtime/#what-closes-after-a-callback-crash)
+for the full rules.
 
 ## A restart restores the service, not socket state
 
-`beryl.supervised` and `channel.supervised` return a child specification. You
-put it in your application's supervisor. If the router dies, the supervisor
-restarts it under the same `beryl.Sockets` handle. When the router dies, all
-socket actors stop too. Connected clients see the connection close. They
-reconnect and join again with new models and new channel state. If one socket
-actor crashes, only its connection closes. The router does not restart.
+If the router crashes, its supervisor restarts it under the same
+`beryl.Sockets` handle. Every socket actor stops when the router dies, so
+clients see their connections close, then reconnect and join again with new
+models and channel state. If one socket actor crashes, only its connection
+closes.
 
-Keep domain state that must survive in storage that your app owns. The example
-does this with `store.Store`. The next chapter covers the supervision tree,
-restart windows, restart intensity, and graceful shutdown.
+Keep state that must survive in storage your application owns. The example's
+`store.Store` is a separate process, so it keeps running when beryl restarts.
+Its polls do not survive, though. Every socket closes, the store removes each
+member, and it deletes each room when its last member goes, as chapter 2
+described. Every poll starts again at zero. To keep totals across a restart,
+store them somewhere that does not depend on who is connected, such as the
+Stóráil or database options from chapter 3. [Chapter 6](/tutorial/supervising-beryl/) covers the
+supervision tree, restart limits, and graceful shutdown.
 
-## Heartbeats test that a connection is alive
+## Heartbeats check that a connection is alive
 
 Phoenix clients send a heartbeat frame on the `phoenix` topic at a regular
-interval. beryl handles heartbeats inside each socket actor. Your update
-function does not see them. Each actor records the time of the last heartbeat
-and runs its own timer to check it. There is no global check across all
-sockets.
+interval. Each socket actor answers heartbeats itself, so your code never sees
+them. The actor records the time of the last heartbeat and runs its own timer
+to check it. There is no global sweep.
 
-If a socket misses its heartbeat, beryl closes the transport. It then delivers
+When a socket misses its deadline, beryl closes the transport and delivers
 `Closed(topic, HeartbeatTimeout)` for every joined topic. Raw dispatch can
-remove the topic from its model. The channel layer calls `on_terminate` for
-each channel.
+remove the topic from its model. The channel layer runs `on_terminate` for each
+channel.
 
-The final checkpoint sets:
+## The checkpoint adds limits
 
-```gleam
-beryl.config(wire.phoenix_codec())
-|> beryl.with_heartbeat(timeout_milliseconds: 45_000)
-|> beryl.with_max_connections(500)
-|> beryl.with_max_connections_per_ip(20)
-|> beryl.with_max_inbound_frame_bytes(16_384)
-|> beryl.with_frame_rate(per_second: 20, burst: 40)
-|> beryl.with_message_rate(per_second: 10, burst: 20)
-|> beryl.with_join_rate(per_second: 4, burst: 8)
-|> beryl.with_topic_rate(pattern: "poll:*", per_second: 5, burst: 10)
+The chapter 5 checkpoint passes this configuration to `channel.supervised`:
+
+```gleam file="examples/live_poll/src/live_poll/step_05.gleam#config"
 ```
 
-This exact excerpt comes from
-[`step_05.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/step_05.gleam).
-These values make the example look like a deployed app. They are illustrative,
-not production-validated defaults. Choose your limits from the traffic you
-expect and the capacity you have, then test the result.
+- `with_heartbeat` closes a socket that sends no heartbeat for 45 seconds.
+- `with_max_connections` and `with_max_connections_per_ip` cap open
+  connections. Past either cap, the transport rejects the upgrade with
+  `429 Too Many Requests`.
+- `with_max_inbound_frame_bytes` closes a connection that sends a frame larger
+  than 16 KiB.
+- `with_frame_rate`, `with_message_rate`, and `with_join_rate` limit how fast
+  one connection can send frames, messages, and joins.
+- `with_topic_rate` sets a lower message rate for `poll:*` topics. One tab can
+  send 5 poll messages a second, with bursts of up to 10. Votes count toward
+  this limit.
 
-## PubSub and presence follow different rules
+beryl drops over-rate frames and messages without a reply. An over-rate join
+gets an error reply with `reason: "rate_limited"`.
 
-PubSub sends broadcasts between BEAM nodes. It uses Erlang `pg`, the built-in
-process group library. A remote payload and its subscribers are a distributed
-messaging problem, not part of a local model-update-view loop. When the router
-receives a broadcast, it sends it to the local socket actors.
+These values are illustrative, not production-validated defaults. Choose your
+limits from the traffic you expect and the capacity you have, then test them.
+See [Evaluate deployment hardening](/guides/production-hardening/) for the
+full list of limits.
 
-Presence tracks which clients are on a topic. It is an actor that your app
-owns. It stores a CRDT, which is a data structure that many nodes can change
-and still agree on. A presence effect can pause the rest of the effect list
-for one socket while the presence actor applies the change. Other sockets,
-heartbeats, broadcasts, and shutdown keep going. When the change is done, the
-socket runs the rest of its list in the original order.
+## PubSub and presence live outside your model
 
-PubSub and presence are not hidden fields in your socket `Model`. Each one starts, stops, and communicates across nodes in its own way:
+PubSub sends broadcasts between BEAM nodes using Erlang `pg`, the built-in
+process group library. When the router receives a broadcast from another node,
+it sends it to the local socket actors.
+
+Presence tracks which clients are on a topic. It is an actor your application
+starts and owns, and it stores a CRDT: a data structure that many nodes can
+change and still agree on. A presence effect can pause the rest of one
+socket's effect list while the presence actor applies the change. Other
+sockets keep going, and the paused socket then resumes in order.
+
+Neither is a hidden field in your socket `Model`:
 
 - configure PubSub when broadcasts must cross nodes;
 - start and supervise presence when clients need a shared member list;
 - keep capacity or authorization state in a process your app owns when a check
   and a change must happen together.
 
-The Elm analogy explains state changes. It does not explain cluster membership,
-CRDT agreement, or supervision.
-
-## Raw dispatch or channels
-
-Both APIs use the same transport, runtime, codec, presence, PubSub, and abuse
-controls. Choose based on where you want the routing to live.
-
-Use raw dispatch when:
-
-- the endpoint serves one topic family;
-- one socket-wide model is natural;
-- callbacks need effects on several topics in one ordered list;
-- you want to write the routing yourself.
-
-Use `beryl/channel` when:
-
-- the endpoint serves several topic namespaces;
-- the design follows Phoenix Channels;
-- each channel should own its own state and info type;
-- you want to compose handlers as values.
-
-Raw dispatch is the core programming model and the clearest one to learn from.
-For apps with many channels, or apps shaped like Phoenix, use `beryl/channel`.
-Channel actions apply only to the current topic, and only some actions are
-allowed during close. Raw effects can name any topic, so work across topics is
-normal app code.
+The live poll uses neither. Its store also lives on one node. If you ran the
+poll on two nodes, each node would keep its own totals for every room.
 
 ## Rules to remember
 
-The earlier chapters started with a familiar update loop. In a deployed app,
-keep these differences in view:
-
 - beryl has no `view`.
 - Raw `init` runs once per socket.
-- One actor stores each socket model. A separate router stores the socket list
-  and the subscribers.
+- One actor runs each socket. With channels, one worker runs each joined
+  topic. A separate router keeps the socket list and the subscribers.
 - Client payload stays `Dynamic` until your code decodes it.
-- `JoinReference` and `ReplyReference` are protocol tokens. Do not try to rebuild them.
+- `JoinReference` and `ReplyReference` are protocol tokens. Do not try to
+  rebuild them.
 - The order of your effect list is the order on the wire.
-- Raw effects can work across topics. Channel actions apply to one topic, and
-  the close phase allows fewer of them.
-- beryl catches callback crashes. The size of the cleanup depends on the input.
-- A supervisor restart brings dispatch back. It does not bring live socket
-  state back.
+- Raw effects can act on any topic. Channel actions apply to their own topic,
+  and fewer of them are allowed during close.
+- beryl catches callback crashes and closes only the affected join, topic, or
+  socket.
+- A supervisor restart brings dispatch back. It does not bring socket state
+  back.
 
-These rules tell you where to put state and work. Keep facts about one
-connection in raw models or channel state. Keep shared app state in
-processes your app owns. Decode client data after beryl reads the frame. Return short, ordered
-effect lists. Let supervision restore services. Let clients restore their
-subscriptions when they reconnect.
+Keep facts about one connection in raw models or channel state. Keep shared
+state in processes your app owns. Return short, ordered effect lists. Let
+supervision restore services, and let clients restore their subscriptions when
+they reconnect.
 
 ## Sources and further reading
 
-- [beryl runtime architecture](/architecture/runtime/)
+- [How beryl works](/architecture/overview/)
+- [Socket processes & restarts](/architecture/runtime/)
 - [How beryl handles a message](/architecture/message-lifecycle/)
 - [Choose a beryl API](/choosing-an-api/)
 - [`beryl` source](https://github.com/tylerbutler/beryl/blob/main/packages/beryl/src/beryl.gleam)
@@ -230,9 +224,22 @@ subscriptions when they reconnect.
 cd examples/live_poll && gleam run -m live_poll/step_05
 ```
 
-Open `http://localhost:8105`, join `demo`, vote from two tabs, and close the
-poll now or wait 60 seconds. The behavior matches step 04, but the runtime now
-uses the heartbeat and abuse-control settings shown above. In another shell,
-run `curl http://localhost:8105/healthz`. The expected response is `ok`.
+Open `http://localhost:8105` in two tabs, join `demo`, and vote. Select
+**Close poll now** or wait 60 seconds. The poll behaves as in chapter 4, but
+the runtime now uses the limits shown above.
+
+To see the `poll:*` rate limit, join a new room in one tab. Open the browser's
+developer console and send 20 votes at once:
+
+```js
+for (let i = 0; i < 20; i++) push('vote', { option: 'gleam' })
+```
+
+The Gleam count stops at about 10. beryl drops the other votes without a
+reply. About 10 seconds later, when those pushes time out, the page shows
+`No reply to vote`.
+
+In another shell, run `curl http://localhost:8105/healthz`. The expected
+response is `ok`.
 
 Next: [Supervising beryl](/tutorial/supervising-beryl/).

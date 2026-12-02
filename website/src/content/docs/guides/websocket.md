@@ -112,30 +112,31 @@ Use `with_on_connect` to authenticate a connection before the upgrade. It is
 similar to Phoenix `UserSocket.connect/3`. The hook runs once for each socket
 before any channel join. It can reject the connection.
 
-Pass the resulting configuration to `ewe_transport.handler`. With Mist,
-use `Request(mist.Connection)` in the callback and pass the configuration to
-`beryl_mist.handler`. Both adapters use the same configuration builders.
-
 ```gleam
 let websocket_config =
   server.default_config("/socket/websocket")
   |> server.with_on_connect(fn(http_request: Request(ewe.Connection)) {
-    // Check auth token, session, etc.
+    // Validate once; reject the whole connection on failure.
     case validate_token(http_request) {
-      Ok(_user) -> Ok([])                        // Allow; no connect metadata
-      Error(_) -> Error(server.ConnectRejected)  // Reject with 403
+      Ok(user_id) -> Ok([#("user_id", user_id)])
+      Error(_) -> Error(server.ConnectRejected) // Reject with 403
     }
   })
 
-ewe_transport.handler(channels, websocket_config, http_fallback)
+ewe_transport.handler(sockets, websocket_config, http_fallback)
 ```
 
+With Mist, use `Request(mist.Connection)` in the callback and pass the
+configuration to `beryl_mist.handler`. Both adapters use the same
+configuration builders.
+
+Return `Ok(metadata)` to accept the connection. The metadata is a list of
+string pairs that reaches your app; see
+[Read request data from `ConnectSeed`](#read-request-data-from-connectseed).
 Return `Error(server.ConnectRejected)` to send HTTP 403 before the WebSocket
-upgrade. See
-[Reject a connection during authentication](/guides/error-handling#reject-a-connection-during-authentication)
-for the client error. See
-[Authentication failures](/troubleshooting#authentication-failures) for
-diagnostic steps.
+upgrade. For a complete token check, see
+[Authenticate WebSocket connections](/guides/authentication/). For diagnostic
+steps, see [Authentication failures](/troubleshooting#authentication-failures).
 
 ### Block cross-site WebSocket hijacking (CSWSH)
 
@@ -170,12 +171,7 @@ Behind a reverse proxy, preserve the public `Host` header or configure
 `X-Forwarded-Host` or other forwarded-host headers. Ewe's HTTP/2 extended
 CONNECT path uses the parsed `:authority` when `Host` is absent.
 
-For both Mist and Ewe, replace explicit references to
-`beryl/transport/origin.SameOrigin` with `SameAuthority`. The old constructor
-was renamed to describe the existing rule, not to change it.
-`server.default_config` calls need no changes. Use `with_allowed_origins`
-when the scheme must also match; its exact-match and absent-header rules
-are unchanged.
+Use `with_allowed_origins` when the scheme must also match.
 
 If you cannot use an origin allow-list, avoid cookie-based WebSocket
 authentication. Use a token passed explicitly to `on_connect` and reject invalid
@@ -194,36 +190,6 @@ function receives it as `ConnectInfo.seed`:
 | `headers` | `List(#(String, String))` | Request headers. |
 | `metadata` | `List(#(String, String))` | Whatever `on_connect` returned. |
 
-`on_connect` does not return `Ok(Nil)`. It returns `Ok(metadata)`, a
-list of string pairs that reaches `init` as `seed.metadata`. Resolve the identity once during the handshake and return it as metadata.
-Then `init` can read it instead of decoding the request again:
-
-```gleam
-let websocket_config =
-  server.default_config("/socket/websocket")
-  |> server.with_on_connect(fn(http_request: Request(ewe.Connection)) {
-    // Validate once; reject the whole connection on failure.
-    case validate_token(http_request) {
-      Ok(user_id) -> Ok([#("user_id", user_id)])
-      Error(_) -> Error(server.ConnectRejected) // Reject with 403
-    }
-  })
-```
-
-```gleam
-// init reads what on_connect already resolved. It does not decode again.
-beryl.supervised(
-  config,
-  init: fn(info: socket.ConnectInfo(Message)) {
-    let user_id =
-      list.key_find(info.seed.metadata, "user_id")
-      |> result.unwrap("anonymous")
-    #(Model(user_id: user_id), [])
-  },
-  update: update,
-)
-```
-
 Return `Ok([])` when there is nothing to pass on. The list keeps the order
 `on_connect` produced and keeps duplicate keys, so `list.key_find` returns the
 first pair for a key. Values are strings only: encode anything richer, such as
@@ -231,10 +197,10 @@ a list of roles, into one. Transports never log metadata values, but the seed
 reaches every join callback on that socket, so put an identity there rather
 than a secret.
 
-With the channel layer, the same seed arrives in every handler's `join`
-callback as `channel.JoinContext.seed`, metadata included; there is no
-app-level `init`. See
-[Authentication with `beryl/channel`](/guides/authentication/#use-authentication-with-berylchannel).
+`init` reads the metadata from `info.seed.metadata`, so it does not decode the
+request again. With the channel layer, the same seed arrives in every
+handler's `join` callback as `channel.JoinContext.seed`. See
+[Build the socket model from verified data](/guides/authentication/#4-build-the-socket-model-from-verified-data).
 
 :::tip[Troubleshooting connections]
 If clients cannot connect, see [Clients cannot connect at all](/troubleshooting#clients-cannot-connect-at-all) for path mismatch, reverse proxy, and upgrade header checks.
@@ -253,39 +219,11 @@ use another text or binary message format. The transport sends each outbound
 frame as the type that the codec returns.
 
 `wire.phoenix_codec()` uses beryl's Phoenix wire implementation and adds no
-dependencies. The public `beryl/wire/codec.Codec` API and wire format are
-stable, so applications can supply a codec for another message format.
+dependencies. To use another message format, implement the public
+`beryl/wire/codec.Codec` API.
 
-| Field | JSON type | Description |
-|-------|------|-------------|
-| `join_ref` | `string \| null` | Reference from the join (for reply routing) |
-| `ref` | `string \| null` | Unique message reference (for reply matching) |
-| `topic` | `string` | Topic name (e.g., `"room:lobby"`) |
-| `event` | `string` | Event name (e.g., `"phx_join"`, `"new_message"`) |
-| `payload` | `any` | JSON payload |
-
-### Phoenix protocol events
-
-| Event | Direction | Purpose |
-|-------|-----------|-------------|
-| `phx_join` | Client -> Server | Join a channel |
-| `phx_leave` | Client -> Server | Leave a channel |
-| `heartbeat` | Client -> Server | Keepalive ping |
-| `phx_reply` | Server -> Client | Reply to a client message |
-| `phx_error` | Server -> Client | Error notification |
-| `phx_close` | Server -> Client | Channel closed |
-
-### Join request and reply
-
-Client sends:
-```json
-["1", "1", "room:lobby", "phx_join", {"user": "alice"}]
-```
-
-Server replies:
-```json
-["1", "1", "room:lobby", "phx_reply", {"status": "ok", "response": {}}]
-```
+For each field, the system events, and example reply, heartbeat, and
+presence frames, see [Phoenix frame format](/reference/#phoenix-frame-format).
 
 ## Connection steps
 
@@ -317,100 +255,18 @@ let config =
   )
 ```
 
-## Limit inbound traffic
+## Limit traffic and connections
 
-Protect against flood attacks with built-in rate limiting:
-
-```gleam
-let config =
-  beryl.config(wire.phoenix_codec())
-  |> beryl.with_frame_rate(per_second: 150, burst: 300)
-  |> beryl.with_message_rate(per_second: 100, burst: 200)
-  |> beryl.with_join_rate(per_second: 5, burst: 10)
-  |> beryl.with_channel_rate(per_second: 50, burst: 100)
-```
-
-| Limiter | Applies to | Enforced at |
-|---------|-------|----------|
-| `frame_rate` | Per connection, all complete frames | Transport, before decode |
-| `message_rate` | Per socket, decoded non-join traffic | Runtime |
-| `join_rate` | Per socket, joins | Runtime |
-| `channel_rate` | Per socket+topic | Runtime |
-| `topic_rates` | Topics matching a pattern; overrides `channel_rate` | Runtime |
-
-Frame and message buckets are independent. Malformed frames and joins consume
-frame tokens; joins do not consume message tokens.
-
-## Limit connections by IP address
-
-Cap both the connection-attempt rate and the number of concurrent connections
-a single client IP may hold. Both controls default to unlimited.
-
-```gleam
-let config =
-  beryl.config(wire.phoenix_codec())
-  |> beryl.with_connection_rate_per_ip(per_second: 2, burst: 5)
-  |> beryl.with_max_connections_per_ip(max_connections: 5)
-```
-
-When a peer reaches either limit, the transport rejects the upgrade with
-`429 Too Many Requests` before the handshake. A closed connection releases its
-concurrent capacity. The per-IP rate bucket remains after reconnects and app
-runtime restarts. Thus, a reconnect does not provide a new rate allowance.
-
-### Reverse proxies and `X-Forwarded-For`
-
-Both controls default to the **real TCP peer IP**. Mist and Ewe ignore
-forwarded headers such as `X-Forwarded-For` and `Forwarded`. Clients can forge
-these headers.
-
-Behind a proxy, all clients share its address by default. Enforce per-client
-limits at the proxy, or opt in to your own trusted-proxy extractor through the
-shared transport configuration:
-
-```gleam
-let websocket_config =
-  server.default_config("/socket/websocket")
-  |> server.with_client_ip_extractor(my_trusted_proxy_extractor)
-```
-
-`my_trusted_proxy_extractor` has the type
-`fn(Request(body), Result(String, Nil)) -> Result(String, server.ClientIpError)`.
-
-The second argument is the real TCP peer lookup result. Verify that peer
-against your trusted-proxy policy before reading forwarded headers. The
-extractor owns trusted-hop traversal, duplicate and malformed header handling,
-numeric IP parsing, and canonical formatting. beryl does not provide those
-checks. For an untrusted direct peer, ignore its forwarded headers and return
-the peer address, or reject it according to your policy.
-
-Return `Ok(ip)` with a canonical numeric IP address,
-`Error(server.ClientIpUnavailable)` when no trustworthy address is available,
-or `Error(server.ClientIpExtractionFailed)` when extraction fails. Empty
-strings and the reserved `"unknown"` value are extraction failures. Return a
-Result rather than raising an exception. The callback runs once after
-origin/version checks and before admission and authentication.
-
-With either per-IP control enabled, an address failure rejects with **403**.
-It emits `client_ip_unavailable` or `client_ip_extraction_failed` upgrade
-telemetry when telemetry is enabled. No rate token or connection slot is
-consumed. There is no fallback to the peer after extractor failure.
-
-Without either per-IP control, an unavailable address does not block the
-upgrade. The admission pipeline retains `"unknown"` only as an unused per-IP
-key; a total connection ceiling still applies. Previously, unidentified
-clients shared an `"unknown"` bucket even with per-IP controls enabled.
-Deployments that relied on that behavior must now provide a trustworthy IP
-or disable those controls.
-
-The extracted address keys both concurrent connections and connection-attempt
-rate accounting. Frame, message, join, and channel rates are unchanged.
-See [deployment hardening](/guides/production-hardening/#limits-behind-proxies-and-shared-ip-addresses)
-for trust and deployment guidance.
+Rate limits, per-IP connection limits, and the client IP extractor for
+reverse proxies are part of the beryl and transport configuration. See
+[Evaluate deployment hardening](/guides/production-hardening/#choose-initial-limits)
+for the limits and
+[Limits behind proxies](/guides/production-hardening/#limits-behind-proxies-and-shared-ip-addresses)
+for `server.with_client_ip_extractor`.
 
 ## Next steps
 
-- [Error Handling guide](/guides/error-handling/): rejected joins, malformed frames, and client errors
+- [Error handling guide](/guides/error-handling/): rejected joins, malformed frames, and client errors
 - [Channels guide](/guides/channels/): use the transport with the channel layer
 - [Supervision guide](/guides/supervision/): understand runtime restarts and shutdown
 - [Troubleshooting](/troubleshooting/): diagnose connection, join, and message delivery failures

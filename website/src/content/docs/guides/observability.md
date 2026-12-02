@@ -17,7 +17,6 @@ must aggregate, label, and export the data.
 Your application owns OTP Logger configuration. beryl emits structured
 Palabres reports through OTP Logger, but does not install handlers or change
 the primary level, filters, metadata, or formatter during startup or restart.
-Existing application logging setup stays in effect.
 
 `beryl.with_logging` sets a local minimum level for one socket system's
 runtime and transport diagnostics. The default is `InfoLevel`. Two systems
@@ -32,18 +31,59 @@ level is `info` or `notice`. A release can set the host level in `sys.config`:
 [{kernel, [{logger_level, info}]}].
 ```
 
-Use `debug` there and `beryl.DebugLevel` for debug diagnostics. Keep existing
-application handlers and filters unless you intend to change them.
+Use `debug` there and `beryl.DebugLevel` for debug diagnostics.
 
-Earlier beryl versions called `palabres.configure` during runtime startup.
-Applications that relied on that setup must now configure their desired
-output at application startup. `palabres.configure` is optional and changes
+`palabres.configure` is optional and changes
 node-wide logger policy, including primary filters and default-handler
 formatting. If you use it, review its treatment of OTP crash and supervisor
 reports and preserve your intended policy. beryl does not require it.
 
-See [debug logging](/troubleshooting/#turn-on-debug-logs) for the per-system
-configuration.
+### Log levels
+
+beryl logs expected client rejections at debug. These include malformed text
+and binary frames, invalid topics and events, stale joins, duplicate reply
+refs, and message, join, channel, and topic-cap limits. They do not produce a
+warning for each drop. Lifecycle and configuration problems are warnings.
+Callback and internal failures are errors.
+
+Debug logs cover frame decoding, join delivery, effect outcomes, reply and push
+send outcomes, disconnects, heartbeat decisions, broadcasts, and rate limiting.
+beryl does not build rejection metadata when the system or host primary level
+disables debug. Host filters still apply when a report is emitted.
+
+### Payload previews
+
+Debug logs omit payload and frame previews by default, so they are less likely
+to record sensitive data. To include length-limited previews locally, turn them on
+explicitly:
+
+```gleam
+let logging =
+  beryl.logging_config(level: beryl.DebugLevel, include_payloads: True)
+  |> beryl.with_payload_preview_graphemes(graphemes: 100)
+
+let config = beryl.config(wire.phoenix_codec()) |> beryl.with_logging(logging)
+```
+
+Mist and Ewe include `frame_preview` only in debug diagnostics for text frames
+that fail to decode. Successful frames and binary frames never get previews.
+Previews never include authentication headers or connect metadata.
+Enable previews only where recording malformed text cannot expose secrets.
+
+The `graphemes` argument counts grapheme clusters, not UTF-8 bytes. The default
+is 200. Zero or a negative value gives an empty preview. Truncation keeps whole
+graphemes and adds no marker.
+
+### Field limits
+
+Diagnostic string fields, such as topic, event, ref, and codec error text, are
+limited to 256 UTF-8 bytes, including `...` when truncated. C0, DEL, and C1
+control characters become `?`. Text stays valid UTF-8, but truncation can
+split a grapheme cluster.
+
+Payload previews use their own grapheme limit, so a preview can exceed 256
+bytes, especially with combining Unicode text. Callback crash descriptions have
+their own length limits.
 
 ## Enable telemetry events
 
@@ -62,7 +102,7 @@ or the runtime's router. Update a fixed-size counter or histogram, or enqueue a
 small message and return. Do not make network calls, format logs, or convert
 large sets of labels in the handler.
 
-These stable event names use a fixed set of measurement and metadata keys:
+These events use a fixed set of measurement and metadata keys:
 
 | Event | Measurements (numeric values) | Metadata (labels) |
 |---|---|---|
@@ -82,9 +122,8 @@ Enable presence queue events with `presence.with_telemetry(config)`.
 See [queue snapshots and labels](/guides/overload/#observe-capacity) for the
 snapshot functions, byte-accounting exclusions, and concurrent event ordering.
 
-The `:channel` event-name segment is retained for telemetry compatibility
-even though raw dispatch now owns routing. For an app `update`,
-`callback_result` describes the first response-like effect (`reply`,
+Join and message events use the `:channel` segment with both APIs. For an app
+`update`, `callback_result` describes the first response-like effect (`reply`,
 `reply_error`, or `push`), `no_reply` when none is returned, and `stop` for a
 socket stop.
 
@@ -95,7 +134,7 @@ are integers.
 
 Metadata values are atoms from fixed lists. They omit
 topics, socket IDs, payloads, and arbitrary error text, so the built-in labels
-remain bounded:
+stay low-cardinality:
 
 | Key | Values |
 |---|---|
@@ -110,19 +149,9 @@ remain bounded:
 | disconnect `reason` | `normal`, `heartbeat_timeout`, `shutdown`, `callback_error`, `admission_rejected`, `socket_process_down`, `encoding_error` |
 | broadcast `origin` | `local`, `remote` |
 
-Map future unknown values to an `"unknown"` label. Do not crash the handler.
-
-Third-party transports construct an opaque context with
-`transport.telemetry(sockets, transport.Custom)` and pass it to the shared
-server pipeline. All third-party implementations share the fixed `custom`
-label; the API does not accept transport-name strings. This keeps transport
-label cardinality bounded to three values and preserves the bundled `mist`
-and `ewe` labels.
-
-Custom contexts use the socket system's telemetry setting. With
-`beryl.with_telemetry`, they emit the same upgrade and inbound-frame events
-as bundled transports. Without it, shared setup and routing still work,
-but transport telemetry operations avoid clock calls and event construction.
+Map a value you do not recognize to an `"unknown"` label rather than crashing
+the handler. Every third-party transport reports under the one `custom`
+label; see [Build your own transport](/architecture/wire-and-transport/#build-your-own-transport).
 
 ### Socket lifetimes
 
@@ -150,7 +179,7 @@ Keep the exporter in your application:
 
 1. Attach one handler with `telemetry:attach_many/4`.
 2. Map each event to an application-owned counter or histogram. Preserve only
-   the bounded metadata above as labels.
+   the low-cardinality metadata above as labels.
 3. Convert native durations and update the in-memory metrics store, or send a
    message to a supervised metrics actor with a fixed queue limit.
 4. Expose the aggregator through your existing Prometheus HTTP endpoint,
@@ -203,15 +232,15 @@ those thresholds from observed workload behavior.
 
 ## Read runtime counts
 
-`beryl/snapshot.get(channels)` requests a point-in-time view from the
-socket runtime represented by `channels`:
+`beryl/snapshot.get(sockets)` requests a point-in-time view from the
+socket runtime represented by `sockets`:
 
 ```gleam
 import beryl/snapshot
 
-case snapshot.get(channels) {
+case snapshot.get(sockets) {
   Ok(current) -> {
-    let sockets = snapshot.connected_sockets(current)
+    let connected = snapshot.connected_sockets(current)
     let joined_pairs = snapshot.joined_socket_topic_pairs(current)
     let topics = snapshot.active_topics(current)
     // Publish these gauges through the application's metrics system.
@@ -220,7 +249,7 @@ case snapshot.get(channels) {
     // Supervisor restart or shutdown: report the scrape/poll as unavailable.
   }
   Error(snapshot.RequestTimedOut) -> {
-    // The bounded request was not serviced in approximately one second.
+    // The request was not serviced in approximately one second.
   }
 }
 ```

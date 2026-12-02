@@ -130,7 +130,7 @@ A successful `/stats` response is:
 }
 ```
 
-The numbers above illustrate the JSON shape, not expected values.
+The numbers above illustrate the JSON format, not expected values.
 `runtime_version` is `erlang:system_info(otp_release)`. The endpoint returns:
 
 | Status | Body | Cause |

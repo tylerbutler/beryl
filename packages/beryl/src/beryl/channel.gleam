@@ -1,7 +1,7 @@
 //// The channel composition surface: a channel is a topic pattern paired
 //// with a typed `join` callback and callbacks over private state.
 ////
-//// ## Shape
+//// ## Example
 ////
 //// ```gleam
 //// import beryl/channel
@@ -634,7 +634,7 @@ pub fn on_message(
 /// compose in one `List(Handler)`. Typing checks the server callback boundary;
 /// it does not prove client conformance, cross-subscriber schema agreement,
 /// or request-specific reply types. Keep outbound domain types and encoders
-/// in the application and use the existing action builders.
+/// in the application and build actions with the usual action builders.
 ///
 /// ```gleam
 /// channel.accept(initial_state)
@@ -688,7 +688,7 @@ pub fn on_info(
 /// A missing presence handle rejects the join. Source failure, subscription
 /// timeout, callback panic, or more than 64 pending change batches closes
 /// only this topic with an error. Rejoin to obtain a fresh snapshot.
-/// One large snapshot or metadata value is not bounded by that batch limit.
+/// The batch limit does not cap one large snapshot or metadata value.
 /// Subscription startup waits up to five seconds by default.
 ///
 /// Apply leaves before joins when maintaining a roster. A callback that
@@ -823,9 +823,8 @@ pub fn with_actions(
 /// Track this connection and send a Phoenix-compatible presence snapshot
 /// after an accepted join.
 ///
-/// A shorthand for existing presence actions, not a new presence lifecycle.
-/// Diff delivery and automatic cleanup also apply when using those actions
-/// directly.
+/// Returning the two presence actions described below does the same work.
+/// Diff delivery and automatic cleanup are the same whichever form you use.
 ///
 /// Requires a running presence actor attached with `beryl.with_presence_handle`.
 /// Without a handle, the runtime logs warnings and drops the presence actions;
@@ -942,7 +941,7 @@ pub fn handler(
 }
 
 // ---------------------------------------------------------------------------
-// Worker seam
+// Worker interface
 //
 // The runtime uses the package-internal types below. Each accepted join has
 // one non-generic `socket.Worker`. The runtime runs it in the process for that

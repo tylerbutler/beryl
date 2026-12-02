@@ -4,6 +4,7 @@ import a11yEmoji from "@fec/remark-a11y-emoji";
 import { defineConfig } from "astro/config";
 import starlightLinksValidator from "starlight-links-validator";
 import starlightLlmsTxt from "starlight-llms-txt";
+import remarkSourceRegions from "./plugins/source-regions.mjs";
 
 // https://astro.build/config
 export default defineConfig({
@@ -24,7 +25,7 @@ export default defineConfig({
 					"https://github.com/tylerbutler/beryl/edit/main/website/",
 			},
 			description:
-				"Type-safe real-time channels and presence for Gleam.",
+				"Type-safe real-time channels and presence for Gleam, compatible with Phoenix clients.",
 			// Green-based syntax themes so code tokens stay in the beryl
 			// palette instead of the default themes' neon purples.
 			expressiveCode: {
@@ -293,6 +294,7 @@ export default defineConfig({
 		smartypants: false,
 		remarkPlugins: [
 			a11yEmoji,
+			remarkSourceRegions,
 		],
 	},
 });

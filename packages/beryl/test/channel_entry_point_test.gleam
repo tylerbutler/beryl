@@ -117,7 +117,7 @@ pub fn child_spec_runs_the_same_lifecycle_through_both_supervised_paths_test() -
 }
 
 /// Join, exchange a message, then disconnect — the whole lifecycle, as a
-/// list of the frame shapes it produced.
+/// list of the frame formats it produced.
 fn drive_lifecycle(channels: beryl.Sockets) -> List(String) {
   let frames = helper.connect(channels, "s1")
   helper.join(channels, "s1", "room:a", "jr-1", "r-1")
