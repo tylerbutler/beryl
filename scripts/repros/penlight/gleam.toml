@@ -1,0 +1,11 @@
+name = "penlight_repro"
+version = "0.1.0"
+gleam = ">= 1.19.2"
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
+penlight = ">= 0.3.0 and < 0.3.1"

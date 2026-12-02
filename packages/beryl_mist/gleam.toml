@@ -22,6 +22,7 @@ gleam_otp = ">= 1.2.0 and < 2.0.0"
 aquamarine = { git = "https://github.com/tylerbutler/aquamarine.git", ref = "main" }
 gluegun = ">= 1.0.0 and < 2.0.0"
 glinter = ">= 2.19.0 and < 3.0.0"
+penlight = ">= 0.3.0 and < 1.0.0"
 
 [tools.licence_audit]
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
