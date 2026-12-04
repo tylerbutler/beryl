@@ -251,8 +251,17 @@ case snapshot.get(sockets) {
   Error(snapshot.RequestTimedOut) -> {
     // The request was not serviced in approximately one second.
   }
+  Error(snapshot.AdmissionRejected(reason)) -> {
+    // Report the scrape/poll as rejected and record the admission reason.
+  }
 }
 ```
+
+`AdmissionRejected(reason)` means the request did not enter the runtime queue.
+A full queue can reject a scrape while the runtime is still running. Record
+the admission reason and keep the last successful snapshot with its age, rather
+than publishing zero counts. Wait until the next scheduled poll instead of
+retrying immediately.
 
 The snapshot describes one socket runtime on one BEAM node. It is not an event
 stream or a single consistent view of the whole cluster. Aggregate gauges
