@@ -66,13 +66,19 @@ docs/              # ADRs, design docs, architecture deck, security docs
 ### Strict Import Boundaries
 
 **Transport packages (`beryl_mist`, `beryl_ewe`) MUST only import from the
-public `beryl/transport` SPI module.** They must never import:
+public transport SPI (`beryl/transport` and its submodules).** They must never import:
+- `beryl/app_supervisor`
+- `beryl/atomic_token`
 - `beryl/connection_limit`
 - `beryl/internal`
 - `beryl/log`
+- `beryl/outbound_budget`
+- `beryl/pubsub_membership`
+- `beryl/pubsub_native`
 - `beryl/rate_limit`
 - `beryl/runtime`
 - `beryl/telemetry`
+- `beryl/work_queue`
 
 These modules are declared as `internal_modules` in `packages/beryl/gleam.toml`
 and are hidden from the public API. Functions in `beryl/transport` that are
@@ -100,17 +106,28 @@ reference in `AcceptJoin` or `RejectJoin`.
 
 ### Transport SPI Contract
 
-A transport implementation must follow this lifecycle:
-1. **Admit**: call `transport.acquire_connection_slot` +
-   `transport.bind_connection_slot`
-2. **Own**: capture `transport.connection_owner` and monitor an `OwnerAlive` pid
-3. **Register atomically**: call `transport.admit_socket` with the captured
-   owner and closer; close on failure
-4. **Route**: decode inbound frames with `transport.active_codec`, route via
-   `transport.route_decoded` / `transport.route_binary`, shed over-rate frames
-   with `transport.new_message_limiter` / `transport.take_token`
-5. **Disconnect**: `transport.socket_disconnected` +
-   `transport.release_connection_slot`
+Use `beryl/transport/server` (imported as `server`) for the shared lifecycle:
+1. **Admit**: call `server.upgrade` for path, origin, version, client IP,
+   connection-limit, and `on_connect` checks. Pass the held connection permit
+   from its accept callback to the WebSocket connection process.
+2. **Initialize**: call `server.init_connection` in the connection process
+   with the permit, a `server.connect_seed`, and a `force_close` callback that
+   closes the underlying socket. It binds the permit, captures and monitors
+   the runtime, and registers the socket and closer against that runtime.
+   Select on the returned selector and handle its `server.SendRequest` values.
+3. **Route**: pass inbound frames to `server.handle_text_frame` /
+   `server.handle_binary_frame` for size checks, frame-rate limiting, decoding,
+   and routing. Keep the updated state on `server.Continue`; close on `server.Stop`.
+4. **Write**: send `server.SendText` / `server.SendBinary` frames and pass each
+   write result and its unchanged `bytes` charge to `server.finish_outbound_write`.
+   Handle its `Continue` / `Stop` result as above; close on `server.Close`.
+5. **Disconnect**: call `server.close_connection` from the close callback to
+   cancel outbound reservations, release the permit, and report the disconnect.
+
+For lower-level adapters, `transport.runtime_pid` returns the runtime PID to
+monitor before calling `transport.admit_socket`. Pass that exact PID as `owner`;
+refuse the connection on `Error(Nil)` and close it on the monitor's `Down`.
+Admission must not switch to a replacement runtime after a restart.
 
 ### Wire Protocol
 
@@ -197,7 +214,7 @@ it.
 - **`@internal` annotation** — hides functions from public docs while keeping
   them accessible to sibling modules within the same package
 - **App dispatch changes** — follow the existing event and effect handling
-  patterns in `beryl/event` and `beryl/runtime`
+  patterns in `beryl/socket` and `beryl/runtime`
 - **glinter** is enforced with `warnings_as_errors = true`. Key rules:
   `thrown_away_error`, `discarded_result`, `unused_exports`, `deep_nesting`,
   `prefer_guard_clause`, `error_context_lost`, `unqualified_import`,
