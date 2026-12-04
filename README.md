@@ -208,11 +208,31 @@ explains:
 ### Required: an edge proxy frame-size limit
 
 beryl applies `with_max_inbound_frame_bytes` only after the transport has
-assembled a frame, so the limit does **not** bound transport memory. In
-production, you **must** set a WebSocket frame or message size limit, and a
-matching size limit for the upgrade request, in an edge proxy or load balancer
-in front of beryl. See
+assembled a frame and performed any decompression. It limits message
+processing cost, **not transport memory**.
+
+The locked transports have different buffering limits. Ewe 9.0.0 / websocks
+4.0.1 enforce [dependency limits](https://hexdocs.pm/websocks/4.0.1/websocks.html#default_limits)
+of 16 MiB per frame and 64 MiB per reassembled message, independent of beryl's
+setting. Mist 6.0.3 / gramps 6.0.1 have no pre-buffer size cap: a large declared
+payload sent slowly or accumulated continuation fragments can exhaust node
+memory before beryl's callback runs. Connection-count limits and post-assembly
+rate limits do not prevent those allocations. Neither transport provides a
+total-memory guarantee.
+
+In production, you **must** configure an edge proxy or load balancer to reject
+oversized WebSocket frames and aggregate messages **before the BEAM node
+buffers them**, at or below `with_max_inbound_frame_bytes`. Also limit the
+HTTP upgrade request size. An HTTP body-size limit or a proxy product name
+alone does not establish WebSocket protection. If you negotiate compression,
+verify limits on decompressed messages too. See
 [Limit frame size at an edge proxy](https://beryl.tylerbutler.com/guides/production-hardening/#limit-frame-size-at-an-edge-proxy).
+
+The [frame-buffering follow-up](docs/security/frame-buffering-followup.md)
+records the Mist gap. Pre-buffer limits and upstream adoption remain tracked
+in [#198](https://github.com/tylerbutler/beryl/issues/198) and
+[#242](https://github.com/tylerbutler/beryl/issues/242); compression limitations
+remain tracked in [#243](https://github.com/tylerbutler/beryl/issues/243).
 
 For rate limits, connection limits, and origin checks against client abuse,
 see the
@@ -220,31 +240,17 @@ see the
 
 ## Contributing
 
-[DEV.md](DEV.md) covers prerequisites, workflows, and the release process.
-Install the pinned tools with [mise](https://mise.jdx.dev/), then download
-dependencies:
+[DEV.md](DEV.md) covers setup, commands, testing, and releases. Install Node.js
+and pnpm as described in its [prerequisites](DEV.md#prerequisites), then install
+the pinned tools with [mise](https://mise.jdx.dev/) and download dependencies:
 
 ```sh
 mise install
 just deps
 ```
 
-### Commands
-
-```sh
-just deps           # Download Gleam and pnpm dependencies
-just build          # Build all packages
-just test           # Run workspace tests, including beryl's serial and distributed lanes
-just check          # Type check
-just format         # Format code
-just protocol-test  # Test beryl_protocol on Erlang and JavaScript
-just beam-check     # Check Erlang FFI with Dialyzer and Xref
-just docs           # Build Gleam docs and regenerate the website reference
-just ci             # Run the main CI checks
-```
-
-`just test` does not cover every example or benchmark. The directory contracts
-below list their own checks.
+Follow the [daily workflow](DEV.md#daily-workflow) for checks before committing.
+The directory contracts below describe their additional checks and side effects.
 
 ### Repository layout
 
@@ -260,30 +266,15 @@ below list their own checks.
 
 ### Commits and releases
 
-Pull request titles follow
-[Conventional Commits](https://www.conventionalcommits.org/); commitlint checks
-them. Version bumps come from [trellis](https://trellis.tylerbutler.com)
-changelog fragments, not from commit types. See
-[When a fragment is required](DEV.md#when-a-fragment-is-required).
+Use [Conventional Commits](https://www.conventionalcommits.org/) for PR titles.
+[trellis](https://trellis.tylerbutler.com) selects versions from changelog
+fragments; see [When a fragment is required](DEV.md#when-a-fragment-is-required).
+The [release process](DEV.md#release-process) creates package tags and GitHub
+releases through a release PR. Hex.pm publishing is disabled.
 
-GitHub Actions runs these workflows:
-
-- **CI:** Runs for each push and pull request to `main`.
-- **PR validation:** Checks the PR title with commitlint, checks workspace
-  rules with `trellis doctor`, and checks changelog fragments with
-  `trellis changelog check`.
-- **Release:** trellis maintains a release PR from unreleased changelog
-  fragments.
-- **Publish:** Merging the release PR creates package tags and GitHub releases.
-  Hex.pm publishing is disabled.
-
-The workflows use these repository secrets:
-
-| Secret | Purpose |
-|--------|---------|
-| `RELEASE_APP_ID` | ID of the GitHub App that opens and updates the release PR |
-| `RELEASE_APP_PRIVATE_KEY` | Private key for that GitHub App |
-| `HEXPM_API_KEY` | Read-only Hex API key that CI and release jobs use to download dependencies |
+For automation settings, see the [workflow definitions](.github/workflows/).
+The release workflow uses `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for
+its GitHub App. CI and release jobs use `HEXPM_API_KEY` only to read dependencies.
 
 ## License
 
