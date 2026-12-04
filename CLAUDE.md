@@ -14,9 +14,9 @@ monorepo with three releasable packages and two bundled workspace packages:
   typed events/effects, presence, PubSub, wire protocol, abuse controls,
   transport SPI)
 - **`packages/beryl_mist`** — Mist WebSocket transport (module `beryl_mist`),
-  built on the public `beryl/transport` SPI
+  built on the public `beryl/transport` SPI and `beryl/transport/server`
 - **`packages/beryl_ewe`** — Ewe WebSocket transport (module `beryl_ewe`),
-  built on the public `beryl/transport` SPI; mirrors the `beryl_mist` API
+  built on the same public transport SPI; mirrors the `beryl_mist` API
 
 The root `gleam.toml` is workspace configuration only (`[tools.trellis]`);
 per-package manifests live in each package directory.
@@ -74,32 +74,47 @@ measurement limits.
 ```
 gleam.toml                         # Workspace config only ([tools.trellis])
 packages/
+├── beryl_heirloom/                # Typed ETS ownership (bundled with beryl)
 ├── beryl_protocol/                # Portable protocol core (Erlang and JavaScript)
 ├── beryl/                         # Core library package
 │   ├── gleam.toml
 │   ├── src/
 │   │   ├── beryl.gleam            # Main public API (config, supervised, stop, broadcast)
-│   │   ├── beryl_ffi.erl          # Erlang FFI (timing, admission atomics, validated PubSub coercion)
+│   │   ├── beryl_error_ffi.erl    # Erlang error descriptions
+│   │   ├── beryl_ffi.erl          # Erlang process and callback helpers
+│   │   ├── beryl_presence_read_ffi.erl  # ETS presence read model
+│   │   ├── beryl_presence_state_ffi.erl # Presence state interop
 │   │   ├── beryl_pubsub_ffi.erl   # Small PubSub startup and OTP compatibility FFI
+│   │   ├── beryl_pubsub_supervisor.erl # PubSub scope supervision
+│   │   ├── beryl_telemetry_ffi.erl # Telemetry and mailbox measurements
+│   │   ├── beryl_work_queue_ffi.erl # Work queue storage and accounting
 │   │   └── beryl/
+│   │       ├── app_supervisor.gleam # App supervision (internal)
+│   │       ├── atomic_token.gleam # Single-use admission tokens (internal)
+│   │       ├── channel.gleam      # Typed channel composition API
 │   │       ├── connection_limit.gleam  # Connection limit enforcement (internal)
 │   │       ├── error.gleam        # Shared error types/helpers
-│   │       ├── event.gleam        # Typed app-dispatch events, effects, refs, and senders
 │   │       ├── group.gleam        # Named channel groups
 │   │       ├── internal.gleam     # Internal helpers (internal)
 │   │       ├── log.gleam          # Logging helpers (internal)
+│   │       ├── outbound_budget.gleam # Outbound frame/byte accounting (internal)
+│   │       ├── overload.gleam     # Admission errors and queue limits
 │   │       ├── presence.gleam     # Presence tracking (CRDT-backed actor)
 │   │       ├── pubsub.gleam       # Public PubSub abstraction (pg-based)
-│   │       ├── pubsub_memberships.gleam # Typed membership and recovery actor
-│   │       ├── pubsub_native.gleam # Internal pg and raw-send wrappers
+│   │       ├── pubsub_membership.gleam # Membership and recovery actor (internal)
+│   │       ├── pubsub_native.gleam # pg and raw-send wrappers (internal)
 │   │       ├── rate_limit.gleam   # Rate limiting helpers (internal)
 │   │       ├── runtime.gleam      # App-dispatch socket/topic runtime (internal)
 │   │       ├── snapshot.gleam     # Runtime snapshot API
-│   │       ├── telemetry.gleam    # Internal telemetry schema
+│   │       ├── socket.gleam       # Typed app-dispatch events, effects, refs, and senders
+│   │       ├── telemetry.gleam    # Telemetry schema (internal)
 │   │       ├── topic.gleam        # Topic pattern matching
 │   │       ├── transport.gleam    # Public transport SPI (used by beryl_mist/beryl_ewe)
 │   │       ├── wire.gleam         # Wire protocol (JSON encode/decode)
+│   │       ├── work_queue.gleam   # Work admission and lifecycle (internal)
 │   │       ├── presence/wire.gleam    # Presence wire format helpers
+│   │       ├── transport/origin.gleam # Origin policies and checks
+│   │       ├── transport/server.gleam # Shared upgrade, connection, and frame lifecycle
 │   │       └── wire/codec.gleam   # Wire codec helpers
 │   └── test/                      # Core tests + Erlang test FFI helpers
 ├── beryl_mist/                    # Mist WebSocket transport package
@@ -122,12 +137,14 @@ website/                           # Astro/Starlight docs site (not a member)
 
 ### Core Layers
 
-1. **App Dispatch Runtime** (`beryl`, `beryl/event`, internal `beryl/runtime`)
+1. **App Dispatch Runtime** (`beryl`, `beryl/socket`, internal `beryl/runtime`)
 2. **PubSub** (`beryl/pubsub`) - pg-based process groups
 3. **Presence** - CRDT-backed actor using `lattice_presence/presence_state` (`beryl/presence`)
 4. **Groups** (`beryl/group`) - Named channel groups for broadcast
-5. **Transport SPI** (`beryl/transport`) - public contract for transports;
-   `beryl_mist` and `beryl_ewe` consume only public beryl API
+5. **Transport SPI** (`beryl/transport` and its submodules) - public contract
+   for transports; `beryl_ewe` and `beryl_mist` use `beryl/transport/server`
+   for shared upgrade, connection, and frame handling. See the Transport SPI
+   Contract in `AGENTS.md` for the lifecycle and lower-level ownership rules.
 
 ### Dependencies
 
@@ -214,9 +231,11 @@ installed in CI via `.github/actions/mise`.
   in headings; preserve exact code identifiers and quoted text
 - Use sentence case for website page titles, section headings, callout titles,
   and sidebar labels
-- beryl's internal modules (`connection_limit`, `internal`, `log`,
-  `rate_limit`, `runtime`, `telemetry`) must not be imported by other
-  packages; transports use the `beryl/transport` SPI
+- beryl's internal modules (`app_supervisor`, `atomic_token`,
+  `connection_limit`, `internal`, `log`, `outbound_budget`,
+  `pubsub_membership`, `pubsub_native`, `rate_limit`, `runtime`, `telemetry`,
+  `work_queue`) must not be imported by other packages; transports use only
+  `beryl/transport` and its public submodules
 
 ## Commit Messages
 
