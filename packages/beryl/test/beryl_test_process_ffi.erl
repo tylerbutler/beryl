@@ -4,7 +4,9 @@
          queue_call_lifecycle/0, publication_cleanup_races/0,
          stale_lifecycle_signals/3, monitored_by_count/1, monitor_count/1,
          suspend_process/1, resume_process/1, socket_queue/2,
-         socket_actor/2, worker_report_pending/3, queue_ledger_bytes/1]).
+         socket_actor/2, worker_report_pending/3, queue_ledger_bytes/1,
+         socket_subject/2, socket_shutdown_snapshot/2,
+         awaiting_stopping_worker/1, socket_control_counts/2]).
 
 queue_ledger_bytes({Table, _, _, _, _, _, _}) ->
     [{state, State}] = ets:lookup(Table, state),
@@ -25,6 +27,83 @@ socket_queue(Router, SocketId) ->
 socket_actor(Router, SocketId) ->
     {_, Owner, _, _, _, _, _} = socket_queue(Router, SocketId),
     Owner.
+
+%% Regression-only inspection. Layout mismatches, missing actors, process exits
+%% and system-message timeouts are test failures, not empty snapshots.
+%% worker_reports is appended before role: the earlier indices stay fixed.
+runtime_state(Pid) ->
+    State = sys:get_state(Pid, 1000),
+    true = is_tuple(State)
+        andalso (tuple_size(State) =:= 24 orelse tuple_size(State) =:= 25)
+        andalso element(1, State) =:= state,
+    State.
+
+%% Return the real Subject from SocketActorRef, never a reconstructed subject
+%% or an identity conversion of a private record into an invented Gleam type.
+-spec socket_subject(pid(), binary()) -> {subject, pid(), reference()}.
+socket_subject(Router, SocketId) when is_binary(SocketId) ->
+    State = runtime_state(Router),
+    {router_role, Actors, Monitors, _StopReply, _StopFinalized} =
+        element(tuple_size(State), State),
+    true = is_map(Actors) andalso is_map(Monitors),
+    {socket_actor_ref, Subject, Pid, ActorMonitor, AdmissionMonitor,
+     _Admission, Close, _Queue, _Topics, _ConnectedAt} = maps:get(SocketId, Actors),
+    true = is_pid(Pid) andalso is_reference(ActorMonitor)
+        andalso is_reference(AdmissionMonitor) andalso is_function(Close, 0),
+    {subject, Pid, Tag} = Subject,
+    true = is_reference(Tag),
+    Subject.
+
+%% sys:get_state is a between-turn barrier: observing WorkerWait here proves
+%% the actor has actually parked, rather than merely entered on_terminate.
+%% Do not use this once synchronous stopping wait has begun; it cannot reply
+%% to system messages until that turn finishes.
+-spec socket_shutdown_snapshot(pid(), binary()) ->
+    {boolean(), non_neg_integer(), boolean()}.
+socket_shutdown_snapshot(SocketPid, SocketId) when is_binary(SocketId) ->
+    State = runtime_state(SocketPid),
+    Suspended = element(20, State),
+    Queued = element(21, State),
+    Stopping = element(23, State),
+    true = is_map(Suspended) andalso is_map(Queued) andalso is_boolean(Stopping),
+    IsWorkerWait = case maps:find(SocketId, Suspended) of
+        {ok, {suspension, {worker_wait, _Topic, _Worker, _JoinRef,
+                          _Reason, _Continuation}, _Timer, _Stack}} -> true;
+        {ok, {suspension, {presence_wait, _OperationId, _Operation},
+              _Timer, _Stack}} -> false;
+        error -> false
+    end,
+    {IsWorkerWait, length(maps:get(SocketId, Queued, [])), Stopping}.
+
+%% One bounded-depth VM stack sample, no sleeps or internal polling. The
+%% caller owns the polling deadline and worker gate. A dead actor is not
+%% waiting; observing true is only a point-in-time scheduling observation.
+-spec awaiting_stopping_worker(pid()) -> boolean().
+awaiting_stopping_worker(SocketPid) ->
+    case process_info(SocketPid, current_stacktrace) of
+        {current_stacktrace, Stack} ->
+            lists:any(fun
+                ({'beryl@runtime', await_worker_message, 4, _Location}) -> true;
+                (_) -> false
+            end, Stack);
+        undefined -> false
+    end.
+
+%% Inspect without consuming. Only the exact socket Subject tag and the two
+%% nullary runtime control constructors count; unrelated mailbox traffic does
+%% not. The caller must suspend the actor if it needs stable mailbox counts.
+-spec socket_control_counts(pid(), {subject, pid(), reference()}) ->
+    {non_neg_integer(), non_neg_integer()}.
+socket_control_counts(SocketPid, {subject, SocketPid, Tag})
+        when is_reference(Tag) ->
+    {messages, Messages} = process_info(SocketPid, messages),
+    lists:foldl(fun
+        ({MessageTag, work_available}, {Wakes, Ticks}) when MessageTag =:= Tag ->
+            {Wakes + 1, Ticks};
+        ({MessageTag, work_recovery_tick}, {Wakes, Ticks}) when MessageTag =:= Tag ->
+            {Wakes, Ticks + 1};
+        (_, Counts) -> Counts
+    end, {0, 0}, Messages).
 
 worker_report_pending(Router, SocketId, Worker) ->
     {Table, _, _, _, _, _, _} = socket_queue(Router, SocketId),

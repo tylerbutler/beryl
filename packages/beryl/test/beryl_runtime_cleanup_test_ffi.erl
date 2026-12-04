@@ -3,15 +3,15 @@
          with_full_router/2, down_pending/2, metadata/0, assert_monitor_index/2]).
 
 %% Regression-only full-state inspection, NEVER a measurement barrier.
-%% Match the private State's exact tag/arity (23 fields), final role field,
+%% Match the private State's exact tag/arity (24 fields), final role field,
 %% RouterRole's four fields, and SocketActorRef's nine fields. No state or
 %% invented custom type crosses back to Gleam: success is exactly nil.
 -spec assert_monitor_index(pid(), [{binary(), pid()}]) -> nil.
 assert_monitor_index(Router, ExpectedActors) ->
     State = sys:get_state(Router, 1000),
-    true = is_tuple(State) andalso tuple_size(State) =:= 24
+    true = is_tuple(State) andalso tuple_size(State) =:= 25
         andalso element(1, State) =:= state,
-    {router_role, Actors, Monitors, _StopReply, _StopFinalized} = element(24, State),
+    {router_role, Actors, Monitors, _StopReply, _StopFinalized} = element(25, State),
     true = is_map(Actors) andalso is_map(Monitors),
     Expected = maps:from_list(ExpectedActors),
     true = map_size(Expected) =:= length(ExpectedActors),
