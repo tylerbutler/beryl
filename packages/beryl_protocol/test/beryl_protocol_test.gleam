@@ -1,5 +1,6 @@
 import beryl_protocol as protocol
 import gleam/dynamic
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -676,6 +677,67 @@ fn drain_failure_updates_the_terminal_reason(mode: protocol.CloseMode) -> Nil {
     apply(state, protocol.DrainFinished(cleanup, protocol.Normal), 0)
   after_cleanup |> should.equal(state)
   Nil
+}
+
+fn populated(mode: protocol.CloseMode) -> protocol.State {
+  let assert Ok(config) =
+    protocol.with_limits(protocol.config(), 256, 64, 33, 2, 60_000)
+  let assert Ok(state) = protocol.new(config, "populated", 0)
+  int.range(1, 33, state, fn(state, index) {
+    let #(state, _) = join(state, "room:" <> int.to_string(index), "join", mode)
+    state
+  })
+}
+
+pub fn below_pending_limit_join_preserves_memberships_test() -> Nil {
+  let state = populated(protocol.InvalidateImmediately)
+  let #(state, channel, operation) = request_join(state, "room:new", "new")
+  protocol.pending_join(state, "room:new")
+  |> should.equal(Ok(#(channel, operation)))
+  protocol.channel(state, "room:1") |> should.be_ok
+  protocol.pending_count(state) |> should.equal(1)
+}
+
+pub fn below_pending_limit_message_retains_reply_capability_test() -> Nil {
+  let state = populated(protocol.InvalidateImmediately)
+  let #(state, operation) = request(state, "room:1", "request")
+  protocol.reply_pending(state, operation) |> should.be_true
+  protocol.pending_count(state) |> should.equal(1)
+}
+
+pub fn saturated_join_and_message_preserve_disconnect_result_test() -> Nil {
+  list.each(
+    [protocol.InvalidateImmediately, protocol.DrainBeforeCleanup],
+    fn(mode) {
+      let state = populated(mode)
+      let #(state, _) = request(state, "room:1", "first")
+      let #(state, _) = request(state, "room:1", "second")
+      protocol.pending_count(state) |> should.equal(2)
+      let expected =
+        protocol.step(
+          state,
+          protocol.Disconnect(protocol.Fault("pending_capacity")),
+          0,
+        )
+      expected |> should.be_ok
+      list.each(
+        [
+          protocol.Join("room:new", dynamic.nil(), Some("new"), Some("join")),
+          protocol.Message(
+            "room:1",
+            "command",
+            dynamic.nil(),
+            None,
+            Some("third"),
+          ),
+        ],
+        fn(decoded) {
+          protocol.step(state, protocol.Receive(decoded), 0)
+          |> should.equal(expected)
+        },
+      )
+    },
+  )
 }
 
 pub fn pending_capacity_closes_and_cleanup_returns_ledger_to_zero_test() -> Nil {
