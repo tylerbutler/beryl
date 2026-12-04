@@ -668,8 +668,8 @@ pub fn restart_prune_updates_read_model_count_test() -> Nil {
 //
 // Both tests below hold the actor busy from *inside* a test-supplied
 // `with_on_diff` callback rather than any production-only message or API:
-// `on_diff` already runs synchronously, on the actor process, before the
-// read model is published and before the triggering call replies, so a
+// `on_diff` already runs synchronously on the actor process, before a local
+// mutation publishes or replies, and after a remote merge publishes, so a
 // callback that blocks is a legitimate (if deliberately slow) user of the
 // existing public API. Synchronization uses subjects exclusively -- the
 // test always waits on an `entered` signal sent from inside the callback
@@ -759,7 +759,7 @@ pub fn reads_stay_responsive_while_actor_mailbox_is_blocked_test() -> Nil {
   |> should.equal(Ok(owner_before))
 }
 
-pub fn remote_callback_blocks_publication_and_later_mutations_test() -> Nil {
+pub fn remote_publication_precedes_callback_and_later_mutations_test() -> Nil {
   let pubsub_instance = test_pubsub("slow_remote_callback")
   let entered = process.new_subject()
   let receiver_config =
@@ -814,7 +814,7 @@ pub fn remote_callback_blocks_publication_and_later_mutations_test() -> Nil {
     5,
   )
 
-  presence_count(receiver, "room:remote") |> should.equal(0)
+  presence_count(receiver, "room:remote") |> should.equal(1)
   presence_count(receiver, "room:local") |> should.equal(0)
   process.receive(local_done, 0) |> should.equal(Error(Nil))
   process.is_alive(owner_before) |> should.be_true

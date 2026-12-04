@@ -22,8 +22,11 @@ new_table(Name) ->
 %% `get_count/2` can fetch it in isolation via `ets:lookup_element/4`,
 %% without copying the entry list out of the table.
 put_topic(Table, Topic, Count, Entries) ->
-    true = ets:insert(Table, {Topic, Count, Entries}),
-    nil.
+    try ets:insert(Table, {Topic, Count, Entries}) of
+        true -> {ok, nil}
+    catch
+        error:badarg -> {error, read_table_unavailable}
+    end.
 
 %% Remove a topic's snapshot entirely (used once a topic has no entries
 %% left) so a missing topic reads as empty only because the table itself
