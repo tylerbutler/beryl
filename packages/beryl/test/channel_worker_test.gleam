@@ -7,6 +7,7 @@
 //// tests pin that topology through beryl's public transport SPI.
 
 import beryl
+import beryl/app_supervisor
 import beryl/channel
 import beryl/overload
 import beryl/presence
@@ -24,6 +25,7 @@ import gleam/list
 import gleam/option.{None}
 import gleam/string
 import gleeunit/should
+import rasa/monotonic
 import test_helper
 import unitest
 
@@ -50,6 +52,27 @@ fn socket_queue(
 
 @external(erlang, "beryl_test_process_ffi", "socket_actor")
 fn socket_actor(router: process.Pid, socket_id: String) -> process.Pid
+
+@external(erlang, "beryl_test_process_ffi", "socket_subject")
+fn socket_subject(
+  router: process.Pid,
+  socket_id: String,
+) -> process.Subject(runtime.Message(Nil))
+
+@external(erlang, "beryl_test_process_ffi", "socket_shutdown_snapshot")
+fn socket_shutdown_snapshot(
+  actor: process.Pid,
+  socket_id: String,
+) -> #(Bool, Int, Bool)
+
+@external(erlang, "beryl_test_process_ffi", "awaiting_stopping_worker")
+fn awaiting_stopping_worker(actor: process.Pid) -> Bool
+
+@external(erlang, "beryl_test_process_ffi", "socket_control_counts")
+fn socket_control_counts(
+  actor: process.Pid,
+  subject: process.Subject(runtime.Message(Nil)),
+) -> #(Int, Int)
 
 @external(erlang, "beryl_test_process_ffi", "worker_report_pending")
 fn worker_report_pending(
@@ -1084,6 +1107,272 @@ pub fn stopping_beryl_while_a_leave_is_parked_lets_on_terminate_finish_test() ->
   helper.recv(frames) |> string.contains("\"r-2\"") |> should.be_true
   helper.recv(frames) |> string.contains("phx_close") |> should.be_true
   wait_until_dead(a)
+}
+
+pub fn stopping_a_parked_worker_discards_queued_socket_work_test() -> Nil {
+  use <- unitest.tag("serial")
+  list.each([False, True], fn(queued_stop) {
+    use logs <- test_helper.with_capture()
+    test_helper.with_isolated_caller(5000, fn() {
+      let gate = new_gate()
+      let entered = process.new_subject()
+      let joined = process.new_subject()
+      let callbacks = process.new_subject()
+      let closed = process.new_subject()
+      let stop_reply: process.Subject(app_supervisor.StopCompletion) =
+        process.new_subject()
+      let channels =
+        helper.start(config(), [
+          channel.handler("room:*", fn(context) {
+            process.send(joined, context.topic)
+            channel.accept(Nil)
+            |> channel.on_message(fn(_, message) {
+              process.send(callbacks, message.event)
+              channel.next(Nil, [])
+            })
+            |> channel.on_terminate(fn(_, _) {
+              case context.topic {
+                "room:a" -> {
+                  process.send(entered, Nil)
+                  wait_for_gate(gate)
+                }
+                _ -> Nil
+              }
+              []
+            })
+          }),
+        ])
+      let frames = process.new_subject()
+      let assert Ok(router) = transport.runtime_pid(channels)
+      transport.admit_socket(
+        sockets: channels,
+        owner: router,
+        socket_id: "s1",
+        send: fn(frame) {
+          process.send(frames, frame)
+          Ok(Nil)
+        },
+        send_binary: fn(_) { Ok(Nil) },
+        codec: None,
+        seed: socket.empty_seed(),
+        close: fn() { process.send(closed, Nil) },
+      )
+      |> should.equal(Ok(Nil))
+      helper.join(channels, "s1", "room:a", "j", "join")
+      let _ = helper.recv(frames)
+      process.receive(joined, 1000) |> should.equal(Ok("room:a"))
+      helper.join(channels, "s1", "room:b", "b", "join-b")
+      let _ = helper.recv(frames)
+      process.receive(joined, 1000) |> should.equal(Ok("room:b"))
+      let actor = socket_actor(router, "s1")
+      let subject = socket_subject(router, "s1")
+      let queue = socket_queue(router, "s1")
+      helper.leave(channels, "s1", "room:a", "j", "leave")
+      process.receive(entered, 1000) |> should.equal(Ok(Nil))
+      socket_shutdown_snapshot(actor, "s1") |> should.equal(#(True, 0, False))
+
+      let assert Ok(late_join) =
+        wire.decode_message("[\"late\",\"late\",\"room:late\",\"phx_join\",{}]")
+      process.send(subject, runtime.RouteDecoded("s1", late_join))
+      process.send(
+        subject,
+        runtime.HandleBinary("s1", <<
+          0,
+          0,
+          0,
+          6,
+          6,
+          "room:b":utf8,
+          "binary":utf8,
+          1,
+          2,
+          3,
+        >>),
+      )
+      case queued_stop {
+        False -> process.send(subject, runtime.SocketDisconnected("s1"))
+        True -> Nil
+      }
+      let queued_count = case queued_stop {
+        True -> 2
+        False -> 3
+      }
+      socket_shutdown_snapshot(actor, "s1")
+      |> should.equal(#(True, queued_count, False))
+      // Inbox work must also stay parked after phase one, even when its wake survives.
+      work_queue.send(queue, runtime.RouteDecoded("s1", late_join))
+      |> should.equal(Ok(Nil))
+      case queued_stop {
+        True ->
+          work_queue.send(queue, runtime.Stop(stop_reply))
+          |> should.equal(Ok(Nil))
+        False -> Nil
+      }
+      process.send(subject, runtime.FinalizeForStop)
+      test_helper.wait_until(fn() { awaiting_stopping_worker(actor) }, 1000, 1)
+      release_gate(gate)
+      socket_shutdown_snapshot(actor, "s1") |> should.equal(#(False, 0, True))
+      beryl.stop(channels) |> should.equal(Ok(Nil))
+      process.receive(joined, 0) |> should.equal(Error(Nil))
+      process.receive(callbacks, 0) |> should.equal(Error(Nil))
+      process.receive(stop_reply, 0) |> should.equal(Error(Nil))
+      process.receive(closed, 1000) |> should.equal(Ok(Nil))
+      process.receive(closed, 0) |> should.equal(Error(Nil))
+      helper.recv(frames) |> string.contains("\"leave\"") |> should.be_true
+      helper.recv(frames) |> string.contains("phx_close") |> should.be_true
+      helper.recv(frames) |> string.contains("phx_close") |> should.be_true
+      helper.recv_none(frames)
+    })
+    assert_no_abnormal_socket_sweep(logs)
+  })
+}
+
+fn assert_no_abnormal_socket_sweep(
+  logs: process.Selector(test_helper.CapturedLog),
+) -> Nil {
+  case process.selector_receive(logs, 0) {
+    Ok(captured) -> {
+      captured.message
+      |> should.not_equal("Socket actor exited without reporting; sweeping")
+      assert_no_abnormal_socket_sweep(logs)
+    }
+    Error(Nil) -> Nil
+  }
+}
+
+pub fn stopping_worker_wait_applies_output_published_during_the_wait_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let gate = new_gate()
+  let entered = process.new_subject()
+  let terminated = process.new_subject()
+  let channels =
+    helper.start(config(), [
+      channel.handler("room:*", fn(_) {
+        channel.accept(Nil)
+        |> channel.on_message(fn(_, message) {
+          process.send(entered, Nil)
+          wait_for_gate(gate)
+          channel.next(Nil, [
+            channel.reply_ok(message.reply, json.string("committed")),
+          ])
+        })
+        |> channel.on_terminate(fn(_, reason) {
+          process.send(terminated, reason)
+          []
+        })
+      }),
+    ])
+  let frames = helper.connect(channels, "s1")
+  helper.join(channels, "s1", "room:a", "j", "join")
+  let _ = helper.recv(frames)
+  let assert Ok(router) = transport.runtime_pid(channels)
+  let actor = socket_actor(router, "s1")
+  let subject = socket_subject(router, "s1")
+  helper.push(channels, "s1", "room:a", "hold", "callback")
+  process.receive(entered, 1000) |> should.equal(Ok(Nil))
+  helper.leave(channels, "s1", "room:a", "j", "leave")
+  test_helper.wait_until(
+    fn() { socket_shutdown_snapshot(actor, "s1") == #(True, 0, False) },
+    1000,
+    1,
+  )
+  process.send(subject, runtime.FinalizeForStop)
+  test_helper.wait_until(fn() { awaiting_stopping_worker(actor) }, 1000, 1)
+  release_gate(gate)
+  process.receive(terminated, 1000) |> should.equal(Ok(socket.Normal))
+  helper.recv(frames) |> string.contains("\"leave\"") |> should.be_true
+  helper.recv(frames) |> string.contains("\"committed\"") |> should.be_true
+  helper.recv(frames) |> string.contains("phx_close") |> should.be_true
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  process.receive(terminated, 0) |> should.equal(Error(Nil))
+  helper.recv_none(frames)
+}
+
+pub fn stopping_worker_wait_preserves_queue_controls_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let gate = new_gate()
+  let entered = process.new_subject()
+  let controls = process.new_subject()
+  let terminated = process.new_subject()
+  let channels =
+    helper.start(config() |> beryl.with_heartbeat(timeout_milliseconds: 1000), [
+      channel.handler("room:*", fn(context) {
+        channel.accept(Nil)
+        |> channel.on_terminate(fn(_, reason) {
+          case context.topic {
+            "room:a" -> {
+              process.send(entered, Nil)
+              wait_for_gate(gate)
+            }
+            _ -> process.send(terminated, reason)
+          }
+          []
+        })
+      }),
+    ])
+  let frames = process.new_subject()
+  let assert Ok(router) = transport.runtime_pid(channels)
+  transport.admit_socket(
+    sockets: channels,
+    owner: router,
+    socket_id: "s1",
+    send: fn(frame) {
+      case
+        string.contains(frame, "\"phx_close\"")
+        && string.contains(frame, "\"room:a\"")
+      {
+        True -> {
+          let subject = socket_subject(router, "s1")
+          process.send(controls, socket_control_counts(process.self(), subject))
+        }
+        False -> Nil
+      }
+      process.send(frames, frame)
+      Ok(Nil)
+    },
+    send_binary: fn(_) { Ok(Nil) },
+    codec: None,
+    seed: socket.empty_seed(),
+    close: fn() { Nil },
+  )
+  |> should.equal(Ok(Nil))
+  helper.join(channels, "s1", "room:a", "j", "join")
+  let _ = helper.recv(frames)
+  helper.join(channels, "s1", "room:b", "b", "join-b")
+  let _ = helper.recv(frames)
+  let actor = socket_actor(router, "s1")
+  let subject = socket_subject(router, "s1")
+  helper.leave(channels, "s1", "room:a", "j", "leave")
+  process.receive(entered, 1000) |> should.equal(Ok(Nil))
+  socket_shutdown_snapshot(actor, "s1") |> should.equal(#(True, 0, False))
+  // Let the heartbeat deadline expire while the real WorkerWait defers it.
+  let expired_at = monotonic.time(monotonic.Millisecond) + 1001
+  test_helper.wait_until(
+    fn() { monotonic.time(monotonic.Millisecond) >= expired_at },
+    1500,
+    5,
+  )
+  process.send(subject, runtime.FinalizeForStop)
+  test_helper.wait_until(fn() { awaiting_stopping_worker(actor) }, 1000, 1)
+  list.each(list.repeat(runtime.WorkAvailable, 3), process.send(subject, _))
+  process.send(subject, runtime.WorkRecoveryTick)
+  process.send(subject, runtime.CheckHeartbeats)
+  release_gate(gate)
+  let assert Ok(#(wakes, ticks)) = process.receive(controls, 1000)
+  should.be_true(wakes >= 3)
+  should.be_true(ticks >= 1)
+  helper.recv(frames) |> string.contains("\"leave\"") |> should.be_true
+  helper.recv(frames) |> string.contains("phx_close") |> should.be_true
+  // Phase-one actors must still consume peer teardown broadcasts.
+  beryl.broadcast(channels, "room:b", "peer-left", json.null())
+  |> should.equal(Ok(Nil))
+  helper.recv(frames) |> string.contains("\"peer-left\"") |> should.be_true
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  process.receive(terminated, 1000) |> should.equal(Ok(socket.Shutdown))
+  helper.recv(frames) |> string.contains("phx_close") |> should.be_true
+  helper.recv_none(frames)
 }
 
 pub fn stopping_beryl_bounds_a_blocking_terminate_inside_the_drain_test() -> Nil {

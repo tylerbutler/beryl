@@ -295,6 +295,8 @@ type State(model, message) {
     /// are then fire-and-forget: there is no longer a runtime to deliver
     /// the acknowledgement to.
     stopping: Bool,
+    /// Worker reports and inbox wakes, separate from socket shutdown controls.
+    worker_reports: Subject(Message(message)),
     /// The process's topology-specific state. A socket actor is this same
     /// `State` with exactly one entry in `sockets`; router-only shutdown and
     /// actor-index fields cannot be constructed for that role.
@@ -398,10 +400,9 @@ type WorkerObserver {
 ///   and finish inside its drain even when the presence actor is wedged
 ///   (the `shutdown_while_*_pending` tests). A turn blocked for up to
 ///   `presence_op_timeout_ms` overruns the stop drain instead.
-/// - A closing worker's in-flight `WorkerRan` reports arrive on the same
-///   subject as every other socket message. Completing the close in order
-///   requires deferring the unmatched messages — the `queued`/`drain`
-///   machinery — which a selective receive on one subject cannot express.
+/// - A closing worker's in-flight `WorkerRan` reports share the admitted
+///   inbox with socket work. Completing the close in order requires deferring
+///   unmatched messages with the `queued`/`drain` machinery.
 type Suspension(message) {
   Suspension(
     waiting: Waiting,
@@ -727,6 +728,7 @@ pub fn start_named(
         queued: dict.new(),
         unacknowledged_tracks: dict.new(),
         stopping: False,
+        worker_reports: process.new_subject(),
         role: RouterRole(
           socket_actors: dict.new(),
           socket_monitors: dict.new(),
@@ -886,6 +888,7 @@ fn start_socket_actor(
       |> result.map_error(overload.describe),
     )
     let acknowledgement_subject = process.new_subject()
+    let worker_reports = process.new_subject()
     let inbox =
       work_queue.new(
         config.socket_queue_limits,
@@ -903,7 +906,7 @@ fn start_socket_actor(
         factory_supervisor.worker_child(fn(spawn) {
           start_worker(
             opener.open,
-            subject,
+            worker_reports,
             inbox,
             config.worker_queue_limits,
             config.effect_limits,
@@ -948,6 +951,7 @@ fn start_socket_actor(
         queued: dict.new(),
         unacknowledged_tracks: dict.new(),
         stopping: False,
+        worker_reports: worker_reports,
         role: SocketActorRole(router:, phase: Booting, workers:),
       )
     // Keep cooperative cleanup between turns; the guardian can kill this
@@ -959,6 +963,7 @@ fn start_socket_actor(
     // `Down` message belongs to a topic worker for this socket.
     process.new_selector()
     |> process.select(subject)
+    |> process.select(worker_reports)
     |> process.select_map(acknowledgement_subject, PresenceAcknowledged)
     |> process.select_map(failures, observation_failure_message)
     |> process.select_specific_monitor(monitor, fn(_) { RouterDown })
@@ -1065,9 +1070,14 @@ fn disconnect_socket_actor(
 fn handle_queued_work(
   state: State(model, message),
 ) -> actor.Next(State(model, message), Message(message)) {
-  use <- bool.lazy_guard(when: dict.size(state.suspended) > 0, return: fn() {
-    handle_suspended_work(state)
-  })
+  let stopping_socket = case state.role {
+    SocketActorRole(..) -> state.stopping
+    RouterRole(..) -> False
+  }
+  use <- bool.lazy_guard(
+    when: stopping_socket || dict.size(state.suspended) > 0,
+    return: fn() { handle_suspended_work(state) },
+  )
   case state.current_work {
     Some(reservation) -> work_queue.release(state.inbox, reservation)
     None -> Nil
@@ -2894,7 +2904,7 @@ fn await_worker_message(
   let awaited = worker.pid
   let received =
     process.new_selector()
-    |> process.select_map(state.self_subject, Ok)
+    |> process.select_map(state.worker_reports, Ok)
     |> process.select_specific_monitor(worker.monitor, Error)
     |> process.selector_receive(int.max(0, deadline - monotonic_time_ms()))
   case received {
@@ -3073,6 +3083,7 @@ fn handle_heartbeat(
 fn handle_check_heartbeats(
   state: State(model, message),
 ) -> State(model, message) {
+  use <- bool.guard(when: state.stopping, return: state)
   let state =
     list.fold(dict.keys(state.sockets), state, fn(state, socket_id) {
       // Presence waits retain the host's time-limited deferral before eviction.
@@ -7639,6 +7650,11 @@ fn start_worker(
               Some(reservation),
             ),
           )
+          |> result.map(fn(reservation) {
+            // Stopping waits do not select the inbox's ordinary socket wake.
+            process.send(socket, WorkAvailable)
+            reservation
+          })
         },
         release_output: fn(reservation) {
           work_queue.release(socket_queue, reservation)
@@ -8961,6 +8977,10 @@ fn resume_worker_close(
             | WorkRecoveryTick -> #(split.0, [message, ..split.1])
           }
         })
+      let others = case state.stopping {
+        True -> list.filter(others, is_worker_report)
+        False -> others
+      }
       let state =
         State(
           ..state,
@@ -8993,8 +9013,19 @@ fn resume_worker_close(
           ),
           ..list.append(report_release_steps(message), suspension.stack)
         ])
-      drain_queue(run(state, socket_id, steps), socket_id)
+      let state = run(state, socket_id, steps)
+      case state.stopping {
+        True -> state
+        False -> drain_queue(state, socket_id)
+      }
     }
+  }
+}
+
+fn is_worker_report(message: Message(message)) -> Bool {
+  case message {
+    WorkerReport(..) -> True
+    _ -> False
   }
 }
 
