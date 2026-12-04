@@ -7,6 +7,7 @@
 //// shares.
 
 import beryl/transport/origin
+import gleam/list
 import gleam/option.{None, Some}
 import gleeunit/should
 
@@ -22,6 +23,8 @@ pub fn same_authority_matches_host_ignoring_scheme_test() -> Nil {
   same_authority("http://app.example.com", "app.example.com") |> should.be_true
 
   same_authority("https://app.example.com", "app.example.com") |> should.be_true
+
+  same_authority("HtTpS://APP.Example.COM", "app.example.com") |> should.be_true
 }
 
 pub fn same_authority_rejects_cross_origin_test() -> Nil {
@@ -31,6 +34,20 @@ pub fn same_authority_rejects_cross_origin_test() -> Nil {
 
 pub fn same_authority_matches_non_default_port_test() -> Nil {
   same_authority("http://127.0.0.1:8080", "127.0.0.1:8080") |> should.be_true
+}
+
+pub fn same_authority_matches_explicit_default_ports_test() -> Nil {
+  same_authority("http://app.example.com:80", "app.example.com:80")
+  |> should.be_true
+  same_authority("https://app.example.com:443", "app.example.com:443")
+  |> should.be_true
+}
+
+pub fn same_authority_matches_ipv6_authority_test() -> Nil {
+  same_authority("https://[2001:DB8::1]", "[2001:db8::1]") |> should.be_true
+  same_authority("http://[::1]:8080", "[::1]:8080") |> should.be_true
+  same_authority("http://[::1]:8080", "[::1]:9090") |> should.be_false
+  same_authority("https://[::1]:443", "[::1]") |> should.be_false
 }
 
 pub fn same_authority_rejects_port_mismatch_test() -> Nil {
@@ -62,6 +79,39 @@ pub fn same_authority_rejects_malformed_origin_test() -> Nil {
 
   // Scheme present but no host authority.
   same_authority("https://", "app.example.com") |> should.be_false
+}
+
+pub fn same_authority_rejects_non_http_schemes_test() -> Nil {
+  ["", "javascript", "file", "ftp", "ws", "wss", "https:"]
+  |> list.each(fn(scheme) {
+    same_authority(scheme <> "://app.example.com", "app.example.com")
+    |> should.be_false
+  })
+}
+
+pub fn same_authority_rejects_paths_test() -> Nil {
+  ["/", "/path", "//other.example.com", "/?query#fragment"]
+  |> list.each(fn(path) {
+    same_authority("https://app.example.com" <> path, "app.example.com")
+    |> should.be_false
+  })
+}
+
+pub fn same_authority_rejects_userinfo_query_and_fragment_test() -> Nil {
+  [
+    "user@app.example.com",
+    "user:password@app.example.com",
+    "app.example.com?",
+    "app.example.com?query",
+    "app.example.com#",
+    "app.example.com#fragment",
+  ]
+  |> list.each(fn(authority) {
+    // Invalid Origin syntax must fail even if Host has the same value.
+    same_authority("https://" <> authority, authority) |> should.be_false
+    same_authority("https://" <> authority, "app.example.com")
+    |> should.be_false
+  })
 }
 
 pub fn same_authority_matches_forwarded_host_authority_test() -> Nil {
@@ -132,4 +182,13 @@ pub fn allow_all_admits_everything_test() -> Nil {
     host: Some("app.example.com"),
   )
   |> should.be_true
+}
+
+pub fn explicit_policies_do_not_apply_same_authority_validation_test() -> Nil {
+  let origin_value = "javascript://app.example.com/path"
+  [origin.AllowAll, origin.AllowList([origin_value])]
+  |> list.each(fn(policy) {
+    origin.allowed(policy: policy, origin: Some(origin_value), host: None)
+    |> should.be_true
+  })
 }

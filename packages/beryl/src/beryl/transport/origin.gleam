@@ -31,8 +31,9 @@ pub type OriginPolicy {
   /// This is the default. It checks authority, not the full browser origin:
   /// `http` and `https` origins with the same authority are both admitted.
   ///
-  /// A malformed or opaque `Origin` (e.g. `null` from a sandboxed iframe, or a
-  /// value with no host) is rejected. Comparison is over the full `host:port`
+  /// Only HTTP(S) origins without userinfo, paths, queries, or fragments are
+  /// accepted. Malformed or opaque origins (e.g. `null` from a sandboxed
+  /// iframe) are rejected. Comparison is over the full `host:port`
   /// authority, so an explicit port must match on both sides. Default ports
   /// are not normalized: `example.com:443` does not match `example.com`.
   ///
@@ -101,20 +102,20 @@ fn same_authority(origin: String, host: String) -> Bool {
   }
 }
 
-/// Extract the lower-cased authority (`host[:port]`) from an `Origin` header
-/// value, stripping the `scheme://` prefix. Returns `Error(Nil)` for values
-/// without a scheme-delimited host (malformed or opaque origins such as
-/// `null`).
+/// Extract the lower-cased authority (`host[:port]`) from an HTTP(S) `Origin`
+/// without userinfo, paths, queries, or fragments.
 fn origin_authority(origin: String) -> Result(String, Nil) {
-  use #(_scheme, rest) <- result.try(string.split_once(origin, "://"))
-  // An Origin has no path, but strip a trailing path defensively.
-  let authority = case string.split_once(rest, "/") {
-    Ok(#(authority, _path)) -> authority
-    Error(Nil) -> rest
-  }
-  case authority {
-    "" -> Error(Nil)
-    _ -> Ok(string.lowercase(authority))
+  use #(scheme, authority) <- result.try(string.split_once(origin, "://"))
+  case string.lowercase(scheme) {
+    "http" | "https" ->
+      case
+        authority == ""
+        || list.any(["@", "/", "?", "#"], string.contains(authority, _))
+      {
+        True -> Error(Nil)
+        False -> Ok(string.lowercase(authority))
+      }
+    _ -> Error(Nil)
   }
 }
 
