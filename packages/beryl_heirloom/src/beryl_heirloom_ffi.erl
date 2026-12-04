@@ -164,7 +164,8 @@ validate_instance_transfer(NativeTable, Candidate, PreviousOwner, Data) ->
     try ets:info(Candidate, id) of
         undefined -> {error, invalid_table};
         Table when Table =:= Candidate ->
-            case transfer_table_matches(NativeTable, Table) of
+            case transfer_table_matches(NativeTable, Table)
+                 andalso table_owner(Table) =:= self() of
                 false -> {error, invalid_table};
                 true when not is_pid(PreviousOwner) ->
                     {error, invalid_previous_owner};
