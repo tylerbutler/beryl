@@ -672,7 +672,6 @@ pub fn can_push(state: State, channel: Channel) -> Bool {
   })
 }
 
-// nolint: unused_exports -- host API used by beryl's callback wrapper
 /// Retrieve the outstanding authorization handle for a host callback.
 pub fn pending_join(
   state: State,
@@ -931,9 +930,9 @@ fn begin_join(
       ]),
     ),
   )
-  use <- bool.guard(
+  use <- bool.lazy_guard(
     when: pending_count(state) >= state.config.max_pending,
-    return: disconnect(state, Fault("pending_capacity")),
+    return: fn() { disconnect(state, Fault("pending_capacity")) },
   )
   use <- bool.guard(
     when: state.next_channel >= maximum_integer,
@@ -1116,9 +1115,9 @@ fn begin_message(
           ]),
         ),
       )
-      use <- bool.guard(
+      use <- bool.lazy_guard(
         when: pending_count(state) >= state.config.max_pending,
-        return: disconnect(state, Fault("pending_capacity")),
+        return: fn() { disconnect(state, Fault("pending_capacity")) },
       )
       use #(state, operation) <- result.map(allocate(state, channel))
       #(

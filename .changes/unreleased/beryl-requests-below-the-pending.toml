@@ -1,0 +1,6 @@
+package = "beryl"
+kind = "Performance"
+body = """
+#### Requests below the pending limit skip connection cleanup.
+
+Successful joins and referenced messages no longer build and discard disconnect actions for every channel. Pending-limit saturation still closes the connection with the same actions."""
