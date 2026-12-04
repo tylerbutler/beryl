@@ -6,13 +6,14 @@ import {
 	runInDurableObject,
 } from "cloudflare:test";
 import { Socket } from "phoenix";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import * as bridge from "../build/dev/javascript/portable_channels/portable_channels.mjs";
 import { WorkerTransport } from "./transport.mjs";
 
 const clients = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const socket of clients.splice(0)) socket.disconnect();
 	await reset();
 });
@@ -40,6 +41,21 @@ function connect(code, token = "test-only-credential") {
 	const channel = socket.channel(`match:${code}`, { token });
 	socket.connect();
 	return { socket, channel, stub: env.MATCHES.getByName(code) };
+}
+
+function heartbeat(format) {
+	const ref = "heartbeat-ref";
+	if (format === "text") {
+		return JSON.stringify([null, ref, "phoenix", "heartbeat", {}]);
+	}
+	return new Uint8Array([
+		0,
+		0,
+		ref.length,
+		7,
+		9,
+		...new TextEncoder().encode(`${ref}phoenixheartbeat`),
+	]).buffer;
 }
 
 test("requires upgrades and rejects credentials in the URL", async () => {
@@ -313,4 +329,145 @@ test("answers heartbeats with their original Phoenix reference", async () => {
 		event: "phx_reply",
 		payload: { status: "ok", response: {} },
 	});
+});
+
+test.each(["not JSON", new Uint8Array([0]).buffer])(
+	"drops a malformed frame %j without closing its session",
+	async (frame) => {
+		const { channel, stub } = connect("malformed-frame");
+		await pushResult(channel.join());
+		await runInDurableObject(stub, async (instance, state) => {
+			const server = state.getWebSockets()[0];
+			const session = instance.sessions.get(server);
+			await instance.webSocketMessage(server, frame);
+			expect(instance.sessions.get(server)).toBe(session);
+		});
+		expect(await pushResult(channel.push("snapshot", {}))).toMatchObject({
+			revision: 0,
+		});
+	},
+);
+
+test.each(["text", "binary"])(
+	"a backward-clock %s heartbeat closes only the affected session once",
+	async (format) => {
+		const { socket, channel, stub } = connect("backward-clock");
+		socket.makeRef();
+		await pushResult(channel.join());
+		const attachment = await runInDurableObject(stub, (_instance, state) =>
+			state.getWebSockets()[0].deserializeAttachment().protocol,
+		);
+		const peer = connect("backward-clock");
+		await pushResult(peer.channel.join());
+		expect(peer.channel.joinRef()).not.toBe(channel.joinRef());
+		const closed = new Promise((resolve) =>
+			socket.onClose((event) => {
+				socket.disconnect();
+				resolve(event);
+			}),
+		);
+		await runInDurableObject(stub, async (instance, state) => {
+			const server = state.getWebSockets().find(
+				(socket) => socket.deserializeAttachment().protocol === attachment,
+			);
+			const other = state.getWebSockets().find((socket) => socket !== server);
+			const close = vi.spyOn(server, "close");
+			const send = vi.spyOn(server, "send");
+			const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+			try {
+				await instance.webSocketMessage(server, heartbeat(format));
+			} finally {
+				clock.mockRestore();
+			}
+			expect(instance.sessions.has(server)).toBe(false);
+			expect(instance.sessions.has(other)).toBe(true);
+			await instance.webSocketMessage(server, heartbeat(format));
+			await instance.webSocketClose(server, 1000, "Already closed");
+			await instance.webSocketError(server);
+			expect(close).toHaveBeenCalledExactlyOnceWith(1011, "Reconnect required");
+			expect(send).not.toHaveBeenCalled();
+			close.mockRestore();
+			send.mockRestore();
+		});
+		expect(await closed).toMatchObject({ code: 1011 });
+		expect(await pushResult(peer.channel.push("snapshot", {}))).toMatchObject({
+			revision: 0,
+		});
+	},
+);
+
+test.each(["message", "alarm", "close"])(
+	"a failed attachment write during %s closes only that session without retrying",
+	async (event) => {
+		const { socket, channel, stub } = connect("failed-checkpoint");
+		socket.makeRef();
+		await pushResult(channel.join());
+		const attachment = await runInDurableObject(stub, (_instance, state) =>
+			state.getWebSockets()[0].deserializeAttachment().protocol,
+		);
+		const peer = connect("failed-checkpoint");
+		await pushResult(peer.channel.join());
+		expect(peer.channel.joinRef()).not.toBe(channel.joinRef());
+		const closed = new Promise((resolve) =>
+			socket.onClose((event) => {
+				socket.disconnect();
+				resolve(event);
+			}),
+		);
+		await runInDurableObject(stub, async (instance, state) => {
+			const server = state.getWebSockets().find(
+				(socket) => socket.deserializeAttachment().protocol === attachment,
+			);
+			const other = state.getWebSockets().find((socket) => socket !== server);
+			const checkpoint = vi
+				.spyOn(server, "serializeAttachment")
+				.mockImplementation(() => {
+					throw new Error("Attachment write failed");
+				});
+			const close = vi.spyOn(server, "close");
+			const send = vi.spyOn(server, "send");
+			try {
+				if (event === "message") {
+					await instance.webSocketMessage(server, heartbeat("text"));
+				} else if (event === "alarm") {
+					await instance.alarm();
+				} else {
+					await instance.webSocketClose(server, 1011, "Reconnect required");
+				}
+				expect(instance.sessions.has(server)).toBe(false);
+				expect(instance.sessions.has(other)).toBe(true);
+				expect(checkpoint).toHaveBeenCalledTimes(1);
+				expect(close).toHaveBeenCalledExactlyOnceWith(1011, "Reconnect required");
+				expect(send).not.toHaveBeenCalled();
+			} finally {
+				checkpoint.mockRestore();
+				close.mockRestore();
+				send.mockRestore();
+			}
+		});
+		expect(await closed).toMatchObject({ code: 1011 });
+		expect(await pushResult(peer.channel.push("snapshot", {}))).toMatchObject({
+			revision: 0,
+		});
+	},
+);
+
+test("normal transport close cleans up and closes the socket only once", async () => {
+	const { socket, channel, stub } = connect("normal-close");
+	await pushResult(channel.join());
+	const closed = new Promise((resolve) =>
+		socket.onClose((event) => {
+			socket.disconnect();
+			resolve(event);
+		}),
+	);
+	await runInDurableObject(stub, async (instance, state) => {
+		const server = state.getWebSockets()[0];
+		const close = vi.spyOn(server, "close");
+		await instance.webSocketClose(server, 1000, "Client left");
+		expect(instance.sessions.has(server)).toBe(false);
+		await instance.webSocketClose(server, 1000, "Client left");
+		expect(close).toHaveBeenCalledExactlyOnceWith(1000, "Client left");
+	});
+	expect(await closed).toMatchObject({ code: 1000, reason: "Client left" });
 });

@@ -58,6 +58,11 @@ rejoin for unrecoverable application work and a reconnect for invalid
 attachments or backward clock data. Each rejoin validates the credential and
 returns a fresh authoritative snapshot.
 
+Malformed frames are dropped without closing a healthy session. Fatal protocol
+errors or attachment-write failures remove and close only the affected session,
+without requiring a final checkpoint. Other sockets keep their membership and
+can continue to send commands.
+
 The object uses one alarm for the earliest connection deadline. Heartbeats
 refresh that connection's deadline; application messages do not. Channel
 leave, disconnect, and heartbeat expiry do not remove a player from the roster.
@@ -86,6 +91,8 @@ client. It forces Durable Object eviction to test restoration, lost work,
 heartbeats, and command retries. It also checks version rejection before
 upgrade and the exact leave-reply and terminal references. Shared Phoenix
 fixtures check Roost framing.
+Host regressions cover malformed frames, backward-clock heartbeats, and failed
+attachment writes without interrupting unrelated sockets.
 No test needs a Cloudflare account.
 
 ## Subdirectories and boundaries
