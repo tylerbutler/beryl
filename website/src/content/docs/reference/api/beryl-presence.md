@@ -693,21 +693,24 @@ Set the callback for diffs from local changes, remote merges, or replica
 
  The callback runs synchronously on the presence actor, for both local
  mutations (`track`/`update`/`untrack`/`untrack_all`, and the asynchronous
- mutations the runtime issues for presence effects) and remote merges,
- before the affected topics' read-model snapshots are (re)published and
+ mutations the runtime issues for presence effects),
+ before the affected topics' read-model snapshots are published and
  before the triggering call replies or the mutation is acknowledged.
- This ordering is the same for local and remote diffs.
+ Remote merges and replica availability changes publish the affected
+ snapshots before invoking the callback. If publication fails, the actor
+ stops without invoking the callback or notifying observers.
 
  If the callback reads presence state through the same
  `Presence` handle (`list`, `get_by_key`, `count`) for a topic this diff
- changes, it observes the *previous* snapshot. It does not observe the
- snapshot that the diff will produce. Read the entries and counts you need
+ changes, it observes the *previous* snapshot for a local mutation, and the
+ new snapshot for a remote merge or availability change. Read the entries
+ and counts you need
  directly from the `Diff` argument (via
  `diff_joins`/`diff_leaves`) instead of re-reading through `presence`
  inside the callback.
 
  Keep the callback fast and non-blocking. It runs on the actor process.
- A slow or blocking callback delays that topic's read-model publish,
+ A slow or blocking callback delays a local mutation's read-model publish,
  the reply to (or acknowledgement of) the mutating operation, and every
  other message behind it in the actor's mailbox. Concurrent
  `list`/`get_by_key`/`count` calls from other processes do not use the
