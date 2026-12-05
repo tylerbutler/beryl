@@ -1,5 +1,154 @@
 # beryl changelog
 
+## v0.6.3 - 2026-12-05
+
+### Added
+
+#### Trusted client-IP extraction is available for both transports.
+
+Use `beryl/transport/server.with_client_ip_extractor` to supply an
+operator-validated client address for per-IP concurrency and connection-attempt
+rate limits. TCP peer addressing remains the default; forwarded headers remain
+untrusted without an explicit proxy policy.
+
+When either per-IP control is enabled, unavailable addresses and extractor
+failures now reject upgrades with HTTP 403 and distinct telemetry outcomes
+instead of sharing an `"unknown"` bucket. Without either control, address
+availability is not required and total connection ceilings still apply.
+
+
+### Changed
+
+#### ETS table builders use Builder and new.
+
+  In `beryl_heirloom`, replace `spec(name, table_type)` with
+  `new(name, table_type)`, and the `Spec` type with `Builder`. The `with_*`
+  functions, `without_heir`, and `create` take a `Builder`. Table defaults
+  and behavior do not change.
+
+  ```gleam
+  heirloom.new("scores", heirloom.Set)
+  |> heirloom.with_access(heirloom.Private)
+  |> heirloom.create
+  ```
+
+#### Millisecond labels and fields are spelled out.
+
+  Names that ended in `_ms` now end in `_milliseconds`. Replace
+  `beryl.with_heartbeat(timeout_ms:)` with
+  `beryl.with_heartbeat(timeout_milliseconds:)`, and read
+  `overload.Occupancy.oldest_age_milliseconds` in place of `oldest_age_ms`.
+
+  In `beryl_protocol`, use `with_heartbeat_timeout(timeout_milliseconds:)`,
+  `with_limits(heartbeat_timeout_milliseconds:)`,
+  `Deadline(deadline_milliseconds:)`, and the `HeartbeatTimeoutMilliseconds`
+  configuration limit. Invalid-limit errors now name the
+  `heartbeat_timeout_milliseconds` limit. Values are still milliseconds.
+
+#### PubSub type names use the Pubsub spelling.
+
+  Replace `pubsub.PubSub`, `PubSubConfig`, `PubSubError`, and `PubSubFrom`
+  with `pubsub.Pubsub`, `PubsubConfig`, `PubsubError`, and `PubsubFrom`. The
+  type names now match the `beryl/pubsub` module and the `with_pubsub`
+  functions. Behavior does not change.
+
+#### Reference and metadata names are spelled out.
+
+  Labels, fields, and functions that used `ref` now use `reference`, and names
+  that used `join_ref` now use `join_reference`. This changes the
+  `beryl/wire/codec.inbound` and `apply_encode_*` labels, the
+  `beryl/wire.binary_push` and `binary_reply` labels, and the
+  `beryl_protocol` message fields. `codec.inbound_ref` and
+  `codec.inbound_join_ref` are now `inbound_reference` and
+  `inbound_join_reference`. `beryl_protocol.joined_ref`, `instance_ref`, and
+  `stale_join_ref` are now `joined_reference`, `instance_reference`, and
+  `stale_join_reference`. `presence.UnknownRef(ref:)` is now
+  `presence.UnknownReference(reference:)`.
+
+  Presence metadata uses `metadata` in place of `meta`. Update
+  `presence.PresenceEntry(metadata:)`, `socket.PresenceTrack(metadata:)`, and
+  `channel.with_presence(metadata:)`.
+
+  The wire format does not change. Phoenix clients still receive `join_ref`,
+  `ref`, and `metas`, and `beryl_protocol.export` snapshots keep their keys.
+
+#### Supervision builders use the name supervised.
+
+  Replace `beryl.child_spec`, `channel.child_spec`, `presence.child_spec`, and
+  `group.child_spec` with `supervised` in the same module. Replace
+  `group.child_spec_with_config` with `group.supervised_with_config`, and
+  `channel.ChildSpecError` with `channel.ChildSpecificationError`. The names
+  now match the `supervised` functions in gleam_otp. Arguments, labels, and
+  return values do not change.
+
+  ```gleam
+  let assert Ok(#(sockets, child_specification)) =
+    beryl.supervised(config, init: init, update: update)
+  ```
+
+#### Telemetry and log labels are spelled out.
+
+  The transport upgrade `outcome` value `auth_rejected` is now
+  `authentication_rejected`. The `[:beryl, :queue, :occupancy]` measurement
+  `oldest_age_ms` is now `oldest_age_milliseconds`. Presence log metadata uses
+  `operation_id` in place of `op_id`.
+
+  Update telemetry handlers, dashboards, and log queries that match the old
+  values. Event names and the other labels do not change.
+
+#### The warning log level uses the name WarningLevel.
+
+  Replace `beryl.WarnLevel` with `beryl.WarningLevel`. The name now matches
+  the `Warning` level in palabres and Erlang's `logger`. Log output does not
+  change.
+
+
+### Fixed
+
+#### Connection limiter checkpoints use supervised ownership.
+
+A private checkpoint table now passes through a supervised manager when the
+limiter restarts, without a persistent-term registry. Counts, held reservations,
+and rate buckets still survive limiter-worker failures. Shutdown releases the
+table. A manager failure restarts the limiter with empty admission state,
+including counts for connections that remain open.
+
+#### Presence recovers when remote publication loses its read table.
+
+Remote synchronization and replica-down handling now stop a presence actor
+whose read table is unavailable, so supervision can rebuild it. Remote
+callbacks and observers run only after successful publication, preventing
+repeated notifications for an unpublished change.
+
+#### Shutdown keeps queued application work stopped.
+
+Stopping beryl while a channel worker finishes a leave no longer runs queued
+application frames or disconnect work. Socket actors retain their queue
+notifications and recovery timers, so shutdown broadcasts still arrive and
+each transport closes once.
+
+#### Admitted sockets close when their transport owner exits.
+
+When a transport owner exits without its normal close callback, beryl now
+removes its socket and topic memberships before heartbeat eviction. Accepted
+work drains before the application receives one normal `Closed` event per
+joined topic. Connection capacity remains reusable, and healthy peers stay
+connected.
+
+
+### Performance
+
+#### Socket cleanup no longer scans unrelated actors or topics.
+
+beryl looks up exiting socket actors by monitor and removes only their indexed
+topic memberships. Normal disconnects, actor crashes, and abandoned admissions
+no longer require whole-router actor or topic scans. Abnormal-disconnect
+telemetry uses the same per-socket membership set.
+
+Cleanup still handles missing leave updates and rejects delayed signals from
+removed actors. Admission-owner loss retains ordered disconnect, and public
+APIs are unchanged.
+
 ## v0.6.2 - 2026-11-23
 
 ### Fixed
