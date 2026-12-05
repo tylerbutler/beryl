@@ -367,14 +367,18 @@ effects, so clients can receive the same change more than once.
 
 The presence actor calls `on_diff` for each local change or remote merge that
 produces a non-empty diff, so rapid changes do not lose diffs. It calls the
-function before it publishes new read-model snapshots and before it replies to
-the source call. If the callback calls `list`, `get_by_key`, or `count` for an
-affected topic, it reads the previous snapshot. Read the change from the
+function before it publishes a local mutation's read-model snapshots and before
+it replies to the source call. Remote merges and replica availability changes
+publish their snapshots before the callback. If that publication fails, the actor
+stops without calling `on_diff` or notifying observers, so supervision can rebuild
+the read table. If the callback calls `list`, `get_by_key`, or `count` for an
+affected topic, it reads the previous snapshot for a local mutation and the new
+snapshot for a remote change. Read the change from the
 `Diff` argument with `diff_topics`, `diff_joins`, and `diff_leaves`.
 
 Keep the callback short and non-blocking. Enqueue a small message to an
 application-owned worker with a queue limit and return. Do not make network calls or
-synchronously mutate the same presence actor. A slow callback delays snapshot
+synchronously mutate the same presence actor. A slow callback delays local snapshot
 publication, the source call reply or runtime mutation acknowledgement, and
 all later actor messages, including mutations for unrelated topics.
 

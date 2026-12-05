@@ -24,6 +24,21 @@ fn delete_gone_table() -> Result(Nil, ReadTableWriteError)
 @external(erlang, "beryl_presence_read_test_ffi", "delete_unowned_table")
 fn delete_unowned_table() -> Result(Nil, ReadTableWriteError)
 
+@external(erlang, "beryl_presence_read_test_ffi", "put_topic")
+fn put_topic(
+  entries: List(presence.PresenceEntry),
+) -> Result(Nil, ReadTableWriteError)
+
+@external(erlang, "beryl_presence_read_test_ffi", "put_gone_table")
+fn put_gone_table(
+  entries: List(presence.PresenceEntry),
+) -> Result(Nil, ReadTableWriteError)
+
+@external(erlang, "beryl_presence_read_test_ffi", "put_unowned_table")
+fn put_unowned_table(
+  entries: List(presence.PresenceEntry),
+) -> Result(Nil, ReadTableWriteError)
+
 pub fn main() -> Nil {
   unitest.main()
 }
@@ -1236,6 +1251,21 @@ pub fn deleting_absent_topic_from_valid_read_table_succeeds_test() -> Nil {
 pub fn invalid_read_table_deletions_return_errors_test() -> Nil {
   delete_gone_table() |> should.equal(Error(ReadTableUnavailable))
   delete_unowned_table() |> should.equal(Error(ReadTableUnavailable))
+}
+
+pub fn writing_owned_read_table_replaces_the_topic_snapshot_test() -> Nil {
+  put_topic([presence.PresenceEntry("session", "user", json.null())])
+  |> should.equal(Ok(Nil))
+}
+
+pub fn writing_deleted_read_table_returns_error_test() -> Nil {
+  put_gone_table([presence.PresenceEntry("session", "user", json.null())])
+  |> should.equal(Error(ReadTableUnavailable))
+}
+
+pub fn writing_unowned_read_table_returns_error_test() -> Nil {
+  put_unowned_table([presence.PresenceEntry("session", "user", json.null())])
+  |> should.equal(Error(ReadTableUnavailable))
 }
 
 pub fn multiple_presence_actors_have_independent_read_tables_test() -> Nil {

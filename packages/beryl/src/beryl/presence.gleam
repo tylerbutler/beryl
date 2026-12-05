@@ -447,8 +447,8 @@ pub opaque type Config {
     call_timeout_ms: Int,
     /// Optional callback invoked immediately when a merge produces a non-empty diff.
     /// This ensures no diffs are lost when multiple merges occur in rapid succession.
-    /// Runs synchronously on the actor, strictly before the read model is
-    /// republished for the topics the diff touches -- see `with_on_diff`.
+    /// Runs synchronously on the actor. Publication ordering depends on
+    /// whether the change is local or remote -- see `with_on_diff`.
     on_diff: Option(fn(Diff) -> Nil),
     queue_limits: overload.Limits,
     telemetry: Bool,
@@ -633,7 +633,7 @@ fn ffi_put_topic(
   topic: String,
   count: Int,
   entries: List(PresenceEntry),
-) -> Nil
+) -> Result(Nil, ReadTableWriteError)
 
 @external(erlang, "beryl_presence_read_ffi", "delete_topic")
 fn ffi_delete_topic(
@@ -664,10 +664,7 @@ fn publish_topic(
     })
   case entries {
     [] -> ffi_delete_topic(table, topic)
-    _ -> {
-      ffi_put_topic(table, topic, list.length(entries), entries)
-      Ok(Nil)
-    }
+    _ -> ffi_put_topic(table, topic, list.length(entries), entries)
   }
 }
 
@@ -910,21 +907,24 @@ pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
 ///
 /// The callback runs synchronously on the presence actor, for both local
 /// mutations (`track`/`update`/`untrack`/`untrack_all`, and the asynchronous
-/// mutations the runtime issues for presence effects) and remote merges,
-/// before the affected topics' read-model snapshots are (re)published and
+/// mutations the runtime issues for presence effects),
+/// before the affected topics' read-model snapshots are published and
 /// before the triggering call replies or the mutation is acknowledged.
-/// This ordering is the same for local and remote diffs.
+/// Remote merges and replica availability changes publish the affected
+/// snapshots before invoking the callback. If publication fails, the actor
+/// stops without invoking the callback or notifying observers.
 ///
 /// If the callback reads presence state through the same
 /// `Presence` handle (`list`, `get_by_key`, `count`) for a topic this diff
-/// changes, it observes the *previous* snapshot. It does not observe the
-/// snapshot that the diff will produce. Read the entries and counts you need
+/// changes, it observes the *previous* snapshot for a local mutation, and the
+/// new snapshot for a remote merge or availability change. Read the entries
+/// and counts you need
 /// directly from the `Diff` argument (via
 /// `diff_joins`/`diff_leaves`) instead of re-reading through `presence`
 /// inside the callback.
 ///
 /// Keep the callback fast and non-blocking. It runs on the actor process.
-/// A slow or blocking callback delays that topic's read-model publish,
+/// A slow or blocking callback delays a local mutation's read-model publish,
 /// the reply to (or acknowledgement of) the mutating operation, and every
 /// other message behind it in the actor's mailbox. Concurrent
 /// `list`/`get_by_key`/`count` calls from other processes do not use the
@@ -1115,13 +1115,19 @@ fn build_presence(
 fn request_snapshots(
   actor_state: ActorState,
   pubsub_instance: Pubsub(SyncPayload),
-) -> Result(ActorState, pubsub.PubsubError) {
-  use members <- result.try(pubsub.subscribers(pubsub_instance, sync_topic))
+) -> Result(ActorState, SyncServiceError) {
+  use members <- result.try(
+    pubsub.subscribers(pubsub_instance, sync_topic)
+    |> result.map_error(SyncPubsubFailed),
+  )
   let members =
     members
     |> list.filter(fn(member) { member != process.self() })
     |> set.from_list
-  let actor_state = reconcile_membership(actor_state, members)
+  use actor_state <- result.try(
+    reconcile_membership(actor_state, members)
+    |> result.map_error(SyncReadPublicationFailed),
+  )
   Ok(case actor_state.sync {
     None -> actor_state
     Some(sync) -> {
@@ -1142,9 +1148,11 @@ fn request_snapshots(
   })
 }
 
-fn defer_snapshot_round(actor_state: ActorState) -> ActorState {
-  let actor_state = reconcile_membership(actor_state, set.new())
-  case actor_state.sync {
+fn defer_snapshot_round(
+  actor_state: ActorState,
+) -> Result(ActorState, ReadTableWriteError) {
+  use actor_state <- result.try(reconcile_membership(actor_state, set.new()))
+  Ok(case actor_state.sync {
     Some(sync) ->
       ActorState(
         ..actor_state,
@@ -1153,31 +1161,36 @@ fn defer_snapshot_round(actor_state: ActorState) -> ActorState {
         ),
       )
     None -> actor_state
-  }
+  })
 }
 
 fn reconcile_membership(
   actor_state: ActorState,
   members: Set(process.Pid),
-) -> ActorState {
+) -> Result(ActorState, ReadTableWriteError) {
   case actor_state.sync {
-    None -> actor_state
+    None -> Ok(actor_state)
     Some(sync) ->
-      dict.fold(sync.owners, actor_state, fn(actor_state, base, owner) {
+      dict.fold(sync.owners, Ok(actor_state), fn(outcome, base, owner) {
+        use actor_state <- result.try(outcome)
         case set.contains(members, owner.pid) {
-          True -> actor_state
+          True -> Ok(actor_state)
           False -> hide_replica(actor_state, base)
         }
       })
   }
 }
 
-fn hide_replica(actor_state: ActorState, base: String) -> ActorState {
+fn hide_replica(
+  actor_state: ActorState,
+  base: String,
+) -> Result(ActorState, ReadTableWriteError) {
   case actor_state.sync {
-    None -> actor_state
+    None -> Ok(actor_state)
     Some(sync) ->
       case dict.get(sync.owners, base) {
-        Error(Nil) | Ok(ReplicaOwner(_, _, Unavailable(_), _)) -> actor_state
+        Error(Nil) | Ok(ReplicaOwner(_, _, Unavailable(_), _)) ->
+          Ok(actor_state)
         Ok(ReplicaOwner(replica, pid, Available(monitor), round)) ->
           hide_available_replica(
             actor_state,
@@ -1200,7 +1213,7 @@ fn hide_available_replica(
   pid: process.Pid,
   monitor: process.Monitor,
   round: Int,
-) -> ActorState {
+) -> Result(ActorState, ReadTableWriteError) {
   let #(crdt, _diff) = state.replica_down(actor_state.crdt, replica)
   let hidden =
     ActorState(
@@ -1217,28 +1230,25 @@ fn hide_available_replica(
         ),
       ),
     )
-  case commit_replication(hidden, crdt) {
-    Ok(state) -> {
-      process.demonitor_process(monitor)
-      state
-    }
-    Error(ReadTableUnavailable) -> actor_state
-  }
+  use state <- result.try(commit_replication(hidden, crdt))
+  process.demonitor_process(monitor)
+  Ok(state)
 }
 
 fn handle_replica_down(
   actor_state: ActorState,
   down: process.Down,
-) -> ActorState {
+) -> Result(ActorState, ReadTableWriteError) {
   case actor_state.sync, down {
     Some(sync), process.ProcessDown(monitor, pid, _) ->
-      dict.fold(sync.owners, actor_state, fn(actor_state, base, owner) {
+      dict.fold(sync.owners, Ok(actor_state), fn(outcome, base, owner) {
+        use actor_state <- result.try(outcome)
         case owner.pid == pid && owner.availability == Available(monitor) {
           True -> hide_replica(actor_state, base)
-          False -> actor_state
+          False -> Ok(actor_state)
         }
       })
-    None, _ | _, process.PortDown(_, _, _) -> actor_state
+    None, _ | _, process.PortDown(_, _, _) -> Ok(actor_state)
   }
 }
 
@@ -1294,13 +1304,19 @@ fn schedule_retirement_tick(subject: Subject(Message)) -> Nil {
 
 fn retire_unavailable(
   actor_state: ActorState,
-) -> Result(ActorState, pubsub.PubsubError) {
-  use members <- result.try(case actor_state.pubsub {
-    Some(pubsub_instance) -> pubsub.subscribers(pubsub_instance, sync_topic)
-    None -> Ok([])
-  })
+) -> Result(ActorState, SyncServiceError) {
+  use members <- result.try(
+    case actor_state.pubsub {
+      Some(pubsub_instance) -> pubsub.subscribers(pubsub_instance, sync_topic)
+      None -> Ok([])
+    }
+    |> result.map_error(SyncPubsubFailed),
+  )
   let members = set.from_list(members)
-  let actor_state = reconcile_membership(actor_state, members)
+  use actor_state <- result.try(
+    reconcile_membership(actor_state, members)
+    |> result.map_error(SyncReadPublicationFailed),
+  )
   Ok(retire_replicas(actor_state, members))
 }
 
@@ -1954,7 +1970,10 @@ fn handle_message(
         Ok(id) -> remove_observer(actor_state, id)
         Error(Nil) -> actor_state
       }
-      actor.continue(handle_replica_down(actor_state, down))
+      case handle_replica_down(actor_state, down) {
+        Ok(state) -> actor.continue(state)
+        Error(ReadTableUnavailable) -> actor.stop()
+      }
     }
     RetirementTick -> {
       case actor_state.self_subject {
@@ -1964,7 +1983,7 @@ fn handle_message(
       continue_pubsub(retire_unavailable(actor_state), actor_state, fn(state) {
         state
         |> reconcile_membership(set.new())
-        |> retire_replicas(set.new())
+        |> result.map(fn(state) { retire_replicas(state, set.new()) })
       })
     }
   }
@@ -2499,7 +2518,7 @@ fn handle_sync_payload(
           continue_pubsub(
             request_snapshot_back(actor_state, message.from),
             actor_state,
-            fn(state) { state },
+            fn(state) { Ok(state) },
           )
         False -> actor.continue(actor_state)
       }
@@ -2521,10 +2540,13 @@ fn handle_sync_payload(
 fn request_snapshot_back(
   actor_state: ActorState,
   from: pubsub.PubsubFrom,
-) -> Result(ActorState, pubsub.PubsubError) {
+) -> Result(ActorState, SyncServiceError) {
   case actor_state.pubsub, actor_state.sync, from {
     Some(pubsub_instance), Some(sync), pubsub.FromPid(owner) -> {
-      use members <- result.try(pubsub.subscribers(pubsub_instance, sync_topic))
+      use members <- result.try(
+        pubsub.subscribers(pubsub_instance, sync_topic)
+        |> result.map_error(SyncPubsubFailed),
+      )
       Ok(case owner != process.self() && list.contains(members, owner) {
         True ->
           ActorState(
@@ -2542,22 +2564,31 @@ fn request_snapshot_back(
   }
 }
 
+type SyncServiceError {
+  SyncPubsubFailed(pubsub.PubsubError)
+  SyncReadPublicationFailed(ReadTableWriteError)
+}
+
 fn continue_pubsub(
-  outcome: Result(ActorState, pubsub.PubsubError),
+  outcome: Result(ActorState, SyncServiceError),
   actor_state: ActorState,
-  on_recovery: fn(ActorState) -> ActorState,
+  on_recovery: fn(ActorState) -> Result(ActorState, ReadTableWriteError),
 ) -> actor.Next(ActorState, Message) {
   case outcome {
     Ok(state) -> actor.continue(state)
-    Error(pubsub.ScopeRecovering) -> {
+    Error(SyncReadPublicationFailed(ReadTableUnavailable)) -> actor.stop()
+    Error(SyncPubsubFailed(pubsub.ScopeRecovering)) -> {
       log.warn(
         internal.logger("beryl.presence"),
         "Presence PubSub recovery pending",
         [#("reason", pubsub.describe_error(pubsub.ScopeRecovering))],
       )
-      actor.continue(on_recovery(actor_state))
+      case on_recovery(actor_state) {
+        Ok(state) -> actor.continue(state)
+        Error(ReadTableUnavailable) -> actor.stop()
+      }
     }
-    Error(error) -> {
+    Error(SyncPubsubFailed(error)) -> {
       log.error(
         internal.logger("beryl.presence"),
         "Presence PubSub service unavailable",
@@ -2628,7 +2659,8 @@ fn merge_remote_sync(
   case processed {
     Ok(Ok(#(next_state, sender))) ->
       actor.continue(watch_replica(next_state, sender, owner, round))
-    Ok(Error(_)) -> actor.continue(actor_state)
+    Ok(Error(SyncRejected)) -> actor.continue(actor_state)
+    Ok(Error(SyncPublicationFailed(ReadTableUnavailable))) -> actor.stop()
     Error(crash) -> {
       let logger = internal.logger("beryl.presence")
       logger
@@ -2777,11 +2809,11 @@ fn commit_replication(
   crdt: State,
 ) -> Result(ActorState, ReadTableWriteError) {
   let diff = visible_diff(actor_state.crdt, crdt)
-  maybe_invoke_on_diff(actor_state.config, diff)
   use _ <- result.try(
     publish_topics(actor_state.read_table, crdt, diff_topics(diff))
     |> publication_result,
   )
+  maybe_invoke_on_diff(actor_state.config, diff)
   Ok(ActorState(..actor_state, crdt: crdt) |> notify_observers(diff))
 }
 
