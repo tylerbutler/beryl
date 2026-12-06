@@ -197,6 +197,33 @@ pub fn client_ip_extractor_runs_once_after_origin_and_version_checks_test() -> N
   process.receive(called, 0) |> should.equal(Error(Nil))
 }
 
+pub fn malformed_origin_rejected_before_authentication_and_admission_test() -> Nil {
+  use sockets <- with_ip_system(
+    beryl.config(wire.phoenix_codec()) |> beryl.with_max_connections(1),
+  )
+  let config =
+    server.default_config("/socket")
+    |> server.with_on_connect(fn(_) { panic as "Authentication ran" })
+  let request = upgrade_request() |> request.set_header("host", "localhost")
+  ["://localhost", "javascript://localhost", "https://localhost/path"]
+  |> list.each(fn(origin_value) {
+    ip_upgrade(
+      sockets,
+      config,
+      request |> request.set_header("origin", origin_value),
+      Ok("192.0.2.1"),
+    )
+    |> should.equal(403)
+  })
+  ip_upgrade(
+    sockets,
+    server.default_config("/socket"),
+    request |> request.set_header("origin", "https://localhost"),
+    Ok("192.0.2.1"),
+  )
+  |> should.equal(101)
+}
+
 fn upgrade_request() -> request.Request(String) {
   let assert Ok(request) = request.to("http://localhost/socket")
   request

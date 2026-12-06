@@ -80,8 +80,9 @@ Allow an upgrade only when the request `Origin` authority (host plus any
  This is the default. It checks authority, not the full browser origin:
  `http` and `https` origins with the same authority are both admitted.
 
- A malformed or opaque `Origin` (e.g. `null` from a sandboxed iframe, or a
- value with no host) is rejected. Comparison is over the full `host:port`
+ Only HTTP(S) origins without userinfo, paths, queries, or fragments are
+ accepted. Malformed or opaque origins (e.g. `null` from a sandboxed
+ iframe) are rejected. Comparison is over the full `host:port`
  authority, so an explicit port must match on both sides. Default ports
  are not normalized: `example.com:443` does not match `example.com`.
 
