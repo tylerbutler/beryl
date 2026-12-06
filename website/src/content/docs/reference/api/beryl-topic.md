@@ -191,6 +191,9 @@ pub fn extract_id(
 
 Extract the wildcard part of a topic.
 
+ Returns `NoWildcard` if the pattern has no wildcard, including a manually
+ constructed `SegmentWildcard` with no `"*"` segments.
+
  #### Examples
 
  ```gleam
@@ -292,6 +295,10 @@ pub fn parse_pattern(String) -> TopicPattern
 
 Parse a pattern string into `TopicPattern`.
 
+ A single trailing `"*"` captures the remaining suffix. Otherwise, each
+ `"*"` must occupy a complete colon-delimited segment. Unsupported mixed
+ or partial wildcard patterns are exact literals, not parsing errors.
+
  #### Examples
 
  ```gleam
@@ -300,6 +307,7 @@ Parse a pattern string into `TopicPattern`.
  parse_pattern("document:*:ops") // -> SegmentWildcard(["document", "*", "ops"])
  parse_pattern("document:*:*") // -> SegmentWildcard(["document", "*", "*"])
  parse_pattern("document:tenant-a:*") // -> Wildcard("document:tenant-a:")
+ parse_pattern("room:*:sub*") // -> Exact("room:*:sub*")
  ```
 
 <div class="api-entry-anchor" id="api-function-segments" aria-hidden="true"></div>

@@ -73,6 +73,13 @@ topic.extract_wildcards(
 // -> Ok(["tenant-a", "doc-42"])
 ```
 
+A single trailing `*` captures the remaining suffix, including colons.
+Otherwise, each `*` must fill a complete colon-delimited segment.
+Unsupported combinations such as `room:*:sub*` and `room:sub**` are exact
+literals; they do not enable wildcard matching. `extract_id` returns
+`Error(NoWildcard)` for patterns without a wildcard, including a manually
+constructed `SegmentWildcard` with no `*` segments.
+
 For one namespace, match in `update`. When several namespaces share a socket,
 use [`beryl/channel`](/guides/channels/). See
 [Use channels for several topic groups](#use-channels-for-several-topic-groups).

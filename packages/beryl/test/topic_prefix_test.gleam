@@ -77,3 +77,40 @@ pub fn channel_prefix_parameters_do_not_alias_exact_topics_test() -> Nil {
   helper.disconnect(channels, "s1")
   beryl.stop(channels) |> should.equal(Ok(Nil))
 }
+
+pub fn channel_mixed_wildcard_literal_does_not_capture_prefix_topics_test() -> Nil {
+  let channels =
+    helper.start(beryl.config(wire.phoenix_codec()), handlers: [
+      channel.handler("room:*:sub*", fn(_context) {
+        channel.reject(json.string("literal"))
+      }),
+      channel.handler("room:*", fn(context) {
+        channel.accept(Nil)
+        |> channel.with_reply(json.array(context.parameters, json.string))
+      }),
+    ])
+  let frames = helper.connect(channels, "s1")
+
+  helper.join(channels, "s1", "room:*:sub*", "jr-1", "r-1")
+  codec.TextFrame(helper.recv(frames))
+  |> should.equal(wire.reply_json(
+    Some("jr-1"),
+    Some("r-1"),
+    "room:*:sub*",
+    codec.StatusError,
+    json.string("literal"),
+  ))
+
+  helper.join(channels, "s1", "room:*:subscription", "jr-2", "r-2")
+  codec.TextFrame(helper.recv(frames))
+  |> should.equal(wire.reply_json(
+    Some("jr-2"),
+    Some("r-2"),
+    "room:*:subscription",
+    codec.StatusOk,
+    json.array(["*:subscription"], json.string),
+  ))
+
+  helper.disconnect(channels, "s1")
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
