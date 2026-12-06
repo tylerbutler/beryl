@@ -524,9 +524,7 @@ fn remove_down_owner(
         ..state,
         owners: dict.delete(state.owners, pid),
         pending_leaves: state.pending_leaves
-          |> set.to_list
-          |> list.filter(fn(entry) { entry.0 != pid })
-          |> set.from_list,
+          |> set.filter(fn(entry) { entry.0 != pid }),
       )
     Ok(_) | Error(Nil) -> state
   }
