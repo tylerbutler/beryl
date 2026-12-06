@@ -328,11 +328,15 @@ pub fn live_poll_typed_channel_keeps_replies_and_outbound_recipients_test() -> N
   recv(bob) |> contains("\"poll_state\",")
   no_frame(alice)
   send(sockets, "alice", "poll:demo", "get_state", empty())
-  recv(alice) |> contains("\"gleam\":1")
+  let voted = recv(alice)
+  voted |> contains("\"gleam\":1")
+  voted |> contains("\"generation\":1,\"revision\":1")
   send(sockets, "alice", "poll:demo", "close_poll", empty())
   recv(alice) |> contains("\"status\":\"ok\",\"response\":")
   recv(alice) |> contains("\"poll_closed\",")
-  recv(bob) |> contains("\"poll_closed\",")
+  let closed = recv(bob)
+  closed |> contains("\"poll_closed\",")
+  closed |> contains("\"generation\":1,\"revision\":2")
   no_frame(alice)
   no_frame(bob)
   beryl.stop(sockets) |> should.equal(Ok(Nil))
@@ -403,7 +407,9 @@ pub fn live_poll_current_timer_closes_once_test() -> Nil {
   let frames = connect(sockets, "client")
   send(sockets, "client", "poll:demo", "phx_join", empty())
   recv(frames) |> contains("\"status\":\"ok\"")
-  recv(frames) |> contains("\"poll_closed\"")
+  let closed = recv(frames)
+  closed |> contains("\"poll_closed\"")
+  closed |> contains("\"revision\":1")
   send(sockets, "client", "poll:demo", "get_state", empty())
   recv(frames) |> contains("\"open\":false")
   send(sockets, "client", "poll:demo", "close_poll", empty())
@@ -480,9 +486,11 @@ pub fn tutorial_shared_poll_recipients_and_cleanup_test() -> Nil {
   let reply = recv(alice)
   reply |> contains("\"phx_reply\"")
   reply |> contains("\"gleam\":1")
+  reply |> contains("\"generation\":1,\"revision\":1")
   let broadcast = recv(bob)
   broadcast |> contains("\"poll_state\"")
   broadcast |> contains("\"gleam\":1")
+  broadcast |> contains("\"generation\":1,\"revision\":1")
   no_frame(alice)
   send(
     sockets,
@@ -528,6 +536,7 @@ pub fn tutorial_shared_poll_recipients_and_cleanup_test() -> Nil {
   let fresh = recv(bob)
   fresh |> contains("\"gleam\":0")
   fresh |> contains("\"erlang\":0")
+  fresh |> contains("\"generation\":2,\"revision\":0")
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
@@ -572,7 +581,8 @@ pub fn poll_worker_loss_then_last_member_leave_removes_room_test() -> Nil {
   send(sockets, "last", "poll:demo", "phx_join", empty())
   recv(last) |> contains("\"status\":\"ok\"")
   let assert Ok(_) = process.receive(workers, 1000)
-  store.get(polls, "demo") |> should.equal(poll.new())
+  let fresh = store.get(polls, "demo")
+  fresh |> should.equal(poll.Poll(..poll.new(), generation: fresh.generation))
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
