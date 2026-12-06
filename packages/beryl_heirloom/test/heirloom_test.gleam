@@ -373,6 +373,133 @@ pub fn heirloom_accepts_untagged_tid_transfer_test() -> Nil {
   )
 }
 
+pub fn heirloom_rejects_transfer_for_another_owner_test() -> Nil {
+  list.each([False, True], fn(named) {
+    let count = case named {
+      True -> 3
+      False -> 2
+    }
+    list.each(
+      [heirloom.Private, heirloom.Protected, heirloom.Public],
+      fn(access) {
+        let specification =
+          heirloom.new("heirloom_wrong_transfer_owner", heirloom.Set)
+          |> heirloom.with_access(access)
+        let specification = case named {
+          True -> heirloom.with_named_table(specification)
+          False -> specification
+        }
+        let assert Ok(table): Result(heirloom.Table(String, String), _) =
+          heirloom.create(specification)
+        let owner = process.self()
+        let outcome = process.new_subject()
+        let worker =
+          process.spawn_unlinked(fn() {
+            let tag = atom.create("beryl_heirloom_transfer")
+            send_transfer(table, owner, "native-gift")
+            send_transfer(table, owner, #(tag, table, "tagged-gift"))
+            case named {
+              True ->
+                send_transfer(
+                  atom.create("heirloom_wrong_transfer_owner"),
+                  owner,
+                  #(tag, table, "named-gift"),
+                )
+              False -> Nil
+            }
+            let selector =
+              process.new_selector()
+              |> heirloom.select_transfers(decode.string, fn(transfer) {
+                transfer
+              })
+            let outcomes =
+              list.repeat(Nil, count)
+              |> list.map(fn(_) { process.selector_receive(selector, 500) })
+            process.send(outcome, outcomes)
+          })
+        let monitor = process.monitor(worker)
+        let actual = process.receive(outcome, 2000)
+        let down =
+          process.new_selector()
+          |> process.select_specific_monitor(monitor, fn(down) { down })
+          |> process.selector_receive(500)
+        let current_owner = heirloom.owner(table)
+        heirloom.delete(table) |> should.equal(Ok(Nil))
+        let assert Ok(_) = down
+        actual
+        |> should.equal(
+          Ok(list.repeat(Ok(Error(heirloom.InvalidTable)), count)),
+        )
+        current_owner |> should.equal(Ok(owner))
+      },
+    )
+  })
+}
+
+pub fn heirloom_rejects_transfer_after_giving_table_away_test() -> Nil {
+  list.each([False, True], fn(named) {
+    let specification =
+      heirloom.new("heirloom_stale_transfer_owner", heirloom.Set)
+    let specification = case named {
+      True -> heirloom.with_named_table(specification)
+      False -> specification
+    }
+    let announced = process.new_subject()
+    let recipient = process.self()
+    let original_owner =
+      process.spawn_unlinked(fn() {
+        let assert Ok(table): Result(heirloom.Table(String, String), _) =
+          heirloom.create(specification)
+        heirloom.give_away(table, to: recipient, data: "original-gift")
+        |> should.equal(Ok(Nil))
+        process.send(announced, table)
+      })
+    let original_monitor = process.monitor(original_owner)
+    let assert Ok(table) = process.receive(announced, 500)
+    let assert Ok(_) =
+      process.new_selector()
+      |> process.select_specific_monitor(original_monitor, fn(down) { down })
+      |> process.selector_receive(500)
+    // Leave the original transfer queued until ownership has moved again.
+    let ready = process.new_subject()
+    let next_owner =
+      process.spawn_unlinked(fn() {
+        let stop = process.new_subject()
+        process.send(ready, stop)
+        let transfer =
+          process.new_selector()
+          |> heirloom.select_transfers(decode.string, fn(transfer) { transfer })
+          |> process.selector_receive(1000)
+        let stopped = process.receive(stop, 1000)
+        let assert Ok(Ok(heirloom.Transfer(received, previous_owner, data))) =
+          transfer
+        received |> should.equal(table)
+        previous_owner |> should.equal(recipient)
+        data |> should.equal("next-gift")
+        heirloom.delete(received) |> should.equal(Ok(Nil))
+        stopped |> should.equal(Ok(Nil))
+      })
+    let monitor = process.monitor(next_owner)
+    let assert Ok(stop) = process.receive(ready, 500)
+    heirloom.give_away(table, to: next_owner, data: "next-gift")
+    |> should.equal(Ok(Nil))
+    let current_owner = heirloom.owner(table)
+    let stale =
+      process.new_selector()
+      |> heirloom.select_transfers(decode.string, fn(transfer) { transfer })
+      |> process.selector_receive(500)
+    process.send(stop, Nil)
+    let down =
+      process.new_selector()
+      |> process.select_specific_monitor(monitor, fn(down) { down })
+      |> process.selector_receive(500)
+    current_owner |> should.equal(Ok(next_owner))
+    stale |> should.equal(Ok(Error(heirloom.InvalidTable)))
+    let assert Ok(down) = down
+    down.reason |> should.equal(process.Normal)
+  })
+}
+
 pub fn heirloom_reports_access_denied_test() -> Nil {
   let table = table("heirloom_access_denied")
   let outcome = process.new_subject()
