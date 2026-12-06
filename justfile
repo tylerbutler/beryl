@@ -217,6 +217,8 @@ examples-test: examples-build
     pnpm -C examples/collab_docs test
     pnpm -C examples/lustre_presence test
     pnpm -C examples/showcase test
+    cd examples/live_poll && LIVE_POLL_MODE=raw node ../node_modules/@playwright/test/cli.js test
+    cd examples/live_poll && LIVE_POLL_MODE=channels node ../node_modules/@playwright/test/cli.js test
 
 # Build the cursors example Docker image (must run from repo root for path-based beryl dep)
 examples-cursors-docker tag="beryl-cursors":
