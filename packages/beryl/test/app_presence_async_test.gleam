@@ -402,6 +402,78 @@ fn drain_report_frames(frames: Subject(String)) -> Nil {
   }
 }
 
+pub fn shutdown_presence_wait_releases_worker_without_replaying_effects_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(8000)
+  let entered = process.new_subject()
+  let gate = start_gate(entered)
+  let handle = start_gated_presence(gate)
+  let ready = process.new_subject()
+  let terminated = process.new_subject()
+  let channels =
+    channel_dispatch_helper.start(
+      beryl.config(wire.phoenix_codec())
+        |> beryl.with_presence_handle(handle)
+        |> beryl.with_heartbeat(timeout_milliseconds: 60_000),
+      [
+        channel.handler("room:*", fn(context) {
+          process.send(ready, #(context.self, process.self()))
+          channel.accept(None)
+          |> channel.on_info(fn(_, queue) {
+            channel.next(Some(queue), [
+              channel.presence_track("user", json.null()),
+              channel.presence_track("abandoned", json.null()),
+              channel.push("abandoned", json.null()),
+              channel.broadcast("abandoned", json.null()),
+            ])
+          })
+          |> channel.on_terminate(fn(model, reason) {
+            let assert Some(queue) = model
+            process.send(terminated, #(
+              reason,
+              channel.queue_snapshot(context.self),
+              work_queue.snapshot(queue),
+            ))
+            []
+          })
+        }),
+      ],
+    )
+  let frames = app_test_helper.connect(channels, "cancelled")
+  app_test_helper.join_ok(channels, frames, "cancelled", "room:a", "j", "r")
+  let assert Ok(#(sender, worker)) = process.receive(ready, 1000)
+  let monitor = process.monitor(worker)
+  let queue = socket_queue(app_test_helper.runtime_pid(channels), "cancelled")
+  arm(gate)
+  channel.notify(sender, queue) |> should.equal(Ok(Nil))
+  await_entered(entered)
+  let assert Ok(held_input) = channel.queue_snapshot(sender)
+  held_input.items |> should.equal(1)
+  let assert Ok(held_output) = work_queue.snapshot(queue)
+  held_output.items |> should.equal(1)
+
+  // Keep the actual presence acknowledgement held throughout shutdown.
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  let assert Ok(#(reason, Ok(input), Ok(output))) =
+    process.receive(terminated, 0)
+    as "on_terminate finished before shutdown returned"
+  reason |> should.equal(socket.Shutdown)
+  #(input.items, input.bytes) |> should.equal(#(0, 0))
+  #(output.items, output.bytes) |> should.equal(#(0, 0))
+  await_normal_exit(monitor)
+  process.receive(terminated, 0) |> should.equal(Error(Nil))
+  app_test_helper.recv(frames)
+  |> string.contains("phx_close")
+  |> should.be_true
+  process.receive(frames, 0) |> should.equal(Error(Nil))
+
+  release(gate)
+  // The same-sender sweep is behind the held track; use a presence barrier.
+  let assert Ok(_) = presence.untrack(handle, "no-such-ref")
+  presence_entries(handle, "room:a") |> should.equal([])
+  process.receive(frames, 0) |> should.equal(Error(Nil))
+}
+
 // ── Gate ────────────────────────────────────────────────────────────────────
 
 /// A one-shot barrier the presence actor blocks on from inside `on_diff`.
