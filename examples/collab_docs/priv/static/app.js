@@ -150,6 +150,11 @@ function pushState() {
 
   channel
     .push("sync_state", { state: crdt.document_to_json(doc) })
+    .receive("ok", (reply) => {
+      if (reply?.code) {
+        setStatus(`State error: ${reply.code}`);
+      }
+    })
     .receive("error", (reply) => {
       setStatus(`State error: ${reply?.code || "sync_failed"}`);
     })

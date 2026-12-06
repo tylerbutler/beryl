@@ -10,6 +10,7 @@ import beryl
 import beryl/overload
 import beryl/wire
 import gleam/int
+import gleam/json
 import gleam/list
 import gleam/string
 import gleeunit/should
@@ -594,6 +595,43 @@ pub fn a_document_join_with_a_valid_token_is_accepted_test() -> Nil {
     "\"document\":\"welcome\"", "\"state\":null",
   ])
   |> should.be_true
+  showcase_harness.stop(system)
+}
+
+pub fn document_enqueue_replies_to_the_sender_and_broadcasts_only_to_peers_test() -> Nil {
+  let system = showcase_harness.start("docs-enqueue")
+  let sender = showcase_harness.connect(system, "sender")
+  let peer = showcase_harness.connect(system, "peer")
+  let topic = "document:demo:welcome"
+  let token = "{\"token\":\"" <> showcase_harness.token(system, "demo") <> "\"}"
+  showcase_harness.join(system, "sender", topic, "sender-join", token)
+  let _sender_join = showcase_harness.recv(sender)
+  showcase_harness.join(system, "peer", topic, "peer-join", token)
+  let _peer_join = showcase_harness.recv(peer)
+
+  // The receipt covers enqueueing, even if the store later rejects the state.
+  let payload = json.object([#("state", json.string("{}"))]) |> json.to_string
+  showcase_harness.route(
+    system,
+    "sender",
+    "[\"sender-join\",\"sync-9\",\""
+      <> topic
+      <> "\",\"sync_state\","
+      <> payload
+      <> "]",
+  )
+
+  showcase_harness.recv(sender)
+  |> should.equal(
+    "[\"sender-join\",\"sync-9\",\""
+    <> topic
+    <> "\",\"phx_reply\",{\"status\":\"ok\",\"response\":{}}]",
+  )
+  showcase_harness.recv(peer)
+  |> showcase_harness.contains(["\"doc_state\"", "\"state\":\"{}\""])
+  |> should.be_true
+  showcase_harness.expect_silence(sender)
+  showcase_harness.expect_silence(peer)
   showcase_harness.stop(system)
 }
 

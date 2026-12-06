@@ -117,6 +117,18 @@ async function openClient(browser, path) {
     joinReply: joinReplies[0],
     syncCount: () => countSyncFrames(sentFrames),
     syncStates: () => syncStatePayloads(sentFrames),
+    syncReplies: () =>
+      sentFrames
+        .map(parsePhoenixFrame)
+        .filter((frame) => frame?.event === "sync_state")
+        .flatMap((sent) =>
+          joinReplies.filter(
+            (reply) =>
+              reply.joinRef === sent.joinRef &&
+              reply.ref === sent.ref &&
+              reply.topic === sent.topic,
+          ),
+        ),
   };
 }
 
@@ -135,6 +147,14 @@ async function waitForSync(client, previousCount, expectedContent) {
       { timeout: 5_000 },
     )
     .toBe(true);
+  await expect
+    .poll(() => client.syncReplies().length, { timeout: 5_000 })
+    .toBeGreaterThan(previousCount);
+  expect(client.syncReplies().at(-1).payload).toEqual({
+    status: "ok",
+    response: {},
+  });
+  await expect(client.page.locator("#status")).toHaveText("Connected");
 }
 
 async function addBlock(client, selector) {
@@ -144,6 +164,37 @@ async function addBlock(client, selector) {
 }
 
 test.describe("Collaborative docs demo", () => {
+  for (const [code, state] of [
+    ["invalid_state", null],
+    ["state_too_large", "a".repeat(65_537)],
+  ]) {
+    test(`an ok reply displays ${code}`, async ({ browser }, testInfo) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.routeWebSocket("**/socket/websocket**", (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((raw) => {
+          const frame = parsePhoenixFrame(raw);
+          if (frame?.event === "sync_state") {
+            frame.raw[PHOENIX_FRAME.payload] = { state };
+            server.send(JSON.stringify(frame.raw));
+          } else {
+            server.send(raw);
+          }
+        });
+      });
+
+      try {
+        await page.goto(docPath(uniqueDoc(testInfo, code)));
+        await expect(page.locator("#status")).toHaveText("Connected");
+        await page.locator("#add-note").click();
+        await expect(page.locator("#status")).toHaveText(`State error: ${code}`);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
   test("two clients joining same document converge after independent block additions", async ({
     browser,
   }, testInfo) => {
