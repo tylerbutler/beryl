@@ -6,7 +6,288 @@
          with_malformed_messages/2, with_suspended_registry/2,
          membership_intent_size/1, nonlocal_leave_preserves_registry/1,
          call_target/1, operation_failure/1, with_unmanaged_scope/2,
-         with_unreconciled_scope/2, registered_name/1, with_name_aliases/3]).
+         with_unreconciled_scope/2, registered_name/1, with_name_aliases/3,
+         owner_down_prunes_pending_leaves/1,
+         pending_leaves_survive_empty_sync/1,
+         pending_fixture_caller_exit_cleans_up/1]).
+
+%% Run from an isolated caller, with a fresh scope atom. These fixtures own
+%% their standalone registry and fake scope; no supervised scope is replaced.
+owner_down_prunes_pending_leaves(Scope) ->
+    with_pending_fixture(Scope, fun(Registry, RegistryPid, FakePg) ->
+        Owner = spawn_link(fun owner_loop/0),
+        try
+            join_fixture_topics(Registry, Owner),
+            {Owners, _} = fixture_memberships(sys:get_state(RegistryPid, 1000)),
+            {ok, {owner, Owner, OwnerRef, _}} = 'gleam@dict':get(Owners, Owner),
+            Token = make_ref(),
+            configure_fixture_pg(FakePg, {hold_leave, self(), Token}),
+            RegistryPid ! {pubsub_memberships,
+                {leave, <<"room:pending">>, Owner, none}},
+            %% pg is now blocked inside this Leave, after checking generation
+            %% and liveness but before scheduling any recovery from its failure.
+            receive {Token, FakePg, leave_blocked} -> ok
+            after 1000 -> error(leave_did_not_reach_pg)
+            end,
+            stop_fixture_process(Owner),
+            await_fixture_down(RegistryPid, OwnerRef, Owner,
+                erlang:monotonic_time(millisecond) + 1000),
+            Snapshot = queue_fixture_state(RegistryPid),
+            try
+                FakePg ! {Token, fail_leave},
+                {AfterOwners, Pending} =
+                    fixture_memberships(receive_fixture_state(Snapshot)),
+                {error, nil} = 'gleam@dict':get(AfterOwners, Owner),
+                [] = 'gleam@set':to_list(Pending),
+                nil
+            after erlang:unalias(Snapshot)
+            end
+        after stop_fixture_process(Owner)
+        end
+    end).
+
+pending_leaves_survive_empty_sync(Scope) ->
+    with_pending_fixture(Scope, fun(Registry, RegistryPid, FakePg) ->
+        First = spawn_link(fun owner_loop/0),
+        Other = spawn_link(fun owner_loop/0),
+        Detached = spawn_link(fun owner_loop/0),
+        Intent = 'beryl@pubsub_membership':new_intent(),
+        {IntentTable, _, _} = Intent,
+        try
+            lists:foreach(fun(Owner) -> join_fixture_topics(Registry, Owner) end,
+                [First, Other, Detached]),
+            {OriginalOwners, _} =
+                fixture_memberships(sys:get_state(RegistryPid, 1000)),
+            {ok, {owner, First, StaleRef, _}} =
+                'gleam@dict':get(OriginalOwners, First),
+            lists:foreach(fun(Topic) ->
+                {ok, nil} = 'beryl@pubsub_membership':leave(Registry, Topic, First)
+            end, [<<"room:pending">>, <<"room:keep">>]),
+            join_fixture_topics(Registry, First),
+            {Owners, _} = fixture_memberships(sys:get_state(RegistryPid, 1000)),
+            {ok, {owner, First, FirstRef, _}} = 'gleam@dict':get(Owners, First),
+            true = FirstRef =/= StaleRef,
+            {ok, {owner, Detached, DetachedRef, _}} =
+                'gleam@dict':get(Owners, Detached),
+            configure_fixture_pg(FakePg, fail_leaves),
+            true = erlang:suspend_process(RegistryPid),
+            Snapshots = try
+                %% All operations and snapshots precede every recovery timer
+                %% they can create, regardless of scheduler delays.
+                lists:foreach(fun(Owner) ->
+                    RegistryPid ! {pubsub_memberships,
+                        {leave, <<"room:pending">>, Owner, none}}
+                end, [First, Other, Detached]),
+                Before = queue_fixture_state(RegistryPid),
+                RegistryPid ! {'DOWN', StaleRef, process, First, normal},
+                RegistryPid ! {'DOWN', FirstRef, process, Other, normal},
+                Stale = queue_fixture_state(RegistryPid),
+                RegistryPid ! {pubsub_memberships, {sync_owner, Detached, Intent}},
+                Empty = queue_fixture_state(RegistryPid),
+                %% A demonitor'ed owner is not an existing matching owner.
+                RegistryPid ! {'DOWN', DetachedRef, process, Detached, normal},
+                %% Nor may another empty sync recreate an untracked owner.
+                RegistryPid ! {pubsub_memberships, {sync_owner, Detached, Intent}},
+                Untracked = queue_fixture_state(RegistryPid),
+                RegistryPid ! {'DOWN', FirstRef, process, First, normal},
+                Matching = queue_fixture_state(RegistryPid),
+                [Before, Stale, Empty, Untracked, Matching]
+            after erlang:resume_process(RegistryPid)
+            end,
+            try
+                [BeforeState, StaleState, EmptyState, UntrackedState, FinalState] =
+                    [receive_fixture_state(Ref) || Ref <- Snapshots],
+                {BeforeOwners, BeforePending} = fixture_memberships(BeforeState),
+                ExpectedBefore = lists:sort([
+                    {Owner, <<"room:pending">>} || Owner <- [First, Other, Detached]
+                ]),
+                ExpectedBefore = lists:sort('gleam@set':to_list(BeforePending)),
+                %% Both an old generation ref and a current ref with the wrong pid
+                %% must preserve all owners and all pending leaves.
+                {BeforeOwners, BeforePending} = fixture_memberships(StaleState),
+                {EmptyOwners, EmptyPending} = fixture_memberships(EmptyState),
+                {error, nil} = 'gleam@dict':get(EmptyOwners, Detached),
+                ExpectedEmpty = lists:sort([
+                    {Detached, <<"room:keep">>} | ExpectedBefore
+                ]),
+                ExpectedEmpty = lists:sort('gleam@set':to_list(EmptyPending)),
+                {EmptyOwners, EmptyPending} = fixture_memberships(UntrackedState),
+                {FinalOwners, FinalPending} = fixture_memberships(FinalState),
+                {error, nil} = 'gleam@dict':get(FinalOwners, First),
+                {ok, OtherOwner} = 'gleam@dict':get(BeforeOwners, Other),
+                {ok, OtherOwner} = 'gleam@dict':get(FinalOwners, Other),
+                ExpectedFinal = lists:sort([
+                    {Other, <<"room:pending">>},
+                    {Detached, <<"room:pending">>},
+                    {Detached, <<"room:keep">>}
+                ]),
+                ExpectedFinal = lists:sort('gleam@set':to_list(FinalPending)),
+                {monitors, Monitors} = process_info(RegistryPid, monitors),
+                false = lists:member({process, Detached}, Monitors),
+                nil
+            after
+                lists:foreach(fun erlang:unalias/1, Snapshots)
+            end
+        after
+            ets:delete(IntentTable),
+            lists:foreach(fun stop_fixture_process/1, [First, Other, Detached])
+        end
+    end).
+
+%% Model with_isolated_caller's timeout kill while pg holds a Leave.
+%% The caller cannot run its after clauses; links must own the cleanup.
+pending_fixture_caller_exit_cleans_up(Scope) ->
+    Parent = erlang:alias(),
+    Caller = spawn_link(fun() ->
+        with_pending_fixture(Scope, fun(Registry, RegistryPid, FakePg) ->
+            Owner = spawn_link(fun owner_loop/0),
+            try
+                join_fixture_topics(Registry, Owner),
+                configure_fixture_pg(FakePg, {hold_leave, self(), Parent}),
+                RegistryPid ! {pubsub_memberships,
+                    {leave, <<"room:pending">>, Owner, none}},
+                receive {Parent, FakePg, leave_blocked} -> ok
+                after 1000 -> error(leave_did_not_reach_pg)
+                end,
+                Parent ! {Parent, self(), [RegistryPid, FakePg, Owner]},
+                receive {Parent, finish} -> ok
+                after 5000 -> error(fixture_caller_was_not_killed)
+                end
+            after stop_fixture_process(Owner)
+            end
+        end)
+    end),
+    try
+        Children = receive {Parent, Caller, Pids} -> Pids
+        after 2000 -> error(fixture_caller_did_not_block)
+        end,
+        Monitors = [{Pid, monitor(process, Pid)} || Pid <- Children],
+        try
+            stop_fixture_process(Caller),
+            lists:foreach(fun({Pid, Ref}) ->
+                receive {'DOWN', Ref, process, Pid, _Reason} -> ok
+                after 1000 -> error(fixture_child_survived_caller)
+                end
+            end, Monitors),
+            undefined = whereis(Scope),
+            nil
+        after
+            lists:foreach(fun({_, Ref}) -> erlang:demonitor(Ref, [flush]) end,
+                Monitors),
+            lists:foreach(fun stop_fixture_process/1, Children)
+        end
+    after
+        erlang:unalias(Parent),
+        stop_fixture_process(Caller)
+    end.
+
+join_fixture_topics(Registry, Owner) ->
+    lists:foreach(fun(Topic) ->
+        {ok, nil} = 'beryl@pubsub_membership':join(Registry, Topic, Owner)
+    end, [<<"room:pending">>, <<"room:keep">>]).
+
+fixture_memberships({state, _Scope, _Registry, Owners, Pending, _Pg, _Retry}) ->
+    {Owners, Pending}.
+
+%% gleam_otp 1.3.0 replies to get_state with {ok, UserState}, not its
+%% private actor loop record. Aliases prevent late replies on fixture failure.
+queue_fixture_state(Pid) ->
+    Alias = erlang:alias(),
+    Pid ! {system, {self(), [alias | Alias]}, get_state},
+    Alias.
+
+receive_fixture_state(Alias) ->
+    receive {[alias | Alias], {ok, State}} -> State
+    after 1000 -> error(membership_state_barrier_timed_out)
+    end.
+
+with_pending_fixture(Scope, Action) ->
+    undefined = whereis(Scope),
+    undefined = ets:info(Scope),
+    FakePg = spawn_link(fun() -> fixture_pg(success) end),
+    try
+        true = register(Scope, FakePg),
+        {ok, {started, RegistryPid, Registry}} =
+            'beryl@pubsub_membership':start(Scope),
+        try
+            {ok, nil} = 'beryl@pubsub_membership':ready(Registry),
+            %% Initialisation schedules a Recover even when Ready succeeds.
+            %% Observe it finish before testing failure/timer ordering.
+            await_fixture_initial_recovery(RegistryPid,
+                erlang:monotonic_time(millisecond) + 1000),
+            Action(Registry, RegistryPid, FakePg)
+        after stop_fixture_process(RegistryPid)
+        end
+    after stop_fixture_process(FakePg)
+    end.
+
+await_fixture_initial_recovery(Pid, Deadline) ->
+    case sys:get_state(Pid, 1000) of
+        {state, _, _, _, _, _, none} -> ok;
+        {state, _, _, _, _, _, {some, _}} ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> await_fixture_initial_recovery(Pid, Deadline);
+                false -> error(initial_recovery_did_not_finish)
+            end
+    end.
+
+configure_fixture_pg(Pid, Mode) ->
+    Ref = make_ref(),
+    Pid ! {configure_fixture_pg, self(), Ref, Mode},
+    receive {Ref, Pid, configured} -> ok
+    after 1000 -> error(fake_pg_configuration_timed_out)
+    end.
+
+%% OTP 27/28 pg uses an infinite local gen_server call with a monitor ref.
+%% Inject its precise call-failure signal without killing the registered
+%% generation: the production boundary must retain the real pending Leave.
+%% The injected call monitor belongs to the disposable registry, which is
+%% always terminated before the fake scope.
+fixture_pg(Mode) ->
+    receive
+        {configure_fixture_pg, Caller, Ref, NextMode} ->
+            Caller ! {Ref, self(), configured},
+            fixture_pg(NextMode);
+        {'$gen_call', From, {join_local, _Topic, _Owner}} ->
+            gen_server:reply(From, ok),
+            fixture_pg(Mode);
+        {'$gen_call', From, {leave_local, _Topic, _Owner}} ->
+            case Mode of
+                success -> gen_server:reply(From, ok);
+                fail_leaves -> fail_fixture_pg_call(From);
+                {hold_leave, Caller, Token} ->
+                    Caller ! {Token, self(), leave_blocked},
+                    receive {Token, fail_leave} -> fail_fixture_pg_call(From)
+                    after 5000 -> error(fake_pg_leave_release_timed_out)
+                    end
+            end,
+            fixture_pg(Mode)
+    end.
+
+fail_fixture_pg_call({Caller, Ref}) when is_reference(Ref) ->
+    Caller ! {'DOWN', Ref, process, self(), fixture_pg_unavailable},
+    ok.
+
+await_fixture_down(RegistryPid, Ref, Owner, Deadline) ->
+    {messages, Messages} = process_info(RegistryPid, messages),
+    case lists:member({'DOWN', Ref, process, Owner, killed}, Messages) of
+        true -> ok;
+        false ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> await_fixture_down(RegistryPid, Ref, Owner, Deadline);
+                false -> error(owner_down_was_not_queued)
+            end
+    end.
+
+stop_fixture_process(Pid) ->
+    Ref = monitor(process, Pid),
+    unlink(Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _Reason} -> ok
+    after 1000 ->
+        erlang:demonitor(Ref, [flush]),
+        error(fixture_process_did_not_stop)
+    end.
 
 registered_name(Pid) ->
     {registered_name, Name} = process_info(Pid, registered_name),

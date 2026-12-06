@@ -1,6 +1,8 @@
 import beryl/error
 import beryl/presence
 import beryl/pubsub
+import beryl/pubsub_membership
+import beryl/pubsub_native
 import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/json
@@ -88,6 +90,113 @@ fn with_suspended_registry(
 
 @external(erlang, "beryl_pubsub_test_ffi", "with_unreconciled_scope")
 fn with_unreconciled_scope(scope: atom.Atom, action: fn() -> Nil) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "owner_down_prunes_pending_leaves")
+fn owner_down_prunes_pending_leaves(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "pending_leaves_survive_empty_sync")
+fn pending_leaves_survive_empty_sync(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "pending_fixture_caller_exit_cleans_up")
+fn pending_fixture_caller_exit_cleans_up(scope: atom.Atom) -> Nil
+
+fn with_membership_registry(
+  scope: atom.Atom,
+  action: fn(pubsub_membership.Registry) -> Nil,
+) -> Nil {
+  let started = pubsub_membership.start(scope) |> should.be_ok
+  action(started.data)
+  let monitor = process.monitor(started.pid)
+  process.unlink(started.pid)
+  process.kill(started.pid)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down })
+  |> process.selector_receive(1000)
+  |> should.be_ok
+  Nil
+}
+
+pub fn pubsub_empty_sync_releases_owner_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_pubsub_empty_sync")
+  use <- with_unmanaged_scope(scope)
+  use registry <- with_membership_registry(scope)
+  pubsub_membership.ready(registry) |> should.be_ok
+  let baseline = test_helper.monitor_count(pubsub_membership.pid(registry))
+  let intent = pubsub_membership.new_intent()
+  pubsub_membership.set_membership(registry, intent, "room:empty", False)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+  test_helper.monitor_count(pubsub_membership.pid(registry))
+  |> should.equal(baseline)
+  pubsub_membership.set_membership(registry, intent, "room:empty", True)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+  test_helper.monitor_count(pubsub_membership.pid(registry))
+  |> should.equal(baseline + 1)
+  pubsub_membership.set_membership(registry, intent, "room:empty", False)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+  test_helper.monitor_count(pubsub_membership.pid(registry))
+  |> should.equal(baseline)
+  pubsub_native.try_local_members(scope, "room:empty") |> should.equal(Ok([]))
+}
+
+pub fn pubsub_empty_sync_survives_scope_recovery_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let scope = atom.create("test_pubsub_empty_sync_recovery")
+  let instance =
+    pubsub.start(pubsub.config_with_scope(atom.to_string(scope)))
+    |> should.be_ok
+  use registry <- with_membership_registry(scope)
+  pubsub_membership.ready(registry) |> should.be_ok
+  let intent = pubsub_membership.new_intent()
+  pubsub_membership.set_membership(registry, intent, "room:empty", True)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+  let old_pid =
+    during_outage(scope, fn() {
+      pubsub_membership.set_membership(registry, intent, "room:empty", False)
+      |> should.be_ok
+      pubsub_membership.ready(registry)
+      |> should.equal(Error(pubsub_membership.ScopeRecovering))
+      test_helper.monitor_count(pubsub_membership.pid(registry))
+      |> should.equal(0)
+      pubsub_membership.set_membership(registry, intent, "room:empty", False)
+      |> should.be_ok
+      pubsub_membership.ready(registry)
+      |> should.equal(Error(pubsub_membership.ScopeRecovering))
+      test_helper.monitor_count(pubsub_membership.pid(registry))
+      |> should.equal(0)
+    })
+  test_helper.wait_until(
+    fn() {
+      recovered(scope, old_pid, "room:empty", 0)
+      && pubsub_membership.ready(registry) == Ok(Nil)
+      && pubsub.subscriber_count(instance, "room:empty") == Ok(0)
+    },
+    5000,
+    10,
+  )
+  test_helper.monitor_count(pubsub_membership.pid(registry)) |> should.equal(1)
+}
+
+pub fn pubsub_owner_down_prunes_pending_leaves_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  owner_down_prunes_pending_leaves(atom.create(
+    "test_pubsub_owner_down_pending_leaves",
+  ))
+}
+
+pub fn pubsub_pending_leaves_survive_empty_sync_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  pending_leaves_survive_empty_sync(atom.create(
+    "test_pubsub_empty_sync_pending_leaves",
+  ))
+}
 
 pub fn queries_and_broadcasts_do_not_call_suspended_registry_test() -> Nil {
   use <- unitest.tag("serial")
@@ -507,6 +616,13 @@ fn await_presence_keys(tracker: presence.Presence, keys: List(String)) -> Nil {
     5000,
     10,
   )
+}
+
+pub fn pubsub_pending_fixture_cleans_up_caller_exit_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  pending_fixture_caller_exit_cleans_up(atom.create(
+    "test_pubsub_pending_fixture_caller_exit",
+  ))
 }
 
 pub fn pubsub_scope_recovery_concurrent_starts_share_membership_test() -> Nil {
