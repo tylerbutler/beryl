@@ -58,9 +58,10 @@ import gleam/result
 /// HTTP/2 extended CONNECT uses Ewe's parsed `:authority` for origin checks
 /// when there is no `Host` header.
 ///
-/// Each HTTP/2 WebSocket monitors its beryl runtime outside the frame
-/// handler. If that runtime exits, the stream worker is killed even when
-/// a write is blocked by flow control. Ewe resets that stream and discards
+/// Each admitted HTTP/2 WebSocket monitors its captured beryl runtime outside
+/// the frame handler. Failed admission uses the normal close path without
+/// starting this watcher. If the admitted runtime exits, the stream worker is
+/// killed even when a write is blocked by flow control. Ewe resets that stream and discards
 /// its unsent buffered output without closing the shared HTTP/2 connection.
 /// This is runtime-exit cancellation, not a general write deadline.
 pub fn upgrade(
@@ -169,21 +170,23 @@ fn do_upgrade(
       // frames to this connection's process as `ewe.UserMessage(SendRequest)`
       // messages.
       let owner = process.self()
-      case method {
-        http.Connect -> watch_runtime(sockets, owner)
-        _ -> Nil
+      let #(state, selector) =
+        server.init_connection(
+          sockets: sockets,
+          seed: seed,
+          connection_permit: connection_permit,
+          base_selector: base_selector,
+          config: config,
+          force_close: fn() { force_close(owner) },
+          logger_name: "beryl_ewe",
+          telemetry: telemetry,
+          codec: None,
+        )
+      case method, server.admitted_runtime(state) {
+        http.Connect, Some(runtime) -> watch_runtime(runtime, owner)
+        _, _ -> Nil
       }
-      server.init_connection(
-        sockets: sockets,
-        seed: seed,
-        connection_permit: connection_permit,
-        base_selector: base_selector,
-        config: config,
-        force_close: fn() { force_close(owner) },
-        logger_name: "beryl_ewe",
-        telemetry: telemetry,
-        codec: None,
-      )
+      #(state, selector)
     },
     handler: on_message,
     on_close: server.close_connection,
@@ -195,34 +198,29 @@ type LifecycleExit {
   ConnectionExited
 }
 
-fn watch_runtime(sockets: Sockets, owner: process.Pid) -> Nil {
-  case transport.runtime_pid(sockets) {
-    Error(Nil) -> process.kill(owner)
-    Ok(runtime) -> {
-      // Ewe's pending-write receive cannot select the runtime's DOWN message.
-      let _watcher =
-        process.spawn_unlinked(fn() {
-          let runtime_monitor = process.monitor(runtime)
-          let owner_monitor = process.monitor(owner)
-          let exited =
-            process.new_selector()
-            |> process.select_specific_monitor(runtime_monitor, fn(_) {
-              RuntimeExited
-            })
-            |> process.select_specific_monitor(owner_monitor, fn(_) {
-              ConnectionExited
-            })
-            |> process.selector_receive_forever
-          process.demonitor_process(runtime_monitor)
-          process.demonitor_process(owner_monitor)
-          case exited {
-            RuntimeExited -> process.kill(owner)
-            ConnectionExited -> Nil
-          }
+fn watch_runtime(runtime: process.Pid, owner: process.Pid) -> Nil {
+  // Ewe's pending-write receive cannot select the runtime's DOWN message.
+  let _watcher =
+    process.spawn_unlinked(fn() {
+      let runtime_monitor = process.monitor(runtime)
+      let owner_monitor = process.monitor(owner)
+      let exited =
+        process.new_selector()
+        |> process.select_specific_monitor(runtime_monitor, fn(_) {
+          RuntimeExited
         })
-      Nil
-    }
-  }
+        |> process.select_specific_monitor(owner_monitor, fn(_) {
+          ConnectionExited
+        })
+        |> process.selector_receive_forever
+      process.demonitor_process(runtime_monitor)
+      process.demonitor_process(owner_monitor)
+      case exited {
+        RuntimeExited -> process.kill(owner)
+        ConnectionExited -> Nil
+      }
+    })
+  Nil
 }
 
 fn force_close(owner: process.Pid) -> Result(Nil, server.ForceCloseError) {

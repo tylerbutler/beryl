@@ -10,6 +10,7 @@
          split_upgrade_frames/0, empty_text_control_frames/0,
          empty_binary_frames/0, connect_tcp/1,
          with_http2_fixture/1, observe_http2_worker/3,
+         with_runtime_unavailable/2, observe_http2_worker_before_init/4,
          receive_http2_worker/1, http2_writer_waiting/2,
          lifecycle_watcher/2, monotonic_ms/0]).
 
@@ -21,7 +22,10 @@ with_http2_fixture(Action) ->
         try Action()
         after
             {links, Links} = process_info(self(), links),
-            lists:foreach(fun cleanup_http2_process/1, Links)
+            %% Owned TCP ports close when this private caller exits.
+            %% Do not process-monitor them and mask an assertion with badarg.
+            lists:foreach(fun cleanup_http2_process/1,
+                          [Pid || Pid <- Links, is_pid(Pid)])
         end
     end),
     receive
@@ -51,21 +55,62 @@ cleanup_http2_process(Pid) ->
         end
     end.
 
+%% The runtime's immediate OTP ancestor owns its one-for-one subtree.
+%% Suspend that supervisor, not the app root or the sibling limiter subtree.
+%% Killing the runtime abnormally avoids significant-child auto-shutdown.
+with_runtime_unavailable(Runtime, Action) ->
+    {dictionary, Dictionary} = process_info(Runtime, dictionary),
+    [Ancestor | _] = proplists:get_value('$ancestors', Dictionary),
+    Supervisor = case Ancestor of
+        Name when is_atom(Name) -> whereis(Name);
+        Pid when is_pid(Pid) -> Pid
+    end,
+    true = is_pid(Supervisor),
+    {links, Links} = process_info(Runtime, links),
+    true = lists:member(Supervisor, Links),
+    try
+        ok = sys:suspend(Supervisor, 1000),
+        Ref = monitor(process, Runtime),
+        try
+            exit(Runtime, kill),
+            receive
+                {'DOWN', Ref, process, Runtime, killed} -> Action();
+                {'DOWN', Ref, process, Runtime, Reason} ->
+                    erlang:error({http2_runtime_unexpected_exit, Reason})
+            after 1000 ->
+                erlang:error(http2_runtime_exit_timeout)
+            end
+        after
+            demonitor(Ref, [flush])
+        end
+    after
+        %% Also resume after a suspend timeout: its request may arrive late.
+        ok = sys:resume(Supervisor, 1000)
+    end.
+
 %% Ewe 9's opaque websocket body is verified in ewe/internal/connection.
 %% Preserve every response field and the original callback/context unchanged.
-observe_http2_worker(
+observe_http2_worker(Response, Observer, Path) ->
+    observe_http2_worker_before_init(
+        Response, Observer, Path, fun() -> nil end
+    ).
+
+%% Run the typed gate in the stream worker after publishing its identity,
+%% immediately before Ewe enters the transport handler's initialization.
+observe_http2_worker_before_init(
     {response, Status, Headers,
      {websocket, {websocket_metadata, Context, Handler}}},
-    Observer, Path
+    Observer, Path, BeforeInit
 ) ->
     Wrapped = fun(Connection) ->
         link(Observer),
         Observer ! {beryl_ewe_http2_worker, Path, self()},
+        BeforeInit(),
         Handler(Connection)
     end,
     {response, Status, Headers,
      {websocket, {websocket_metadata, Context, Wrapped}}};
-observe_http2_worker(Response, _Observer, _Path) ->
+observe_http2_worker_before_init(Response, _Observer, _Path, _BeforeInit) ->
     Response.
 
 receive_http2_worker(Path) ->

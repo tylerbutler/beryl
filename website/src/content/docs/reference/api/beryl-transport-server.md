@@ -48,6 +48,7 @@ Server-agnostic WebSocket transport infrastructure.
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
   <ul>
+<li><a href="#api-function-admitted_runtime"><code>admitted_runtime</code></a></li>
 <li><a href="#api-function-close_connection"><code>close_connection</code></a></li>
 <li><a href="#api-function-connect_seed"><code>connect_seed</code></a></li>
 <li><a href="#api-function-default_config"><code>default_config</code></a></li>
@@ -298,6 +299,21 @@ A safe description of the transport's write error.
  error descriptions, never frame contents or connection metadata.
 
 ## Functions
+
+<div class="api-entry-anchor" id="api-function-admitted_runtime" aria-hidden="true"></div>
+
+### `admitted_runtime`
+
+```gleam
+pub fn admitted_runtime(ConnectionState) -> option.Option(process.Pid)
+```
+
+Return the exact runtime that successfully admitted this connection.
+
+ `None` means initialization could not admit the socket; use the normal
+ close path. This captured PID does not change after a runtime restart.
+ Transports that need an extra lifecycle monitor must monitor this PID,
+ not resolve the current runtime again.
 
 <div class="api-entry-anchor" id="api-function-close_connection" aria-hidden="true"></div>
 

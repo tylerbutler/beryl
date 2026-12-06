@@ -9,6 +9,7 @@ import app_test_helper
 import beryl
 import beryl/snapshot
 import beryl/socket
+import beryl/transport
 import beryl/transport/server
 import beryl/wire
 import beryl/wire/codec
@@ -127,6 +128,17 @@ fn observe_http2_worker(
   observer: process.Pid,
   path: String,
 ) -> response.Response(ewe.Body)
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "observe_http2_worker_before_init")
+fn observe_http2_worker_before_init(
+  response: response.Response(ewe.Body),
+  observer: process.Pid,
+  path: String,
+  before_init: fn() -> Nil,
+) -> response.Response(ewe.Body)
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "with_runtime_unavailable")
+fn with_runtime_unavailable(runtime: process.Pid, action: fn() -> a) -> a
 
 @external(erlang, "beryl_ewe_transport_test_ffi", "receive_http2_worker")
 fn receive_http2_worker(path: String) -> Result(process.Pid, Nil)
@@ -608,6 +620,221 @@ fn http2_heartbeat_reply(
   }
 }
 
+pub fn admitted_runtime_remains_bound_to_successful_owner_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  let channels = start_channels()
+  let assert Ok(original) = transport.runtime_pid(channels)
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(channels, "127.0.0.1")
+  let #(accepted, selector) =
+    server.init_connection(
+      sockets: channels,
+      seed: socket.empty_seed(),
+      connection_permit: permit,
+      base_selector: process.new_selector(),
+      config: server.default_config("/socket"),
+      force_close: fn() { Ok(Nil) },
+      logger_name: "beryl_ewe",
+      telemetry: transport.telemetry(channels, transport.Ewe),
+      codec: option.None,
+    )
+  server.admitted_runtime(accepted) |> should.equal(option.Some(original))
+  let monitor = process.monitor(original)
+  process.kill(original)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down.reason })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(process.Killed))
+  process.demonitor_process(monitor)
+  process.selector_receive(selector, 1000) |> should.equal(Ok(server.Close))
+  server.close_connection(accepted)
+  wait_http2_condition(
+    fn() {
+      case transport.runtime_pid(channels) {
+        Ok(current) -> current != original
+        Error(Nil) -> False
+      }
+    },
+    monotonic_ms() + 2000,
+  )
+  let assert Ok(restarted) = transport.runtime_pid(channels)
+  server.admitted_runtime(accepted) |> should.equal(option.Some(original))
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(channels, "127.0.0.1")
+  let #(replacement, _) =
+    server.init_connection(
+      sockets: channels,
+      seed: socket.empty_seed(),
+      connection_permit: permit,
+      base_selector: process.new_selector(),
+      config: server.default_config("/socket"),
+      force_close: fn() { Ok(Nil) },
+      logger_name: "beryl_ewe",
+      telemetry: transport.telemetry(channels, transport.Ewe),
+      codec: option.None,
+    )
+  server.admitted_runtime(replacement) |> should.equal(option.Some(restarted))
+  server.close_connection(replacement)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
+
+pub fn http2_watcher_starts_after_successful_admission_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  let entered = process.new_subject()
+  let assert Ok(channels) =
+    app_test_helper.start(
+      beryl.config(wire.phoenix_codec()),
+      init: fn(_) {
+        let release = process.new_subject()
+        process.send(entered, release)
+        process.receive_forever(release)
+        #(Nil, [])
+      },
+      update: fn(model: Nil, _: socket.Input(Nil)) { socket.Next(model, []) },
+    )
+  let healthy = start_channels()
+  let assert Ok(runtime) = beryl.app_runtime_pid(channels)
+  let #(port, listener) = start_http2_flow_server(channels, healthy)
+  let client = open_http2_client(port)
+  let _decoder =
+    http2_open(client, port, 1, "/slow", "200", alpacki.new_dynamic(4096))
+  let assert Ok(owner) = receive_http2_worker("/slow")
+  let assert Ok(release) = process.receive(entered, 1000)
+  // Admission is still pending, so no extra lifecycle watcher may exist.
+  let deadline = monotonic_ms() + 100
+  wait_http2_condition(
+    fn() {
+      lifecycle_watcher(runtime, owner) |> should.be_error
+      monotonic_ms() >= deadline
+    },
+    deadline + 1000,
+  )
+  process.send(release, Nil)
+  let watcher = wait_http2_watcher(runtime, owner)
+  http2_credit(client, 1)
+  check_http2_heartbeat(client, 1, False)
+  http2_stream_down(owner, watcher, fn() { http2_send_close(client, 1) })
+  |> should.be_ok
+  tcp.close(client) |> should.equal(Ok(Nil))
+  stop_supervisor(listener)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  beryl.stop(healthy) |> should.equal(Ok(Nil))
+}
+
+pub fn http2_unavailable_runtime_closes_normally_and_reconnects_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  let channels =
+    start_app_system(
+      beryl.config(wire.phoenix_codec())
+      |> beryl.with_max_connections(1),
+    )
+  let healthy = start_channels()
+  let assert Ok(runtime) = beryl.app_runtime_pid(channels)
+  let assert Ok(healthy_runtime) = beryl.app_runtime_pid(healthy)
+  let entered = process.new_subject()
+  let #(port, listener) =
+    start_http2_flow_server_before_init(channels, healthy, fn() {
+      let release = process.new_subject()
+      process.send(entered, release)
+      process.receive_forever(release)
+    })
+  let client = open_http2_client(port)
+  let decoder =
+    http2_open(client, port, 1, "/healthy", "200", alpacki.new_dynamic(4096))
+  let assert Ok(sibling) = receive_http2_worker("/healthy")
+  let sibling_watcher = wait_http2_watcher(healthy_runtime, sibling)
+  http2_credit(client, 1)
+  check_http2_heartbeat(client, 1, False)
+
+  let decoder = http2_open(client, port, 3, "/slow", "200", decoder)
+  let assert Ok(owner) = receive_http2_worker("/slow")
+  let assert Ok(release) = process.receive(entered, 1000)
+  let monitor = process.monitor(owner)
+  with_runtime_unavailable(runtime, fn() {
+    beryl.app_runtime_pid(channels) |> should.equal(Error(Nil))
+    process.send(release, Nil)
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down.reason })
+    |> process.selector_receive(1000)
+    |> should.equal(Ok(process.Normal))
+  })
+  process.demonitor_process(monitor)
+  http2_wait_stream_end(client, 3, 24) |> should.equal(Ok(Nil))
+  http2_wait_stream(client, 3, 3, 24) |> should.equal(Ok(<<0:32>>))
+  wait_http2_condition(
+    fn() { result.is_ok(beryl.app_runtime_pid(channels)) },
+    monotonic_ms() + 2000,
+  )
+  wait_for_socket_counts(channels, #(0, 0), 1000)
+  |> should.equal(Ok(#(0, 0)))
+  let assert Ok(restarted) = beryl.app_runtime_pid(channels)
+  { restarted != runtime } |> should.be_true
+  let _decoder = http2_open(client, port, 5, "/slow", "200", decoder)
+  let assert Ok(replacement) = receive_http2_worker("/slow")
+  let assert Ok(release) = process.receive(entered, 1000)
+  process.send(release, Nil)
+  let replacement_watcher = wait_http2_watcher(restarted, replacement)
+  http2_credit(client, 5)
+  check_http2_heartbeat(client, 5, False)
+  check_http2_heartbeat(client, 1, False)
+  process.is_alive(sibling_watcher) |> should.be_true
+  beryl.app_runtime_pid(healthy) |> should.equal(Ok(healthy_runtime))
+
+  http2_stream_down(replacement, replacement_watcher, fn() {
+    http2_send_close(client, 5)
+  })
+  |> should.be_ok
+  http2_stream_down(sibling, sibling_watcher, fn() {
+    http2_send_close(client, 1)
+  })
+  |> should.be_ok
+  tcp.close(client) |> should.equal(Ok(Nil))
+  stop_supervisor(listener)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  beryl.stop(healthy) |> should.equal(Ok(Nil))
+}
+
+fn open_http2_client(port: Int) -> tcp_socket.Socket {
+  let assert Ok(client) = connect_tcp(port)
+  let settings = http2_frame(4, 0, 0, <<>>)
+  http2_send(client, <<
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":utf8,
+    settings:bits,
+  >>)
+  |> should.equal(Ok(Nil))
+  http2_wait(client, 4, 24) |> should.be_ok
+  client
+}
+
+fn http2_wait_stream_end(
+  client: tcp_socket.Socket,
+  stream: Int,
+  remaining: Int,
+) -> Result(Nil, Http2TestError) {
+  use <- bool.guard(remaining <= 0, Error(Http2FrameLimit))
+  use frame <- result.try(http2_read(client, 1000))
+  case frame {
+    #(0, 1, received, <<>>) if received == stream -> Ok(Nil)
+    #(4, 0, 0, _) -> {
+      use _ <- result.try(http2_send(client, http2_frame(4, 1, 0, <<>>)))
+      http2_wait_stream_end(client, stream, remaining - 1)
+    }
+    #(4, 1, 0, <<>>) | #(8, 0, _, _) ->
+      http2_wait_stream_end(client, stream, remaining - 1)
+    #(6, 0, 0, payload) -> {
+      use _ <- result.try(http2_send(client, http2_frame(6, 1, 0, payload)))
+      http2_wait_stream_end(client, stream, remaining - 1)
+    }
+    _ ->
+      Error(
+        UnexpectedHttp2Frame(http2_frame(frame.0, frame.1, frame.2, frame.3)),
+      )
+  }
+}
+
 pub fn http2_stalled_text_runtime_cancellation_test() -> Nil {
   use <- unitest.tag("serial")
   use <- with_http2_fixture
@@ -760,6 +987,14 @@ fn start_http2_flow_server(
   slow: beryl.Sockets,
   healthy: beryl.Sockets,
 ) -> #(Int, process.Pid) {
+  start_http2_flow_server_before_init(slow, healthy, fn() { Nil })
+}
+
+fn start_http2_flow_server_before_init(
+  slow: beryl.Sockets,
+  healthy: beryl.Sockets,
+  before_init: fn() -> Nil,
+) -> #(Int, process.Pid) {
   let observer = process.self()
   let fallback = fn(_) { response.new(418) |> response.set_body(ewe.Empty) }
   let slow_handler =
@@ -767,11 +1002,17 @@ fn start_http2_flow_server(
   let healthy_handler =
     ewe_transport.handler(healthy, server.default_config("/healthy"), fallback)
   let handler = fn(request: request.Request(ewe.Connection)) {
-    let response = case request.path {
-      "/slow" -> slow_handler(request)
-      _ -> healthy_handler(request)
+    case request.path {
+      "/slow" ->
+        observe_http2_worker_before_init(
+          slow_handler(request),
+          observer,
+          request.path,
+          before_init,
+        )
+      _ ->
+        observe_http2_worker(healthy_handler(request), observer, request.path)
     }
-    observe_http2_worker(response, observer, request.path)
   }
   let options =
     ewe.Http2Options(..ewe.default_http2_options(), send_buffer_limit: 16)
