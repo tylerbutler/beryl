@@ -53,12 +53,17 @@ type State {
   State(
     polls: Dict(String, StoredPoll),
     members: Dict(String, Dict(Pid, Monitor)),
+    next_generation: Int,
   )
 }
 
 pub fn start() -> Result(Store, actor.StartError) {
   actor.new_with_initialiser(1000, fn(subject) {
-    actor.initialised(State(polls: dict.new(), members: dict.new()))
+    actor.initialised(State(
+      polls: dict.new(),
+      members: dict.new(),
+      next_generation: 1,
+    ))
     |> actor.selecting(
       process.new_selector()
       |> process.select(subject)
@@ -113,17 +118,16 @@ pub fn expire(
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
     Join(room, owner, reply) -> {
-      let #(poll, polls) = find(state.polls, room)
+      let #(poll, state) = find(state, room)
       let members = dict.get(state.members, room) |> result.unwrap(dict.new())
       let members = case dict.has_key(members, owner) {
         True -> members
         False -> dict.insert(members, owner, process.monitor(owner))
       }
       process.send(reply, poll.generation)
-      actor.continue(State(
-        polls: dict.insert(polls, room, poll),
-        members: dict.insert(state.members, room, members),
-      ))
+      actor.continue(
+        State(..state, members: dict.insert(state.members, room, members)),
+      )
     }
     Leave(room, owner) -> actor.continue(remove_member(state, room, owner))
     OwnerDown(process.ProcessDown(monitor, owner, _)) ->
@@ -138,14 +142,14 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       )
     OwnerDown(process.PortDown(..)) -> actor.continue(state)
     Get(room, reply) -> {
-      let #(current, polls) = find(state.polls, room)
+      let #(current, state) = find(state, room)
       process.send(reply, current.poll)
-      actor.continue(State(..state, polls: polls))
+      actor.continue(state)
     }
     // #region vote
     Vote(room, choice, reply) -> {
       // `find` returns the room's poll, creating it if the room is new.
-      let #(current, polls) = find(state.polls, room)
+      let #(current, state) = find(state, room)
       case poll.vote(current.poll, choice) {
         Ok(updated) -> {
           // Answer the caller, then keep the updated poll.
@@ -154,7 +158,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
             State(
               ..state,
               polls: dict.insert(
-                polls,
+                state.polls,
                 room,
                 StoredPoll(..current, poll: updated),
               ),
@@ -163,7 +167,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         }
         Error(error) -> {
           process.send(reply, Error(error))
-          actor.continue(State(..state, polls: polls))
+          actor.continue(state)
         }
       }
     }
@@ -224,6 +228,7 @@ fn remove_member(state: State, room: String, owner: Pid) -> State {
       case dict.size(remaining) {
         0 ->
           State(
+            ..state,
             polls: dict.delete(state.polls, room),
             members: dict.delete(state.members, room),
           )
@@ -234,15 +239,23 @@ fn remove_member(state: State, room: String, owner: Pid) -> State {
   }
 }
 
-fn find(
-  polls: Dict(String, StoredPoll),
-  room: String,
-) -> #(StoredPoll, Dict(String, StoredPoll)) {
-  case dict.get(polls, room) {
-    Ok(current) -> #(current, polls)
+fn find(state: State, room: String) -> #(StoredPoll, State) {
+  case dict.get(state.polls, room) {
+    Ok(current) -> #(current, state)
     Error(_) -> {
-      let current = StoredPoll(reference.new(), poll.new())
-      #(current, dict.insert(polls, room, current))
+      let current =
+        StoredPoll(
+          reference.new(),
+          poll.Poll(..poll.new(), generation: state.next_generation),
+        )
+      #(
+        current,
+        State(
+          ..state,
+          polls: dict.insert(state.polls, room, current),
+          next_generation: state.next_generation + 1,
+        ),
+      )
     }
   }
 }

@@ -112,38 +112,86 @@ fn client_html(guide_channel: GuideChannel) -> String {
   <script>
     const q = s => document.querySelector(s)
     let socket, channel
-    function render(state) {
-      q('#question').textContent = state.question
-      q('#counts').textContent = `Gleam ${state.gleam} / Erlang ${state.erlang}`
-      q('#poll').disabled = !state.open
-      q('#status').textContent = state.open ? 'Poll open' : 'Poll closed'
-    }
-    function push(event, payload = {}) {
-      channel.push(event, payload)
-        .receive('ok', render)
-        .receive('error', error => q('#status').textContent = error.reason)
-        .receive('timeout', () => q('#status').textContent = `No reply to ${event}`)
-    }
     q('#join').onclick = () => {
       if (socket) socket.disconnect()
+      q('#poll').disabled = true
+      q('#status').textContent = 'Joining poll'
       socket = new Phoenix.Socket('/socket')
       socket.connect()
       channel = socket.channel(`poll:${q('#room').value}`, {})
-      channel.on('poll_state', render)
-      channel.on('poll_closed', render)
-      channel.join()
-        .receive('ok', () => { q('#poll').disabled = false; push('get_state') })
-        .receive('error', error => q('#status').textContent = JSON.stringify(error))
+      const joined = channel
+      let latest
+      let joinAttempt = 0
+      let pending = new Map()
+      function render(state) {
+        if (channel !== joined) return
+        if (!latest) {
+          if (pending) {
+            const previous = pending.get(state.generation)
+            if (!previous || state.revision > previous.revision) pending.set(state.generation, state)
+          }
+          return
+        }
+        if (state.generation !== latest.generation || state.revision <= latest.revision) return
+        display(state)
+      }
+      function display(state) {
+        latest = state
+        q('#question').textContent = state.question
+        q('#counts').textContent = `Gleam ${state.gleam} / Erlang ${state.erlang}`
+        q('#poll').disabled = !state.open
+        q('#status').textContent = state.open ? 'Poll open' : 'Poll closed'
+      }
+      function push(event, payload = {}) {
+        const attempt = joinAttempt
+        joined.push(event, payload)
+          .receive('ok', state => {
+            if (channel !== joined || attempt !== joinAttempt) return
+            if (event === 'get_state' && !latest) {
+              const buffered = pending?.get(state.generation)
+              pending = null
+              // Only this join's correlated reply establishes its generation.
+              display(state)
+              if (buffered) render(buffered)
+            } else render(state)
+          })
+          .receive('error', error => {
+            if (channel !== joined || attempt !== joinAttempt) return
+            if (event === 'get_state') pending = null
+            q('#status').textContent = error.reason
+          })
+          .receive('timeout', () => {
+            if (channel !== joined || attempt !== joinAttempt) return
+            if (event === 'get_state') pending = null
+            q('#status').textContent = `No reply to ${event}`
+          })
+      }
+      joined.on('poll_state', render)
+      joined.on('poll_closed', render)
+      joined.join()
+        .receive('ok', () => {
+          if (channel !== joined) return
+          joinAttempt += 1
+          latest = undefined
+          pending = new Map()
+          q('#poll').disabled = true
+          push('get_state')
+        })
+        .receive('error', error => {
+          if (channel === joined) q('#status').textContent = JSON.stringify(error)
+        })
       if (" <> guide_enabled <> ") {
         const guide = socket.channel('guide', {})
-        guide.on('tip', tip => q('#status').title = tip.text)
+        guide.on('tip', tip => {
+          if (channel === joined) q('#status').title = tip.text
+        })
         guide.join()
       }
+      document.querySelectorAll('[data-vote]').forEach(button => {
+        button.onclick = () => push('vote', {option: button.dataset.vote})
+      })
+      q('#close').onclick = () => push('close_poll')
     }
-    document.querySelectorAll('[data-vote]').forEach(button => {
-      button.onclick = () => push('vote', {option: button.dataset.vote})
-    })
-    q('#close').onclick = () => push('close_poll')
   </script>
 </body>
 </html>"
