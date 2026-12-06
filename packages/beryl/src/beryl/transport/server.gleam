@@ -613,6 +613,7 @@ pub opaque type ConnectionState {
   ConnectionState(
     socket_id: String,
     sockets: Sockets,
+    admitted_runtime: Option(process.Pid),
     connection_permit: ConnectionPermit,
     max_inbound_frame_bytes: Int,
     /// Wire codec for decoding inbound frames here in the connection
@@ -744,20 +745,23 @@ pub fn init_connection(
   // Capture and monitor the exact runtime before registration. Admission is
   // atomic: a restart between capture and registration rejects the socket
   // instead of redirecting it into the successor runtime.
-  let selector = case bind_result, transport.runtime_pid(sockets) {
+  let #(selector, admitted_runtime) = case
+    bind_result,
+    transport.runtime_pid(sockets)
+  {
     Error(Nil), _ -> {
       // A timed-out bind may still be queued. Release follows it from this
       // process, so the limiter cannot retain a late transfer.
       transport.release_connection_slot(connection_permit)
       outbound_budget.close_and_send(budget, send_subject, Close)
       force_close_logged(logger, socket_id, force_close)
-      selector
+      #(selector, None)
     }
     Ok(Nil), Ok(runtime_pid) -> {
       let monitor = process.monitor(runtime_pid)
       let selector =
         process.select_specific_monitor(selector, monitor, fn(_down) { Close })
-      let _admitted =
+      let admitted_runtime =
         transport.admit_socket(
           sockets: sockets,
           owner: runtime_pid,
@@ -770,11 +774,13 @@ pub fn init_connection(
             outbound_budget.close_and_send(budget, send_subject, Close)
           },
         )
-      selector
+        |> result.map(fn(_) { runtime_pid })
+        |> option.from_result
+      #(selector, admitted_runtime)
     }
     Ok(Nil), Error(Nil) -> {
       outbound_budget.close_and_send(budget, send_subject, Close)
-      selector
+      #(selector, None)
     }
   }
 
@@ -782,6 +788,7 @@ pub fn init_connection(
     ConnectionState(
       socket_id: socket_id,
       sockets: sockets,
+      admitted_runtime: admitted_runtime,
       connection_permit: connection_permit,
       max_inbound_frame_bytes: transport.max_inbound_frame_bytes(sockets),
       codec: option.unwrap(socket_codec, beryl.configured_codec(sockets)),
@@ -793,6 +800,17 @@ pub fn init_connection(
     )
 
   #(state, selector)
+}
+
+// nolint: unused_exports -- transport SPI, consumed by beryl_ewe
+/// Return the exact runtime that successfully admitted this connection.
+///
+/// `None` means initialization could not admit the socket; use the normal
+/// close path. This captured PID does not change after a runtime restart.
+/// Transports that need an extra lifecycle monitor must monitor this PID,
+/// not resolve the current runtime again.
+pub fn admitted_runtime(state: ConnectionState) -> Option(process.Pid) {
+  state.admitted_runtime
 }
 
 fn force_close_logged(

@@ -1,0 +1,6 @@
+package = "beryl_ewe"
+kind = "Fixed"
+body = """
+#### HTTP/2 connections watch their admitted runtime.
+
+The lifecycle watcher starts only after successful connection initialization and monitors the runtime that admitted the socket. Runtime restarts cannot attach the watcher to a different owner. Unavailable runtimes follow the normal connection close path."""
