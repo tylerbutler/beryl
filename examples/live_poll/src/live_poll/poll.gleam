@@ -15,7 +15,13 @@ pub type Status {
 }
 
 pub type Poll {
-  Poll(gleam_votes: Int, erlang_votes: Int, status: Status)
+  Poll(
+    generation: Int,
+    revision: Int,
+    gleam_votes: Int,
+    erlang_votes: Int,
+    status: Status,
+  )
 }
 
 pub type VoteError {
@@ -44,7 +50,13 @@ pub type CommandError {
 }
 
 pub fn new() -> Poll {
-  Poll(gleam_votes: 0, erlang_votes: 0, status: Open)
+  Poll(
+    generation: 0,
+    revision: 0,
+    gleam_votes: 0,
+    erlang_votes: 0,
+    status: Open,
+  )
 }
 
 /// Accept one non-empty room segment in a `poll:<room>` topic.
@@ -92,15 +104,29 @@ pub fn decode_command(
 pub fn vote(poll: Poll, choice: Choice) -> Result(Poll, VoteError) {
   case poll.status, choice {
     Closed, Gleam | Closed, Erlang -> Error(PollClosed)
-    Open, Gleam -> Ok(Poll(..poll, gleam_votes: poll.gleam_votes + 1))
-    Open, Erlang -> Ok(Poll(..poll, erlang_votes: poll.erlang_votes + 1))
+    Open, Gleam ->
+      Ok(
+        Poll(
+          ..poll,
+          revision: poll.revision + 1,
+          gleam_votes: poll.gleam_votes + 1,
+        ),
+      )
+    Open, Erlang ->
+      Ok(
+        Poll(
+          ..poll,
+          revision: poll.revision + 1,
+          erlang_votes: poll.erlang_votes + 1,
+        ),
+      )
   }
 }
 
 // #region close
 pub fn close(poll: Poll) -> CloseResult {
   case poll.status {
-    Open -> ClosedNow(Poll(..poll, status: Closed))
+    Open -> ClosedNow(Poll(..poll, revision: poll.revision + 1, status: Closed))
     Closed -> AlreadyClosed(poll)
   }
 }
@@ -109,6 +135,8 @@ pub fn close(poll: Poll) -> CloseResult {
 
 pub fn to_json(poll: Poll) -> json.Json {
   json.object([
+    #("generation", json.int(poll.generation)),
+    #("revision", json.int(poll.revision)),
     #("question", json.string("Which BEAM language are you using today?")),
     #("gleam", json.int(poll.gleam_votes)),
     #("erlang", json.int(poll.erlang_votes)),

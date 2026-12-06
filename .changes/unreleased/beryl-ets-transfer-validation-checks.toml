@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### ETS transfer validation checks the current owner.
+
+Transfer selectors now reject forged or stale messages when the receiving
+process does not own the original table. Valid heir and explicit ownership
+transfers retain their exact table identity and typed data.
+'''

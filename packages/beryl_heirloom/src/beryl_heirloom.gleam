@@ -258,7 +258,8 @@ pub fn give_away(
 /// Transfers produced by this module carry a private native gift envelope
 /// containing the original table identity. The data decoder receives only the
 /// original gift. A deleted original table returns `InvalidTable`, even if its
-/// name has been reused.
+/// name has been reused. The receiving process must still own that exact table
+/// when the message is selected, or validation returns `InvalidTable`.
 ///
 /// Untagged native transfers carrying a live TID remain supported. Untagged
 /// name-only transfers return `InvalidTable`: a name cannot prove which table
