@@ -2817,6 +2817,9 @@ fn finalize_cancelled_steps(
     case step {
       StepAcknowledgeWorker(..) | StepReleaseWork(..) ->
         run(state, socket_id, [step])
+      StepProtocol(protocol.CloseChannel(..), ..)
+      | StepProtocol(protocol.CloseConnection(_), ..) ->
+        run(state, socket_id, [step])
       StepEffects(continuation:, ..)
       | StepInput(continuation:, ..)
       | StepCloseTopic(continuation:, ..)

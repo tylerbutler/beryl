@@ -6,5 +6,6 @@ body = '''
 Channel workers whose presence acknowledgement is pending can now run
 `on_terminate` during graceful shutdown instead of being forcibly killed.
 Shutdown releases their reserved work without replaying the remaining
-application effects.
+application effects. Pending closes for other channels on the same socket
+also finish, including the transport close callback.
 '''

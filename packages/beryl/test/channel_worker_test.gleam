@@ -1291,15 +1291,26 @@ pub fn stopping_worker_wait_applies_output_published_during_the_wait_test() -> N
 
 pub fn shutdown_presence_wait_settles_an_already_closing_worker_test() -> Nil {
   use <- unitest.tag("serial")
-  shutdown_closing_presence_wait(False)
+  shutdown_closing_presence_wait(Leave)
 }
 
 pub fn shutdown_presence_wait_does_not_replay_replacement_join_test() -> Nil {
   use <- unitest.tag("serial")
-  shutdown_closing_presence_wait(True)
+  shutdown_closing_presence_wait(Replace)
 }
 
-fn shutdown_closing_presence_wait(replacement: Bool) -> Nil {
+pub fn shutdown_presence_wait_settles_every_disconnecting_worker_test() -> Nil {
+  use <- unitest.tag("serial")
+  shutdown_closing_presence_wait(Disconnect)
+}
+
+type ClosingAction {
+  Leave
+  Replace
+  Disconnect
+}
+
+fn shutdown_closing_presence_wait(action: ClosingAction) -> Nil {
   use <- test_helper.with_isolated_caller(8000)
   let callback_gate = new_gate()
   let presence_gate = new_gate()
@@ -1307,6 +1318,7 @@ fn shutdown_closing_presence_wait(replacement: Bool) -> Nil {
   let presence_entered = process.new_subject()
   let ready = process.new_subject()
   let terminated = process.new_subject()
+  let sibling_terminated = process.new_subject()
   let closed = process.new_subject()
   let assert Ok(handle) =
     presence.start(
@@ -1337,7 +1349,15 @@ fn shutdown_closing_presence_wait(replacement: Bool) -> Nil {
         })
         |> channel.on_terminate(fn(model, reason) {
           case model {
-            None -> Nil
+            None ->
+              case context.topic {
+                "room:b" ->
+                  process.send(sibling_terminated, #(
+                    reason,
+                    channel.queue_snapshot(context.self),
+                  ))
+                _ -> Nil
+              }
             Some(queue) ->
               process.send(terminated, #(
                 reason,
@@ -1375,12 +1395,21 @@ fn shutdown_closing_presence_wait(replacement: Bool) -> Nil {
   let _ = helper.recv(frames)
   let assert Ok(#(sender, worker)) = process.receive(ready, 1000)
   let monitor = process.monitor(worker)
+  let sibling_monitor = case action {
+    Disconnect -> {
+      helper.join(channels, "closing", "room:b", "sibling", "sibling-join")
+      let _ = helper.recv(frames)
+      let assert Ok(#(_, sibling)) = process.receive(ready, 1000)
+      Some(process.monitor(sibling))
+    }
+    Leave | Replace -> None
+  }
   let queue = socket_queue(router, "closing")
   let actor = socket_actor(router, "closing")
   channel.notify(sender, queue) |> should.equal(Ok(Nil))
   process.receive(callback_entered, 1000) |> should.equal(Ok(Nil))
-  case replacement {
-    True ->
+  case action {
+    Replace ->
       helper.join(
         channels,
         "closing",
@@ -1388,7 +1417,8 @@ fn shutdown_closing_presence_wait(replacement: Bool) -> Nil {
         "replacement",
         "replacement-join",
       )
-    False -> helper.leave(channels, "closing", "room:a", "j", "leave")
+    Leave -> helper.leave(channels, "closing", "room:a", "j", "leave")
+    Disconnect -> helper.disconnect(channels, "closing")
   }
   test_helper.wait_until(
     fn() { socket_shutdown_snapshot(actor, "closing") == #(True, 0, False) },
@@ -1407,24 +1437,49 @@ fn shutdown_closing_presence_wait(replacement: Bool) -> Nil {
   #(input.items, input.bytes) |> should.equal(#(0, 0))
   let assert Error(Nil) = process.receive(ready, 0)
     as "shutdown did not deliver the abandoned replacement join"
-  // The close input stays charged until it settles, unlike worker output.
-  output.items |> should.equal(1)
+  // Client leave/join inputs stay charged; transport disconnects have no input.
+  output.items
+  |> should.equal(case action {
+    Disconnect -> 0
+    Leave | Replace -> 1
+  })
   let assert Ok(process.ProcessDown(reason: process.Normal, ..)) =
     process.new_selector()
     |> process.select_specific_monitor(monitor, fn(down) { down })
     |> process.selector_receive(3000)
   process.receive(terminated, 0) |> should.equal(Error(Nil))
-  case replacement {
-    True -> {
+  case sibling_monitor {
+    Some(monitor) -> {
+      let assert Ok(#(socket.Normal, Ok(input))) =
+        process.receive(sibling_terminated, 0)
+        as "the second worker terminated before shutdown returned"
+      #(input.items, input.bytes) |> should.equal(#(0, 0))
+      let assert Ok(process.ProcessDown(reason: process.Normal, ..)) =
+        process.new_selector()
+        |> process.select_specific_monitor(monitor, fn(down) { down })
+        |> process.selector_receive(3000)
+      Nil
+    }
+    None -> Nil
+  }
+  process.receive(sibling_terminated, 0) |> should.equal(Error(Nil))
+  case action {
+    Replace -> {
       helper.recv(frames) |> string.contains("phx_close") |> should.be_true
       let rejected = helper.recv(frames)
       rejected |> string.contains("\"replacement-join\"") |> should.be_true
       rejected |> string.contains("\"error\"") |> should.be_true
     }
-    False -> {
+    Leave -> {
       helper.recv(frames) |> string.contains("\"leave\"") |> should.be_true
       helper.recv(frames) |> string.contains("phx_close") |> should.be_true
     }
+    Disconnect ->
+      list.each(["room:a", "room:b"], fn(topic) {
+        let frame = helper.recv(frames)
+        frame |> string.contains("phx_close") |> should.be_true
+        frame |> string.contains(topic) |> should.be_true
+      })
   }
   let assert Ok(Ok(settled)) = process.receive(closed, 1000)
   #(settled.items, settled.bytes) |> should.equal(#(0, 0))
