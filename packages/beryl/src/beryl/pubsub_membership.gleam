@@ -119,7 +119,6 @@ fn call_operation(
 @external(erlang, "beryl_ffi", "connection_limit_send")
 fn send(subject: process.Subject(Message), message: Message) -> Bool
 
-// nolint: unused_exports -- OTP supervisor callback invoked from Erlang
 /// Start a membership actor for one `pg` scope.
 pub fn start(
   scope: atom.Atom,
@@ -159,7 +158,6 @@ fn registry_subject(pid: process.Pid) -> process.Subject(Message) {
   pubsub_native.subject_for_pid(pid, atom.create("pubsub_memberships"))
 }
 
-// nolint: unused_exports -- Erlang recovery tests inspect the actor owner
 /// Return the process that owns a registry.
 pub fn pid(registry: Registry) -> process.Pid {
   let assert Ok(pid) = process.subject_owner(registry.subject)
@@ -340,8 +338,13 @@ fn sync_topics(
   }
   let removed = set.difference(previous, desired)
   let added = set.difference(desired, previous)
-  let state = case dict.get(state.owners, owner) {
-    Ok(value) ->
+  let state = case dict.get(state.owners, owner), set.is_empty(desired) {
+    Ok(value), True -> {
+      process.demonitor_process(value.monitor)
+      State(..state, owners: dict.delete(state.owners, owner))
+    }
+    Error(Nil), True -> state
+    Ok(value), False ->
       State(
         ..state,
         owners: dict.insert(
@@ -350,7 +353,7 @@ fn sync_topics(
           Owner(..value, topics: desired),
         ),
       )
-    Error(Nil) ->
+    Error(Nil), False ->
       State(
         ..state,
         owners: dict.insert(
@@ -464,9 +467,7 @@ fn handle_process_down(
       |> forget_pg
       |> schedule_recovery
       |> actor.continue
-    Some(_) | None ->
-      State(..state, owners: remove_down_owner(state.owners, monitor, pid))
-      |> actor.continue
+    Some(_) | None -> remove_down_owner(state, monitor, pid) |> actor.continue
   }
 }
 
@@ -513,14 +514,21 @@ fn remove_topic(state: State, topic: String, pid: process.Pid) -> State {
 }
 
 fn remove_down_owner(
-  owners: Dict(process.Pid, Owner),
+  state: State,
   monitor: process.Monitor,
   pid: process.Pid,
-) -> Dict(process.Pid, Owner) {
-  case dict.get(owners, pid) {
+) -> State {
+  case dict.get(state.owners, pid) {
     Ok(Owner(monitor: current, ..)) if current == monitor ->
-      dict.delete(owners, pid)
-    Ok(_) | Error(Nil) -> owners
+      State(
+        ..state,
+        owners: dict.delete(state.owners, pid),
+        pending_leaves: state.pending_leaves
+          |> set.to_list
+          |> list.filter(fn(entry) { entry.0 != pid })
+          |> set.from_list,
+      )
+    Ok(_) | Error(Nil) -> state
   }
 }
 
