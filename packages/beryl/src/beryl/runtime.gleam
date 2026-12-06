@@ -2722,7 +2722,11 @@ fn finalize_for_stop(state: State(model, message)) -> State(model, message) {
   }
   let state =
     dict.keys(state.suspended)
-    |> list.fold(state, finalize_suspension)
+    |> list.fold(state, fn(state, socket_id) {
+      finalize_suspension(state, socket_id, None)
+    })
+  release_optional_work(state.inbox, state.current_work)
+  let state = State(..state, current_work: None)
   // Tracks this runtime already gave up on can still be applied by the
   // presence actor, and their acknowledgements can no longer be
   // compensated once this actor stops — so their runtime-owned refs are
@@ -2743,6 +2747,7 @@ fn finalize_for_stop(state: State(model, message)) -> State(model, message) {
 fn finalize_suspension(
   state: State(model, message),
   socket_id: String,
+  close_reason: Option(StopReason),
 ) -> State(model, message) {
   case dict.get(state.suspended, socket_id) {
     Error(Nil) -> state
@@ -2770,11 +2775,16 @@ fn finalize_suspension(
               suspended: dict.delete(state.suspended, socket_id),
               queued: dict.delete(state.queued, socket_id),
             )
-          finish_presence_operation(
-            state,
+          finalize_cancelled_steps(
+            finish_presence_operation(
+              state,
+              socket_id,
+              operation,
+              Error(PresenceStopping),
+            ),
             socket_id,
-            operation,
-            Error(PresenceStopping),
+            suspension.stack,
+            close_reason,
           )
         }
         // The worker is already running `on_terminate`. The socket sent the
@@ -2794,6 +2804,115 @@ fn finalize_suspension(
       state
     }
   }
+}
+
+/// Settle abandoned work's resources and closes without replaying its effects.
+fn finalize_cancelled_steps(
+  state: State(model, message),
+  socket_id: String,
+  stack: List(Step(message)),
+  close_reason: Option(StopReason),
+) -> State(model, message) {
+  list.fold(stack, state, fn(state, step) {
+    case step {
+      StepAcknowledgeWorker(..) | StepReleaseWork(..) ->
+        run(state, socket_id, [step])
+      StepEffects(continuation:, ..)
+      | StepInput(continuation:, ..)
+      | StepCloseTopic(continuation:, ..)
+      | StepWorkerReport(continuation:, ..) ->
+        finalize_cancelled_steps(
+          state,
+          socket_id,
+          continuation_steps(continuation, [], None),
+          close_reason,
+        )
+      StepCloseCleanup(topic, ref, reason, _, _, continuation) -> {
+        let state =
+          run(state, socket_id, [
+            StepCloseCleanup(
+              topic,
+              ref,
+              option.unwrap(close_reason, reason),
+              [],
+              None,
+              ContinueDriving,
+            ),
+          ])
+        finalize_cancelled_steps(
+          state,
+          socket_id,
+          continuation_steps(continuation, [], None),
+          close_reason,
+        )
+      }
+      StepCloseFinish(topic, ref, reason, _, _, continuation) -> {
+        let state =
+          run(state, socket_id, [
+            StepCloseFinish(
+              topic,
+              ref,
+              option.unwrap(close_reason, reason),
+              [],
+              None,
+              ContinueDriving,
+            ),
+          ])
+        finalize_cancelled_steps(
+          state,
+          socket_id,
+          continuation_steps(continuation, [], None),
+          close_reason,
+        )
+      }
+      StepRestoreWorkerWait(suspension) ->
+        case suspension.waiting {
+          WorkerWait(worker:, reason:, continuation:, ..) as waiting -> {
+            let cancelled = process.cancel_timer(suspension.timer)
+            let state =
+              finalize_worker_wait(
+                state,
+                socket_id,
+                Suspension(
+                  ..suspension,
+                  waiting: WorkerWait(
+                    ..waiting,
+                    reason: option.unwrap(close_reason, reason),
+                    continuation: ContinueDriving,
+                  ),
+                  stack: [],
+                ),
+                worker,
+                cancelled,
+              )
+            finalize_cancelled_steps(
+              state,
+              socket_id,
+              list.append(
+                continuation_steps(continuation, [], None),
+                suspension.stack,
+              ),
+              close_reason,
+            )
+          }
+          PresenceWait(..) ->
+            finalize_cancelled_steps(
+              state,
+              socket_id,
+              suspension.stack,
+              close_reason,
+            )
+        }
+      StepProtocol(..)
+      | StepDeliverJoin(..)
+      | StepBinaryTopics(..)
+      | StepDrive(..)
+      | StepTeardown(..)
+      | StepTeardownFinish(..)
+      | StepFinishUpdate(..)
+      | StepObserverCredit(..) -> state
+    }
+  })
 }
 
 fn finalize_worker_wait(
@@ -4721,6 +4840,14 @@ fn execute_deliver_join(
   ref: Option(String),
   started_at: Int,
 ) -> Execution(model, message) {
+  use <- bool.lazy_guard(when: state.stopping, return: fn() {
+    state.logger
+    |> log.debug("Join dropped: runtime stopping", [
+      #("socket_id", socket_id),
+      #("topic", topic_name),
+    ])
+    Continue(state, [])
+  })
   // The Closed delivered for a duplicate join may have stopped the socket.
   use <- bool.lazy_guard(
     when: !dict.has_key(state.sockets, socket_id),
@@ -5952,7 +6079,11 @@ fn fail_presence_admission(
   let state = State(..state, stopping: True)
   let state = case dict.get(state.suspended, socket_id) {
     Ok(Suspension(waiting: PresenceWait(..), ..)) ->
-      finalize_suspension(state, socket_id)
+      finalize_suspension(
+        state,
+        socket_id,
+        Some(socket.AdmissionRejected(error)),
+      )
     Ok(Suspension(waiting: WorkerWait(..), ..)) | Error(Nil) -> state
   }
   // Teardown cannot restart a cleanup barrier already owned by this turn.
