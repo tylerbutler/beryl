@@ -26,6 +26,10 @@ pub type TopicPattern {
 
 /// Parse a pattern string into `TopicPattern`.
 ///
+/// A single trailing `"*"` captures the remaining suffix. Otherwise, each
+/// `"*"` must occupy a complete colon-delimited segment. Unsupported mixed
+/// or partial wildcard patterns are exact literals, not parsing errors.
+///
 /// ## Examples
 ///
 /// ```gleam
@@ -34,6 +38,7 @@ pub type TopicPattern {
 /// parse_pattern("document:*:ops") // -> SegmentWildcard(["document", "*", "ops"])
 /// parse_pattern("document:*:*") // -> SegmentWildcard(["document", "*", "*"])
 /// parse_pattern("document:tenant-a:*") // -> Wildcard("document:tenant-a:")
+/// parse_pattern("room:*:sub*") // -> Exact("room:*:sub*")
 /// ```
 pub fn parse_pattern(pattern: String) -> TopicPattern {
   use <- bool.guard(
@@ -41,7 +46,8 @@ pub fn parse_pattern(pattern: String) -> TopicPattern {
     return: SegmentWildcard(segments(pattern)),
   )
   use <- bool.guard(
-    when: !string.ends_with(pattern, "*"),
+    when: !string.ends_with(pattern, "*")
+      || string.contains(string.drop_end(pattern, 1), "*"),
     return: Exact(pattern),
   )
   Wildcard(string.drop_end(pattern, 1))
@@ -73,7 +79,11 @@ fn should_parse_segment_wildcard(pattern: String) -> Bool {
 
   case has_full_wildcard_segment(parts) {
     False -> False
-    True -> !string.ends_with(pattern, "*") || wildcard_segment_count(parts) > 1
+    True ->
+      list.all(parts, fn(part) { part == "*" || !string.contains(part, "*") })
+      && {
+        !string.ends_with(pattern, "*") || wildcard_segment_count(parts) > 1
+      }
   }
 }
 
@@ -115,6 +125,9 @@ pub type ExtractError {
 
 /// Extract the wildcard part of a topic.
 ///
+/// Returns `NoWildcard` if the pattern has no wildcard, including a manually
+/// constructed `SegmentWildcard` with no `"*"` segments.
+///
 /// ## Examples
 ///
 /// ```gleam
@@ -135,12 +148,17 @@ pub fn extract_id(
         False -> Error(TopicMismatch)
       }
     }
-    SegmentWildcard(_) ->
+    SegmentWildcard(parts) -> {
+      use <- bool.guard(
+        when: !has_full_wildcard_segment(parts),
+        return: Error(NoWildcard),
+      )
       case extract_wildcards(pattern, topic) {
         Ok([id]) -> Ok(id)
         Ok(values) -> Error(ExpectedOneWildcard(list.length(values)))
         Error(error) -> Error(error)
       }
+    }
   }
 }
 

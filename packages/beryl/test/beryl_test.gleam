@@ -12,6 +12,7 @@ import gleam/dynamic
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
+import gleam/list
 import gleam/option
 import gleam/otp/actor
 import gleam/string
@@ -101,6 +102,66 @@ pub fn parse_multi_segment_wildcard_pattern_test() -> Nil {
 pub fn single_trailing_wildcard_keeps_prefix_pattern_test() -> Nil {
   topic.parse_pattern("document:tenant-a:*")
   |> should.equal(topic.Wildcard("document:tenant-a:"))
+}
+
+pub fn topic_unsupported_wildcards_parse_as_exact_test() -> Nil {
+  [
+    "room:*:sub*",
+    "room:*:*:sub*",
+    "room:sub*:*",
+    "room:sub*:ops",
+    "room:sub**",
+    "room:**:ops",
+  ]
+  |> list.each(fn(pattern) {
+    topic.parse_pattern(pattern) |> should.equal(topic.Exact(pattern))
+  })
+}
+
+pub fn topic_unsupported_wildcards_match_only_the_literal_test() -> Nil {
+  let pattern = topic.parse_pattern("room:*:sub*")
+  topic.matches(pattern, "room:*:sub*") |> should.be_true
+  topic.matches(pattern, "room:*:subscription") |> should.be_false
+  topic.matches(pattern, "room:lobby:subscription") |> should.be_false
+  topic.extract_id(pattern, "room:*:sub*")
+  |> should.equal(Error(topic.NoWildcard))
+}
+
+pub fn topic_zero_wildcard_extract_id_returns_no_wildcard_test() -> Nil {
+  [topic.SegmentWildcard(["room", "lobby"]), topic.SegmentWildcard([])]
+  |> list.each(fn(pattern) {
+    ["room:lobby", "room:other", ""]
+    |> list.each(fn(name) {
+      topic.extract_id(pattern, name) |> should.equal(Error(topic.NoWildcard))
+    })
+  })
+}
+
+pub fn topic_supported_wildcards_keep_their_captures_test() -> Nil {
+  [
+    #("*", "room:lobby", ["room:lobby"]),
+    #("room:sub*", "room:subscription:ops", ["scription:ops"]),
+    #("room:*:ops", "room:lobby:ops", ["lobby"]),
+    #("room:*:*", "room:lobby:ops", ["lobby", "ops"]),
+    #("room:*:*:ops", "room:lobby:sub:ops", ["lobby", "sub"]),
+    #("room:*:ops", "room::ops", [""]),
+    #("room:*", "room:", [""]),
+  ]
+  |> list.each(fn(entry) {
+    let #(pattern, name, captures) = entry
+    let parsed = topic.parse_pattern(pattern)
+    topic.matches(parsed, name) |> should.be_true
+    topic.extract_wildcards(parsed, name) |> should.equal(Ok(captures))
+  })
+
+  topic.extract_wildcards(topic.Exact("room:lobby"), "room:lobby")
+  |> should.equal(Ok([]))
+  topic.extract_wildcards(topic.Exact("room:lobby"), "room:other")
+  |> should.equal(Error(topic.TopicMismatch))
+  topic.extract_id(topic.parse_pattern("room:*:ops"), "room:lobby:view")
+  |> should.equal(Error(topic.TopicMismatch))
+  topic.extract_id(topic.parse_pattern("room:*:*"), "room:lobby:ops")
+  |> should.equal(Error(topic.ExpectedOneWildcard(2)))
 }
 
 pub fn validate_pattern_rejects_empty_test() -> Nil {
