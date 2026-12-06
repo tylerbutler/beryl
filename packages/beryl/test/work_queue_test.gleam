@@ -165,6 +165,20 @@ pub fn closed_queue_drains_but_rejects_new_work_test() -> Nil {
   work_queue.take(queue) |> should.equal(Ok(#(reservation, 1)))
 }
 
+pub fn closed_queue_rejects_oversized_work_as_closed_test() -> Nil {
+  let assert Ok(limits) = overload.limits(items: 1, bytes: 8)
+  let queue = work_queue.new(limits, overload.WorkerQueue, False, fn() { Nil })
+  work_queue.publish(queue, "oversized", 9)
+  |> should.equal(Error(overload.ItemTooLarge(overload.WorkerQueue)))
+  work_queue.close(queue)
+  work_queue.publish(queue, "oversized", 9)
+  |> should.equal(Error(overload.Closed))
+  let assert Ok(snapshot) = work_queue.snapshot(queue)
+  snapshot.items |> should.equal(0)
+  snapshot.bytes |> should.equal(0)
+  work_queue.take(queue) |> should.equal(Error(work_queue.Empty))
+}
+
 pub fn normal_close_ignores_late_closed_then_records_overload_once_test() -> Nil {
   let assert Ok(limits) = overload.limits(items: 1, bytes: 8)
   let queue = work_queue.new(limits, overload.SocketQueue, False, fn() { Nil })

@@ -415,32 +415,27 @@ payload_map(Iterator, Rest, Bytes, Limit) ->
 
 publish(Queue = {_, _, MaxItems, MaxBytes, Boundary, _, _}, Message, Bytes)
         when is_integer(Bytes), Bytes >= 0 ->
-    case Bytes > MaxBytes of
-        true -> update(Queue, fun(_) ->
-            {return, {error, {item_too_large, Boundary}}}
-        end);
-        false ->
-            Id = make_ref(),
-            Now = erlang:monotonic_time(millisecond),
-            update(Queue, fun(State) ->
-                #{open := Open, items := Items, bytes := Used,
-                  pending := Pending, leases := Leases,
-                  notified := Notified} = State,
-                case {Open, Items < MaxItems andalso Used + Bytes =< MaxBytes} of
-                    {false, _} -> {return, {error, closed}};
-                    {true, false} -> {return, {error, {overloaded, Boundary}}};
-                    {true, true} ->
-                        Entry = {pending, Bytes, Now, Message},
-                        Next = State#{
-                            items := Items + 1, bytes := Used + Bytes,
-                            high_items := max(Items + 1, maps:get(high_items, State)),
-                            high_bytes := max(Used + Bytes, maps:get(high_bytes, State)),
-                            pending := queue:in(Id, Pending),
-                            leases := Leases#{Id => Entry}, notified := true},
-                        {replace, Next, {published, Id, not Notified}}
-                end
-            end)
-    end.
+    Id = make_ref(),
+    Now = erlang:monotonic_time(millisecond),
+    update(Queue, fun(State) ->
+        #{open := Open, items := Items, bytes := Used,
+          pending := Pending, leases := Leases,
+          notified := Notified} = State,
+        case {Open, Bytes =< MaxBytes, Items < MaxItems andalso Used + Bytes =< MaxBytes} of
+            {false, _, _} -> {return, {error, closed}};
+            {true, false, _} -> {return, {error, {item_too_large, Boundary}}};
+            {true, true, false} -> {return, {error, {overloaded, Boundary}}};
+            {true, true, true} ->
+                Entry = {pending, Bytes, Now, Message},
+                Next = State#{
+                    items := Items + 1, bytes := Used + Bytes,
+                    high_items := max(Items + 1, maps:get(high_items, State)),
+                    high_bytes := max(Used + Bytes, maps:get(high_bytes, State)),
+                    pending := queue:in(Id, Pending),
+                    leases := Leases#{Id => Entry}, notified := true},
+                {replace, Next, {published, Id, not Notified}}
+        end
+    end).
 
 take(Queue = {_, Owner, _, _, _, _, _}) when Owner =:= self() ->
     take(Queue, ?TAKE_CONTROL_LIMIT).
