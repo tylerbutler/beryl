@@ -48,21 +48,25 @@ pub opaque type Channel {
 
 /// Kind of capability delivered for join authorization.
 pub type JoinKind {
+  /// Marks a join-authorization capability.
   JoinKind
 }
 
 /// Kind of capability delivered for an application reply or discard.
 pub type ReplyKind {
+  /// Marks an application reply/discard capability.
   ReplyKind
 }
 
 /// Kind of capability delivered for subscription admission.
 pub type AdmissionKind {
+  /// Marks a host subscription-admission capability.
   AdmissionKind
 }
 
 /// Kind of capability delivered for channel drain and cleanup.
 pub type CleanupKind {
+  /// Marks a channel drain/cleanup capability.
   CleanupKind
 }
 
@@ -75,143 +79,306 @@ pub opaque type Operation(kind) {
 
 /// When the host invalidates a closing channel's pending replies and pushes.
 pub type CloseMode {
+  /// Invalidate pending replies and pushes when channel close begins.
   InvalidateImmediately
+  /// Permit committed replies and pushes until drain or cleanup completes.
   DrainBeforeCleanup
 }
 
 /// Logical channel/connection closure reason.
 pub type CloseReason {
+  /// A normal channel leave, replacement, or host-requested close.
   Normal
+  /// The host is shutting down.
   Shutdown
+  /// The connection missed its heartbeat deadline.
   HeartbeatTimeout
+  /// A host or protocol failure, with a description supplied by its caller.
   Fault(String)
 }
 
 /// Reply status before framing.
 pub type Status {
+  /// A successful application or protocol reply.
   StatusOk
+  /// An application or protocol error reply.
   StatusError
 }
 
 /// Codec-normalized inbound frames. Framing and rate limiting stay in the host.
 pub type Decoded {
+  /// A request to authorize and join a topic.
   Join(
+    /// The requested topic name.
     topic: String,
+    /// The decoded authorization payload.
     payload: Dynamic,
+    /// The client's wire join reference, not a channel identity.
     join_reference: Option(String),
+    /// The client's reply correlation reference, when supplied.
     reference: Option(String),
   )
+  /// An application event for a joined topic.
   Message(
+    /// The target topic; topicless resolution requires explicit configuration.
     topic: String,
+    /// The application event name.
     event: String,
+    /// The decoded application payload.
     payload: Dynamic,
+    /// The client's wire join reference for stale-instance checks.
     join_reference: Option(String),
+    /// The client's reply correlation reference, or `None` for no reply handle.
     reference: Option(String),
   )
+  /// A request to leave a topic.
   Leave(
+    /// The topic to leave.
     topic: String,
+    /// The client's wire join reference for stale-instance checks.
     join_reference: Option(String),
+    /// The client's correlation reference for the leave acknowledgement.
     reference: Option(String),
   )
-  Heartbeat(reference: Option(String))
+  /// A connection heartbeat that refreshes the deadline and receives a reply.
+  Heartbeat(
+    /// The client's correlation reference to echo in the heartbeat reply.
+    reference: Option(String),
+  )
 }
 
 /// A transition input. Stale capabilities and completions are successful no-ops.
 pub type Input {
+  /// Process one frame decoded by the host.
   Receive(Decoded)
+  /// Authorize a join and request host subscription admission.
   AcceptJoin(
+    /// The exact capability from `DeliverJoin`.
     operation: Operation(JoinKind),
+    /// The successful join response to send after admission.
     payload: Json,
+    /// How this channel handles pending work when it closes.
     close_mode: CloseMode,
   )
-  RejectJoin(operation: Operation(JoinKind), payload: Json)
-  CallbackFinished(operation: Operation(JoinKind))
-  AdmissionFinished(operation: Operation(AdmissionKind), accepted: Bool)
-  Reply(operation: Operation(ReplyKind), status: Status, payload: Json)
-  Discard(operation: Operation(ReplyKind))
-  Push(channel: Channel, event: String, payload: Json)
-  BeginClose(channel: Channel, reason: CloseReason)
+  /// Reject a pending join with an application response.
+  RejectJoin(
+    /// The exact capability from `DeliverJoin`.
+    operation: Operation(JoinKind),
+    /// The error response to send to the client.
+    payload: Json,
+  )
+  /// Reject a join left unanswered when the raw host callback returns.
+  CallbackFinished(
+    /// The join capability whose callback has finished.
+    operation: Operation(JoinKind),
+  )
+  /// Report completion of the host's subscription-admission barrier.
+  AdmissionFinished(
+    /// The exact capability from `AdmitJoin`.
+    operation: Operation(AdmissionKind),
+    /// Whether host admission succeeded; `False` begins connection teardown.
+    accepted: Bool,
+  )
+  /// Consume a pending application reply capability and send its response.
+  Reply(
+    /// The exact capability from `DeliverMessage`.
+    operation: Operation(ReplyKind),
+    /// The response status before codec framing.
+    status: Status,
+    /// The response payload.
+    payload: Json,
+  )
+  /// Consume a pending reply capability without sending a response.
+  Discard(
+    /// The exact capability from `DeliverMessage`.
+    operation: Operation(ReplyKind),
+  )
+  /// Send an unsolicited event to an instance that can still receive pushes.
+  Push(
+    /// The exact target channel instance.
+    channel: Channel,
+    /// The outbound event name.
+    event: String,
+    /// The outbound event payload.
+    payload: Json,
+  )
+  /// Begin teardown of one channel instance.
+  BeginClose(
+    /// The channel instance to close.
+    channel: Channel,
+    /// The initial channel closure reason.
+    reason: CloseReason,
+  )
   /// Finish committed work and retain its final close outcome for cleanup.
-  DrainFinished(operation: Operation(CleanupKind), reason: CloseReason)
-  CleanupFinished(operation: Operation(CleanupKind))
+  DrainFinished(
+    /// The exact capability from `CloseChannel`.
+    operation: Operation(CleanupKind),
+    /// The final channel closure reason after draining.
+    reason: CloseReason,
+  )
+  /// Release the cleanup barrier and emit the channel's terminal message.
+  CleanupFinished(
+    /// The exact capability from `CloseChannel`.
+    operation: Operation(CleanupKind),
+  )
+  /// Check heartbeat expiry using the time supplied to `step`.
   CheckDeadline
-  Disconnect(reason: CloseReason)
+  /// Begin connection teardown and close it after its cleanup barriers finish.
+  Disconnect(
+    /// The connection closure reason.
+    reason: CloseReason,
+  )
 }
 
 /// Logical outbound messages, translated through the host's active codec.
 pub type Outbound {
+  /// A correlated join, leave, application, or protocol reply.
   ReplyMessage(
+    /// The wire join reference for this reply.
     join_reference: Option(String),
+    /// The client's reply correlation reference.
     reference: Option(String),
+    /// The topic on which to send the reply.
     topic: String,
+    /// The response status before codec framing.
     status: Status,
+    /// The response payload.
     payload: Json,
   )
-  PushMessage(topic: String, event: String, payload: Json)
-  TerminalMessage(
-    join_reference: Option(String),
+  /// An unsolicited application event.
+  PushMessage(
+    /// The destination topic.
     topic: String,
+    /// The application event name.
+    event: String,
+    /// The event payload.
+    payload: Json,
+  )
+  /// A channel close or error notification after host cleanup.
+  TerminalMessage(
+    /// The closing channel's wire join reference.
+    join_reference: Option(String),
+    /// The closing topic.
+    topic: String,
+    /// The reason the host uses to select close or error framing.
     reason: CloseReason,
   )
-  HeartbeatReply(reference: Option(String))
+  /// A connection heartbeat acknowledgement.
+  HeartbeatReply(
+    /// The reference from the inbound heartbeat.
+    reference: Option(String),
+  )
 }
 
 /// Execute in order. Never bypass an admission or cleanup barrier on failure.
 pub type Action {
+  /// Ask the host application to authorize a new channel instance.
   DeliverJoin(
+    /// The new instance awaiting authorization.
     channel: Channel,
+    /// Return this exact capability in the join decision.
     operation: Operation(JoinKind),
+    /// The requested topic.
     topic: String,
+    /// The decoded join payload.
     payload: Dynamic,
   )
+  /// Ask the host to admit subscriptions before confirming the join.
   AdmitJoin(
+    /// The authorized instance awaiting admission.
     channel: Channel,
+    /// Return this exact capability in `AdmissionFinished`.
     operation: Operation(AdmissionKind),
+    /// The topic whose subscriptions the host must admit.
     topic: String,
   )
-  Joined(channel: Channel, topic: String)
-  DeliverMessage(
+  /// Notify the host that authorization and subscription admission succeeded.
+  Joined(
+    /// The established instance.
     channel: Channel,
+    /// The joined topic.
     topic: String,
+  )
+  /// Deliver an application event to the host.
+  DeliverMessage(
+    /// The established channel instance.
+    channel: Channel,
+    /// The resolved topic name.
+    topic: String,
+    /// The application event name.
     event: String,
+    /// The decoded application payload.
     payload: Dynamic,
+    /// An exact reply/discard capability, absent when no reference was supplied.
     operation: Option(Operation(ReplyKind)),
   )
+  /// Ask the host to drain and clean up a closing channel instance.
   CloseChannel(
+    /// The instance whose resources the host must release.
     channel: Channel,
+    /// Return this exact capability for drain and cleanup completion.
     operation: Operation(CleanupKind),
+    /// The closing topic.
     topic: String,
+    /// The initial closure reason supplied to host cleanup.
     reason: CloseReason,
   )
+  /// Encode and send one logical outbound message through the active codec.
   Send(Outbound)
-  CloseConnection(reason: CloseReason)
-  Deadline(deadline_milliseconds: Option(Int))
+  /// Close the transport after the connection's cleanup barriers finish.
+  CloseConnection(
+    /// The connection teardown reason.
+    reason: CloseReason,
+  )
+  /// Set or cancel the host's heartbeat timer.
+  Deadline(
+    /// The absolute instant on the host's clock, or `None` to cancel the timer.
+    deadline_milliseconds: Option(Int),
+  )
 }
 
 /// A configurable protocol limit.
 pub type ConfigLimit {
+  /// Maximum UTF-8 bytes in an inbound topic.
   MaxTopicBytes
+  /// Maximum UTF-8 bytes in an inbound application event name.
   MaxEventBytes
+  /// Maximum retained channel instances, including cleanup barriers.
   MaxChannels
+  /// Maximum pending join and application reply operations.
   MaxPending
+  /// Maximum time between heartbeats, in milliseconds.
   HeartbeatTimeoutMilliseconds
 }
 
 /// A rejected transition commits no state or actions.
 pub type Error {
   /// The named limit is outside its supported range.
-  InvalidConfig(limit: ConfigLimit, value: Int)
+  InvalidConfig(
+    /// The configuration limit that failed validation.
+    limit: ConfigLimit,
+    /// The rejected value.
+    value: Int,
+  )
+  /// The connection epoch is empty or exceeds 256 UTF-8 bytes.
   InvalidIdentity
+  /// A supplied time is outside the safe range or precedes a required checkpoint.
   InvalidClock
+  /// Allocating another channel or operation would exhaust the identity counter.
   CounterExhausted
+  /// The snapshot is malformed or violates protocol state invariants.
   InvalidSnapshot
+  /// The snapshot declares an unsupported version; carries that version number.
   UnsupportedVersion(Int)
+  /// The encoded or supplied snapshot exceeds 1 MiB.
   SnapshotTooLarge
 }
 
 /// Validation errors that beryl translates for its public API.
 pub type ValidationError {
+  /// The topic or topic pattern is empty.
   EmptyTopic
+  /// The topic, pattern, or event violates syntax rules; carries the reason.
   InvalidFormat(String)
 }
 

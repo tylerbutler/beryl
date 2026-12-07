@@ -561,7 +561,7 @@ pub fn start_failure_description_is_public_test() -> Nil {
 
 pub fn start_failure_description_retains_abnormal_exit_reason_test() -> Nil {
   actor.InitExited(process.Abnormal(dynamic.string("worker exploded")))
-  |> beryl_error.from_actor_start_error
+  |> beryl_error.actor_start_error_to_start_failure
   |> beryl_error.describe_start_failure
   |> string.contains("worker exploded")
   |> should.be_true
@@ -570,7 +570,7 @@ pub fn start_failure_description_retains_abnormal_exit_reason_test() -> Nil {
 pub fn start_failure_description_bounds_large_exit_reasons_test() -> Nil {
   let description =
     actor.InitExited(process.Abnormal(dynamic.string(string.repeat("x", 4096))))
-    |> beryl_error.from_actor_start_error
+    |> beryl_error.actor_start_error_to_start_failure
     |> beryl_error.describe_start_failure
   let prefix = "actor init exited: abnormal: "
 

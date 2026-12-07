@@ -145,6 +145,16 @@ pub type ForceCloseError {
 
 An unexpected error while forcibly closing a connection.
 
+#### Constructors
+
+##### `ForceCloseFailed`
+
+```gleam
+ForceCloseFailed(reason: String)
+```
+
+The transport could not force the underlying socket closed.
+
 <div class="api-entry-anchor" id="api-type-framedisposition" aria-hidden="true"></div>
 
 ### `FrameDisposition`
@@ -251,6 +261,28 @@ Outbound requests from the runtime to a connection process.
  `finish_outbound_write`.
 
 #### Constructors
+
+##### `SendText`
+
+```gleam
+SendText(
+  String,
+  bytes: Int
+)
+```
+
+Write the supplied string as a WebSocket text frame.
+
+##### `SendBinary`
+
+```gleam
+SendBinary(
+  BitArray,
+  bytes: Int
+)
+```
+
+Write the supplied bytes as a WebSocket binary frame.
 
 ##### `Close`
 

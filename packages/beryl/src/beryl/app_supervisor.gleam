@@ -8,6 +8,7 @@
 import beryl/endpoint
 import beryl/overload
 import beryl/work_queue
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
@@ -82,11 +83,21 @@ pub fn start(
   actor.new_with_initialiser(5000, fn(named_subject) {
     let subject = endpoint.publish(name)
     let timer_subject = subject
+    use limits <- result.try(
+      overload.limits(items: 1, bytes: 256)
+      |> result.map_error(fn(error) {
+        case error {
+          overload.InvalidItemLimit ->
+            "App owner queue item limit must be positive"
+          overload.InvalidByteLimit ->
+            "App owner queue byte limit must be positive"
+        }
+      }),
+    )
     process.trap_exits(True)
     case start_supervisor() {
       Error(error) -> Error(start_error_message(error))
       Ok(started) -> {
-        let assert Ok(limits) = overload.limits(items: 1, bytes: 256)
         let inbox =
           work_queue.new(limits, overload.RouterQueue, False, fn() {
             process.send(subject, WorkAvailable)
@@ -278,5 +289,19 @@ fn start_error_message(error: actor.StartError) -> String {
   }
 }
 
-@external(erlang, "beryl_ffi", "stop_supervisor")
-fn stop_supervisor(pid: process.Pid) -> Nil
+fn stop_supervisor(pid: process.Pid) -> Nil {
+  process.unlink(pid)
+  let monitor = process.monitor(pid)
+  process.send_abnormal_exit(pid, atom.create("shutdown"))
+  case
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(_) { Nil })
+    |> process.selector_receive(5000)
+  {
+    Ok(Nil) -> Nil
+    Error(Nil) -> {
+      process.demonitor_process(monitor)
+      process.kill(pid)
+    }
+  }
+}

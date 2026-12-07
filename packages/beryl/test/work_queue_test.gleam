@@ -10,6 +10,14 @@ import unitest
 @external(erlang, "beryl_work_queue_race_test_ffi", "registry_races")
 fn target_registry_cas_races() -> Nil
 
+@external(erlang, "beryl_work_queue_projection_test_ffi", "run")
+fn scalar_projection_regressions() -> Nil
+
+/// Exercise native projections and age metadata across queue lifecycle changes.
+pub fn scalar_projection_regressions_test() -> Nil {
+  scalar_projection_regressions()
+}
+
 @external(erlang, "beryl_test_process_ffi", "queue_ledger_bytes")
 fn queue_ledger_bytes(queue: work_queue.Queue(message)) -> Int
 

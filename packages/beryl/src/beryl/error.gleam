@@ -1,5 +1,6 @@
 //// Shared beryl-owned error helpers.
 
+import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/int
 import gleam/otp/actor
@@ -9,11 +10,20 @@ import gleam/otp/actor
 /// Exhaustive matches must include `CallInvalidTimeout`, even when the
 /// configured timeout is known to be valid.
 pub type CallError {
+  /// The actor could not be reached for the call.
   CallUnavailable
-  CallDown(reason: process.ExitReason)
+  /// The actor exited before replying.
+  CallDown(
+    /// The exit reason reported by the actor monitor.
+    reason: process.ExitReason,
+  )
+  /// The actor did not reply before the call deadline.
   CallTimedOut
   /// The timeout is outside the supported range of 1..4_294_967_295 ms.
-  CallInvalidTimeout(timeout_milliseconds: Int)
+  CallInvalidTimeout(
+    /// The rejected timeout in milliseconds.
+    timeout_milliseconds: Int,
+  )
 }
 
 /// An underlying native operation failure, retained without lossy conversion.
@@ -66,7 +76,9 @@ pub fn describe_start_failure(failure: StartFailure) -> String {
 }
 
 /// Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
-pub fn from_actor_start_error(error: actor.StartError) -> StartFailure {
+pub fn actor_start_error_to_start_failure(
+  error: actor.StartError,
+) -> StartFailure {
   case error {
     actor.InitTimeout -> StartFailure(StartTimedOut)
     actor.InitFailed(reason) -> StartFailure(StartFailed(reason))
@@ -74,13 +86,18 @@ pub fn from_actor_start_error(error: actor.StartError) -> StartFailure {
   }
 }
 
+/// Compatibility alias for `actor_start_error_to_start_failure`.
+pub fn from_actor_start_error(error: actor.StartError) -> StartFailure {
+  actor_start_error_to_start_failure(error)
+}
+
 fn exit_reason_to_string(reason: process.ExitReason) -> String {
   case reason {
     process.Normal -> "normal"
     process.Killed -> "killed"
-    process.Abnormal(_) -> "abnormal: " <> describe_abnormal_exit(reason)
+    process.Abnormal(reason) -> "abnormal: " <> describe_abnormal_exit(reason)
   }
 }
 
-@external(erlang, "beryl_error_ffi", "describe_abnormal_exit")
-fn describe_abnormal_exit(reason: process.ExitReason) -> String
+@external(erlang, "beryl_error_ffi", "describe_operation_failure")
+fn describe_abnormal_exit(reason: Dynamic) -> String

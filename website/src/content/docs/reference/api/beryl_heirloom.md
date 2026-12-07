@@ -73,6 +73,32 @@ pub type Access {
 
 The ETS table access level.
 
+#### Constructors
+
+##### `Private`
+
+```gleam
+Private
+```
+
+Only the owner can read or write table contents.
+
+##### `Protected`
+
+```gleam
+Protected
+```
+
+Any local process can read contents; only the owner can write.
+
+##### `Public`
+
+```gleam
+Public
+```
+
+Any local process can read or write contents; only the owner can delete the table.
+
 <div class="api-entry-anchor" id="api-type-builder" aria-hidden="true"></div>
 
 ### `Builder`
@@ -98,6 +124,40 @@ pub type CreateError {
 
 An error returned while creating a table.
 
+#### Constructors
+
+##### `TableAlreadyExists`
+
+```gleam
+TableAlreadyExists
+```
+
+Another table already uses the requested registered name.
+
+##### `InvalidName`
+
+```gleam
+InvalidName
+```
+
+The name is invalid UTF-8 or exceeds 255 Unicode code points.
+
+##### `InvalidHeir`
+
+```gleam
+InvalidHeir
+```
+
+The configured heir is not a live local process or ETS rejected it.
+
+##### `InvalidOptions`
+
+```gleam
+InvalidOptions
+```
+
+ETS rejected the creation options.
+
 <div class="api-entry-anchor" id="api-type-heir" aria-hidden="true"></div>
 
 ### `Heir`
@@ -113,6 +173,27 @@ pub type Heir(a) {
 ```
 
 The process that inherits a table when its owner exits.
+
+#### Constructors
+
+##### `NoHeir`
+
+```gleam
+NoHeir
+```
+
+Delete the table when its owner exits.
+
+##### `Heir`
+
+```gleam
+Heir(
+  process: process.Pid,
+  data: a
+)
+```
+
+Transfer ownership to a live local process when the owner exits.
 
 <div class="api-entry-anchor" id="api-type-ownershiperror" aria-hidden="true"></div>
 
@@ -130,6 +211,56 @@ pub type OwnershipError {
 ```
 
 An error returned while changing table ownership.
+
+#### Constructors
+
+##### `OwnershipTableDoesNotExist`
+
+```gleam
+OwnershipTableDoesNotExist
+```
+
+The table instance no longer exists.
+
+##### `NotOwner`
+
+```gleam
+NotOwner
+```
+
+The caller does not own the table.
+
+##### `InvalidOwnershipHeir`
+
+```gleam
+InvalidOwnershipHeir
+```
+
+The requested heir is not a live local process or ETS rejected it.
+
+##### `RecipientNotAlive`
+
+```gleam
+RecipientNotAlive
+```
+
+The recipient is not alive, including an exit before the transfer completes.
+
+##### `RecipientNotLocal`
+
+```gleam
+RecipientNotLocal
+```
+
+The recipient belongs to another BEAM node.
+
+##### `RecipientIsOwner`
+
+```gleam
+RecipientIsOwner
+```
+
+The recipient already owns the table.
 
 <div class="api-entry-anchor" id="api-type-table" aria-hidden="true"></div>
 
@@ -156,6 +287,24 @@ pub type TableError {
 
 An error returned while accessing a table.
 
+#### Constructors
+
+##### `TableDoesNotExist`
+
+```gleam
+TableDoesNotExist
+```
+
+The table instance no longer exists.
+
+##### `AccessDenied`
+
+```gleam
+AccessDenied
+```
+
+The caller lacks the access or ownership required by this operation.
+
 <div class="api-entry-anchor" id="api-type-tabletype" aria-hidden="true"></div>
 
 ### `TableType`
@@ -170,6 +319,40 @@ pub type TableType {
 ```
 
 The ETS table type.
+
+#### Constructors
+
+##### `Set`
+
+```gleam
+Set
+```
+
+Keep one key/value pair per key, using exact key equality.
+
+##### `OrderedSet`
+
+```gleam
+OrderedSet
+```
+
+Keep one key/value pair per key in term order; numerically equal keys match.
+
+##### `Bag`
+
+```gleam
+Bag
+```
+
+Keep distinct key/value pairs for each key, without identical duplicates.
+
+##### `DuplicateBag`
+
+```gleam
+DuplicateBag
+```
+
+Keep multiple key/value pairs for each key, including identical duplicates.
 
 <div class="api-entry-anchor" id="api-type-transfer" aria-hidden="true"></div>
 
@@ -187,6 +370,20 @@ pub type Transfer(a, b, c) {
 
 An ETS ownership transfer.
 
+#### Constructors
+
+##### `Transfer`
+
+```gleam
+Transfer(
+  table: Table(a, b),
+  previous_owner: process.Pid,
+  data: c
+)
+```
+
+A validated transfer to the receiving process.
+
 <div class="api-entry-anchor" id="api-type-transferdecodeerror" aria-hidden="true"></div>
 
 ### `TransferDecodeError`
@@ -201,6 +398,40 @@ pub type TransferDecodeError {
 ```
 
 An error returned while decoding an `ETS-TRANSFER` message.
+
+#### Constructors
+
+##### `InvalidTransferMessage`
+
+```gleam
+InvalidTransferMessage
+```
+
+The message does not have the native `ETS-TRANSFER` shape.
+
+##### `InvalidTable`
+
+```gleam
+InvalidTable
+```
+
+The message cannot identify a live table instance owned by the receiver.
+
+##### `InvalidPreviousOwner`
+
+```gleam
+InvalidPreviousOwner
+```
+
+The previous-owner field is not a process identifier.
+
+##### `InvalidHeirData`
+
+```gleam
+InvalidHeirData(List(decode.DecodeError))
+```
+
+The supplied decoder rejected the transfer gift; retains its field errors.
 
 ## Functions
 

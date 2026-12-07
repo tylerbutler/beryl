@@ -91,37 +91,53 @@ pub fn max_inbound_frame_bytes(sockets: Sockets) -> Int {
 /// The fixed labels are `mist`, `ewe`, and `custom`. All third-party
 /// transports use `Custom`; implementation names cannot become metric labels.
 pub type TelemetryTransport {
+  /// The Mist transport, with the `mist` metric label.
   Mist
+  /// The Ewe transport, with the `ewe` metric label.
   Ewe
+  /// A third-party transport, with the fixed `custom` metric label.
   Custom
 }
 
 /// Closed terminal outcomes for a matched WebSocket upgrade.
 pub type UpgradeOutcome {
+  /// The transport's handshake response completed without an HTTP error status.
   UpgradeSucceeded
+  /// The request failed the configured origin policy.
   OriginRejected
+  /// The request specified an unsupported wire protocol version.
   VersionRejected
+  /// The configured `on_connect` callback rejected the connection.
   AuthenticationRejected
+  /// Connection-slot admission failed, including connection-rate limits.
   CapacityRejected
   /// An IP-dependent control was enabled without a trustworthy address.
   ClientIpUnavailable
   /// The configured client-IP extractor failed.
   ClientIpExtractionFailed
+  /// The server returned an HTTP error response from the handshake.
   HandshakeFailed
 }
 
 /// WebSocket data frame kinds.
 pub type FrameKind {
+  /// A WebSocket text data frame.
   TextFrame
+  /// A WebSocket binary data frame.
   BinaryFrame
 }
 
 /// Closed terminal outcomes for inbound frame processing.
 pub type FrameOutcome {
+  /// The runtime admitted the frame's decoded message or raw binary data.
   FrameRouted
+  /// The frame exceeded the configured inbound byte limit.
   FrameOversized
+  /// The per-connection frame-rate limiter dropped the frame.
   FrameRateLimited
+  /// The active codec could not decode the frame.
   FrameDecodeFailed
+  /// The runtime rejected admission and the connection must close.
   FrameAdmissionRejected
 }
 
