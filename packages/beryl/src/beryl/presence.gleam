@@ -567,8 +567,9 @@ pub type MutationOutcome {
   Tracked(reference: String, metadata: json.Json)
   /// An untrack batch completed.
   Untracked
-  /// The CRDT local-clock lookup failed. No entry or replacement was committed.
-  TrackFailed
+  /// The track was rejected. No entry or replacement was committed.
+  /// A retained replacement reference lets the caller clean up a late rejection.
+  TrackFailed(replaced: Option(String))
 }
 
 type RuntimeOwnerWatch {
@@ -1897,7 +1898,10 @@ fn handle_message(
               SupersedeSameKey(explicit: replace, owner: owner),
             ),
             fn(_reason) {
-              process.send(reply, MutationAck(tag, operation_id, TrackFailed))
+              process.send(
+                reply,
+                MutationAck(tag, operation_id, TrackFailed(replace)),
+              )
             },
           )
           log_tracked(logger, topic, key, session_id, reference)

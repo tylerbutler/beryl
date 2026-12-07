@@ -196,7 +196,11 @@ pub fn async_clock_failure_acknowledges_once_and_preserves_owner_monitors_test()
     |> should.equal(Ok(Nil))
     process.receive(reply, 1000)
     |> should.equal(
-      Ok(presence.MutationAck("failed", attempt.1, presence.TrackFailed)),
+      Ok(presence.MutationAck(
+        "failed",
+        attempt.1,
+        presence.TrackFailed(Some(ref)),
+      )),
     )
     presence.list(tracker, "room:lobby") |> should.equal(before)
     process.receive(reply, 0) |> should.equal(Error(Nil))

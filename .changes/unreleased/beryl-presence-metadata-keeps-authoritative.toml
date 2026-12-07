@@ -9,6 +9,10 @@ and `update` returns `UpdateInvalidMetadata`. Handle these new variants when
 matching mutation errors. A rejected update preserves its previous entry and
 reference.
 
+A runtime `PresenceTrack` replacement that times out and is later rejected
+removes its old reference after sending its leave. Other presences remain
+unchanged.
+
 Accepted object metadata replaces client `phx_ref` values with distinct server
 references, so leaving one session does not remove another session under the
 same key.
