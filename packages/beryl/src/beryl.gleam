@@ -1529,9 +1529,9 @@ fn stop_runtime(
   subject: Subject(runtime.Message(message)),
   finished: Subject(app_supervisor.StopCompletion),
 ) -> Result(process.Monitor, Nil) {
-  case process.subject_owner(subject) {
+  case internal.pin_subject(subject) {
     Error(Nil) -> Error(Nil)
-    Ok(pid) -> {
+    Ok(#(subject, pid)) -> {
       let monitor = process.monitor(pid)
       process.send(subject, runtime.Stop(finished))
       Ok(monitor)
