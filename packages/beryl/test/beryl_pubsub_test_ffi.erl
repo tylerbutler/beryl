@@ -9,7 +9,85 @@
          with_unreconciled_scope/2, registered_name/1, with_name_aliases/3,
          owner_down_prunes_pending_leaves/1,
          pending_leaves_survive_empty_sync/1,
-         pending_fixture_caller_exit_cleans_up/1]).
+         pending_fixture_caller_exit_cleans_up/1,
+         subject_owner_rejection/1, local_subject_owners/0]).
+
+%% Invalid native owners never cross a typed Gleam Subject boundary.
+%% Run in with_isolated_caller so exact mailbox and monitor checks are private.
+subject_owner_rejection(<<"remote">>) ->
+    %% NEW_PID_EXT: a foreign handle without a peer or distribution connection.
+    Node = atom_to_binary('beryl_subject_owner_fixture@remote', utf8),
+    Owner = binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary,
+        1:32, 0:32, 1:32>>),
+    true = is_pid(Owner),
+    false = node(Owner) =:= node(),
+    rejected_subject({subject, Owner, make_ref()});
+subject_owner_rejection(<<"non_pid">>) ->
+    Alias = erlang:alias(),
+    try
+        lists:foreach(fun(Owner) ->
+            rejected_subject({subject, Owner, make_ref()})
+        end, [undefined, 42, <<"owner">>, {}, [], make_ref(), Alias]),
+        nil
+    after erlang:unalias(Alias)
+    end;
+subject_owner_rejection(<<"dead">>) ->
+    Owner = spawn_link(fun owner_loop/0),
+    stop_fixture_process(Owner),
+    rejected_subject({subject, Owner, make_ref()}).
+
+rejected_subject(Subject) ->
+    Before = subject_caller_state(),
+    {error, call_unavailable} = beryl_ffi:actor_call(Subject, 1000,
+        fun(_) -> error(rejected_request_constructed) end),
+    Before = subject_caller_state(),
+    false = beryl_ffi:connection_limit_send(Subject, unexpected_message),
+    Before = subject_caller_state(),
+    nil.
+
+subject_caller_state() ->
+    {process_info(self(), monitors), process_info(self(), messages)}.
+
+%% The Gleam test uses the serial lane for this fixed registered name.
+%% This fixture owns the name only after register/2 succeeds.
+local_subject_owners() ->
+    Name = beryl_subject_owner_fixture,
+    undefined = whereis(Name),
+    rejected_subject({named_subject, Name}),
+    Tag = make_ref(),
+    Owner = spawn_link(fun() -> subject_owner_loop(Tag, Name) end),
+    try
+        true = register(Name, Owner),
+        accepted_subject({subject, Owner, Tag}),
+        accepted_subject({named_subject, Name})
+    after stop_fixture_process(Owner)
+    end,
+    undefined = whereis(Name),
+    rejected_subject({named_subject, Name}).
+
+accepted_subject(Subject) ->
+    Before = subject_caller_state(),
+    {ok, nil} = beryl_ffi:actor_call(Subject, 1000,
+        fun(Reply) -> {call, Reply} end),
+    Before = subject_caller_state(),
+    Ref = make_ref(),
+    true = beryl_ffi:connection_limit_send(Subject, {send, self(), Ref}),
+    receive {Ref, sent} -> ok
+    after 1000 -> error(subject_send_not_delivered)
+    end,
+    Before = subject_caller_state(),
+    nil.
+
+subject_owner_loop(DirectTag, Name) ->
+    receive
+        {Tag, {call, {subject, Alias, ReplyTag}}}
+                when Tag =:= DirectTag; Tag =:= Name ->
+            Alias ! {ReplyTag, nil},
+            subject_owner_loop(DirectTag, Name);
+        {Tag, {send, Caller, Ref}} when Tag =:= DirectTag; Tag =:= Name ->
+            Caller ! {Ref, sent},
+            subject_owner_loop(DirectTag, Name)
+    end.
 
 %% Run from an isolated caller, with a fresh scope atom. These fixtures own
 %% their standalone registry and fake scope; no supervised scope is replaced.
