@@ -551,3 +551,26 @@ pub fn shutdown_unavailable_worker_returns_error_to_live_caller_test() -> Nil {
     session_presence.stop(tracker)
   session_presence.store_is_alive(tracker) |> should.be_false
 }
+
+/// ETS must return only the two target payload rows at either fixture size.
+pub fn snapshot_copy_work_is_independent_of_unrelated_payloads_test() -> Nil {
+  list.each([#(32, 4), #(32, 64), #(128, 4), #(128, 64)], fn(fixture) {
+    let #(rows, copied_rows) = snapshot_copy_work(fixture.0, fixture.1)
+    rows |> should.equal([#("a", [1, 2]), #("b", [3, 4])])
+    copied_rows |> should.equal(2)
+  })
+}
+
+/// Keep topic isolation, replacement, cleanup, and missing-table failures.
+pub fn snapshot_native_contract_test() -> Nil {
+  snapshot_contract() |> should.equal(Nil)
+}
+
+@external(erlang, "example_session_presence_test_ffi", "snapshot_copy_work")
+fn snapshot_copy_work(
+  unrelated_rows: Int,
+  payload_size: Int,
+) -> #(List(#(String, List(Int))), Int)
+
+@external(erlang, "example_session_presence_test_ffi", "snapshot_contract")
+fn snapshot_contract() -> Nil
