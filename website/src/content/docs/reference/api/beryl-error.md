@@ -28,6 +28,7 @@ Shared beryl-owned error helpers.
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
   <ul>
+<li><a href="#api-function-actor_start_error_to_start_failure"><code>actor_start_error_to_start_failure</code></a></li>
 <li><a href="#api-function-describe_call_error"><code>describe_call_error</code></a></li>
 <li><a href="#api-function-describe_operation_failure"><code>describe_operation_failure</code></a></li>
 <li><a href="#api-function-describe_start_failure"><code>describe_start_failure</code></a></li>
@@ -94,6 +95,16 @@ A stable description of an internal beryl actor startup failure.
 
 ## Functions
 
+<div class="api-entry-anchor" id="api-function-actor_start_error_to_start_failure" aria-hidden="true"></div>
+
+### `actor_start_error_to_start_failure`
+
+```gleam
+pub fn actor_start_error_to_start_failure(actor.StartError) -> StartFailure
+```
+
+Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
+
 <div class="api-entry-anchor" id="api-function-describe_call_error" aria-hidden="true"></div>
 
 ### `describe_call_error`
@@ -136,4 +147,4 @@ Return a human-readable description of a startup failure.
 pub fn from_actor_start_error(actor.StartError) -> StartFailure
 ```
 
-Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
+Compatibility alias for `actor_start_error_to_start_failure`.

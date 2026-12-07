@@ -932,7 +932,7 @@ fn start_socket_actor(
         })
         |> result.map_error(fn(error) {
           error
-          |> beryl_error.from_actor_start_error
+          |> beryl_error.actor_start_error_to_start_failure
           |> beryl_error.describe_start_failure
         })
     })
