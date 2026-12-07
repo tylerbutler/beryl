@@ -100,6 +100,18 @@ fn pending_leaves_survive_empty_sync(scope: atom.Atom) -> Nil
 @external(erlang, "beryl_pubsub_test_ffi", "pending_fixture_caller_exit_cleans_up")
 fn pending_fixture_caller_exit_cleans_up(scope: atom.Atom) -> Nil
 
+@external(erlang, "beryl_pubsub_test_ffi", "membership_burst_coalesces")
+fn membership_burst_coalesces(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_reconciliation_wakes_again")
+fn membership_reconciliation_wakes_again(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_nonowner_unchanged")
+fn membership_nonowner_unchanged(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_dead_table_unavailable")
+fn membership_dead_table_unavailable(scope: atom.Atom) -> Nil
+
 fn with_membership_registry(
   scope: atom.Atom,
   action: fn(pubsub_membership.Registry) -> Nil,
@@ -114,6 +126,32 @@ fn with_membership_registry(
   |> process.selector_receive(1000)
   |> should.be_ok
   Nil
+}
+
+pub fn membership_join_leave_burst_coalesces_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_burst_coalesces(atom.create("test_membership_intent_burst"))
+}
+
+pub fn membership_mutation_during_reconciliation_wakes_again_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_reconciliation_wakes_again(atom.create(
+    "test_membership_intent_reconciliation",
+  ))
+}
+
+pub fn membership_nonowner_cannot_mutate_intent_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_nonowner_unchanged(atom.create("test_membership_intent_nonowner"))
+}
+
+pub fn membership_dead_storage_is_not_empty_intent_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_dead_table_unavailable(atom.create("test_membership_intent_death"))
 }
 
 pub fn pubsub_empty_sync_releases_owner_test() -> Nil {

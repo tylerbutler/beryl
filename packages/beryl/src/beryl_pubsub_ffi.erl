@@ -4,25 +4,7 @@
          try_pg_join/3, try_pg_leave/3, try_pg_local_members/2,
          new_readiness/0, publish_readiness/2, clear_readiness/1,
          query_members/4, query_local_members/4,
-         scoped_to_message/1,
-         new_membership_intent/0, set_membership_intent/3, take_membership_intent/1]).
-
-new_membership_intent() ->
-    {ets:new(?MODULE, [set, protected]), self(), atomics:new(1, [])}.
-
-set_membership_intent({Table, Owner, Notify}, Topic, Joined) when Owner =:= self() ->
-    case Joined of
-        true -> ets:insert(Table, {Topic});
-        false -> ets:delete(Table, Topic)
-    end,
-    atomics:compare_exchange(Notify, 1, 0, 1) =:= ok.
-
-take_membership_intent({Table, _Owner, Notify}) ->
-    %% Clear before reading: an update during reconciliation queues one more wake.
-    atomics:put(Notify, 1, 0),
-    try {ok, [Topic || {Topic} <- ets:tab2list(Table)]}
-    catch error:badarg -> {error, nil}
-    end.
+         scoped_to_message/1]).
 
 start_pg_scope(Scope) ->
     try beryl_pubsub_supervisor:start_scope(Scope) of

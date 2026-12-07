@@ -22,10 +22,53 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
 import gleam/set.{type Set}
+import rasa/atomic
+import rasa/table
 
 const call_timeout_ms = 5000
 
 const recovery_delay_ms = 10
+
+/// Latest topic intent owned by one runtime router.
+pub opaque type Intent {
+  Intent(
+    desired: table.Table(String, Nil),
+    owner: process.Pid,
+    notify: atomic.Atomic,
+  )
+}
+
+/// Create coalesced intent storage owned by the calling router.
+pub fn new_intent() -> Intent {
+  Intent(
+    desired: table.new() |> table.build,
+    owner: process.self(),
+    notify: atomic.new(),
+  )
+}
+
+fn update_intent(
+  intent: Intent,
+  topic: String,
+  joined: Bool,
+) -> Result(Bool, Nil) {
+  use _ <- result.try(case intent.owner == process.self() {
+    True -> Ok(Nil)
+    False -> Error(Nil)
+  })
+  use _ <- result.try(case joined {
+    True -> table.insert(intent.desired, topic, Nil)
+    False -> table.delete(intent.desired, topic)
+  })
+  Ok(atomic.compare_exchange(intent.notify, 0, 1) == Ok(Nil))
+}
+
+fn take_intent(intent: Intent) -> Result(List(String), Nil) {
+  // Reset before traversal so a concurrent mutation can queue another wake.
+  atomic.put(intent.notify, 0)
+  table.to_list(intent.desired)
+  |> result.map(fn(entries) { list.map(entries, fn(entry) { entry.0 }) })
+}
 
 /// A handle to one scope's local membership actor.
 pub opaque type Registry {
@@ -35,19 +78,6 @@ pub opaque type Registry {
     readiness: pubsub_native.Readiness,
   )
 }
-
-/// Latest topic intent owned by one runtime router.
-pub type Intent
-
-/// Create coalesced intent storage owned by the calling router.
-@external(erlang, "beryl_pubsub_ffi", "new_membership_intent")
-pub fn new_intent() -> Intent
-
-@external(erlang, "beryl_pubsub_ffi", "set_membership_intent")
-fn update_intent(intent: Intent, topic: String, joined: Bool) -> Bool
-
-@external(erlang, "beryl_pubsub_ffi", "take_membership_intent")
-fn take_intent(intent: Intent) -> Result(List(String), Nil)
 
 /// A membership operation failure.
 pub type RegistryError {
@@ -241,7 +271,8 @@ pub fn set_membership(
     True -> Ok(Nil)
     False -> Error(Nil)
   })
-  case update_intent(intent, topic, joined) {
+  use notify <- result.try(update_intent(intent, topic, joined))
+  case notify {
     False -> Ok(Nil)
     True ->
       case send(registry.subject, SyncOwner(process.self(), intent)) {
