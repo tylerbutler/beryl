@@ -29,13 +29,13 @@ pub fn disconnect(socket: Socket) -> Nil
 @external(javascript, "./phoenix_ffi.mjs", "onOpen")
 pub fn on_open(socket: Socket, callback: fn() -> Nil) -> Subscription
 
-/// Run a callback when the socket closes.
+/// Run a callback when the socket closes, without the native event arguments.
 @external(javascript, "./phoenix_ffi.mjs", "onClose")
-pub fn on_close(socket: Socket, callback: fn(Dynamic) -> Nil) -> Subscription
+pub fn on_close(socket: Socket, callback: fn() -> Nil) -> Subscription
 
-/// Run a callback when the socket reports an error.
+/// Run a callback when the socket reports an error, without native arguments.
 @external(javascript, "./phoenix_ffi.mjs", "onError")
-pub fn on_error(socket: Socket, callback: fn(Dynamic) -> Nil) -> Subscription
+pub fn on_error(socket: Socket, callback: fn() -> Nil) -> Subscription
 
 /// Create a channel for a topic and its join parameters.
 @external(javascript, "./phoenix_ffi.mjs", "channel")
@@ -57,19 +57,13 @@ pub fn on_message(
   callback: fn(Dynamic) -> Nil,
 ) -> Subscription
 
-/// Run a callback when a channel closes.
+/// Run a callback when a channel closes, without the native event arguments.
 @external(javascript, "./phoenix_ffi.mjs", "onChannelClose")
-pub fn on_channel_close(
-  channel: Channel,
-  callback: fn(Dynamic) -> Nil,
-) -> Subscription
+pub fn on_channel_close(channel: Channel, callback: fn() -> Nil) -> Subscription
 
-/// Run a callback when a channel reports an error.
+/// Run a callback when a channel reports an error, without native arguments.
 @external(javascript, "./phoenix_ffi.mjs", "onChannelError")
-pub fn on_channel_error(
-  channel: Channel,
-  callback: fn(Dynamic) -> Nil,
-) -> Subscription
+pub fn on_channel_error(channel: Channel, callback: fn() -> Nil) -> Subscription
 
 /// Push an event and JSON payload to a channel.
 @external(javascript, "./phoenix_ffi.mjs", "push")
