@@ -354,6 +354,22 @@ See the [codec benchmark guide](benchmarks/codec/README.md) for the input
 matrix, setup requirements, and measurement limits. Use the
 [k6 suite](load/README.md) for whole-system load measurements.
 
+## Shutdown acknowledgement workload
+
+Run the opt-in router workload from `packages/beryl`:
+
+```bash
+gleam run -m runtime_stop_test
+```
+
+It reports three native router reduction samples at each of 16, 64, 256, and
+1024 sockets. Socket actors stay suspended during the measured interval, which
+covers acknowledgement processing, the single phase-two fan-out, and a router
+reply barrier. Setup, the initial stop request, state inspection, and teardown
+are outside that interval. Record the Gleam and OTP versions and scheduler
+settings with results. These samples do not establish a socket capacity or a
+shutdown timeout threshold.
+
 ## Commit messages
 
 This project uses [Conventional Commits](https://www.conventionalcommits.org/):

@@ -20,6 +20,7 @@ import beryl/transport
 import beryl/wire
 import beryl/work_queue
 import beryl_heirloom as heirloom
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/json
 import gleam/list
@@ -1128,6 +1129,82 @@ pub fn application_root_shutdown_tears_down_beryl_subtree_test() -> Nil {
   test_helper.wait_until(fn() { !process.is_alive(manager) }, 2000, 1)
   heirloom.exists(table) |> should.be_false
   beryl.app_runtime_pid(sockets) |> should.be_error
+}
+
+// ── parent exit stops the nested supervisor through the lifecycle owner ────
+
+type ShutdownTarget {
+  Responsive
+  AlreadyDead
+  Unresponsive
+}
+
+pub fn lifecycle_owner_parent_shutdown_stops_supervisor_test() -> Nil {
+  check_lifecycle_owner_parent_shutdown(Responsive)
+}
+
+pub fn lifecycle_owner_parent_shutdown_accepts_dead_supervisor_test() -> Nil {
+  check_lifecycle_owner_parent_shutdown(AlreadyDead)
+}
+
+pub fn lifecycle_owner_parent_shutdown_forces_unresponsive_supervisor_test() -> Nil {
+  use <- unitest.tag("serial")
+  check_lifecycle_owner_parent_shutdown(Unresponsive)
+}
+
+fn check_lifecycle_owner_parent_shutdown(target: ShutdownTarget) -> Nil {
+  use <- test_helper.with_isolated_caller(10_000)
+  let nested = process.new_subject()
+  let assert Ok(owner) =
+    app_supervisor.start(
+      process.new_name("shutdown_owner"),
+      fn(_) { Error(Nil) },
+      fn() {
+        let assert Ok(started) =
+          static_supervisor.new(static_supervisor.OneForOne)
+          |> static_supervisor.start()
+        case target {
+          Responsive -> Nil
+          AlreadyDead -> kill_connection(started.pid)
+          Unresponsive -> test_helper.suspend_process(started.pid)
+        }
+        process.send(nested, started.pid)
+        Ok(started)
+      },
+    )
+  let assert Ok(supervisor) = process.receive(nested, 1000)
+  let caller = process.self()
+  let monitors = test_helper.monitor_count(caller)
+  let messages = test_helper.mailbox_length(caller)
+  let owner_monitor = process.monitor(owner.pid)
+  let supervisor_monitor = process.monitor(supervisor)
+
+  process.send_abnormal_exit(owner.pid, atom.create("shutdown"))
+  let supervisor_reason = case target {
+    Responsive -> process.Abnormal(atom.to_dynamic(atom.create("shutdown")))
+    AlreadyDead -> process.Abnormal(atom.to_dynamic(atom.create("noproc")))
+    Unresponsive -> process.Killed
+  }
+  list.each(
+    [
+      #(owner_monitor, owner.pid, process.Normal),
+      #(supervisor_monitor, supervisor, supervisor_reason),
+    ],
+    fn(expected) {
+      process.new_selector()
+      |> process.select_specific_monitor(expected.0, fn(down) { down })
+      |> process.selector_receive(7000)
+      |> should.equal(
+        Ok(process.ProcessDown(expected.0, expected.1, expected.2)),
+      )
+      process.demonitor_process(expected.0)
+    },
+  )
+
+  process.is_alive(owner.pid) |> should.be_false
+  process.is_alive(supervisor) |> should.be_false
+  test_helper.monitor_count(caller) |> should.equal(monitors)
+  test_helper.mailbox_length(caller) |> should.equal(messages)
 }
 
 // ── a partial startup failure leaks no beryl processes ──────────────────────

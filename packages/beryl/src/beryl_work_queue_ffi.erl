@@ -16,7 +16,8 @@ new(MaxItems, MaxBytes, Boundary, Telemetry, Wake)
     State = #{open => true, close_reason => none, version => 0, items => 0, bytes => 0,
               high_items => 0, high_bytes => 0, cancelled => 0,
               pending => queue:new(), matching => none,
-              leases => #{}, cleanups => #{}, cleanup_keys => #{}, registry_epoch => 0,
+              leases => #{}, lease_times => #{},
+              cleanups => #{}, cleanup_keys => #{}, registry_epoch => 0,
               foreign_retained => 0, recovery_armed => false,
               pending_closes => #{}, notified => false},
     true = ets:insert(Table, [{state, State}, {rejected, 0}]),
@@ -46,14 +47,14 @@ lookup(Name) ->
     end.
 
 is_open({Table, _, _, _, _, _, _}) ->
-    case safe_lookup(Table, state) of
-        [{state, #{open := Open}}] -> Open;
+    case project(Table, [{{state, #{open => '$1'}}, [], ['$1']}]) of
+        [Open] -> Open;
         [] -> false
     end.
 
 close_reason({Table, _, _, _, _, _, _}) ->
-    case safe_lookup(Table, state) of
-        [{state, State}] -> maps:get(close_reason, State);
+    case project(Table, [{{state, #{close_reason => '$1'}}, [], ['$1']}]) of
+        [Reason] -> Reason;
         [] -> none
     end.
 
@@ -216,6 +217,7 @@ cancel_pending(Queue, Id) ->
                                             maps:get(pending, State)),
                     matching := none,
                     leases := maps:remove(Id, Leases),
+                    lease_times := maps:remove(Id, maps:get(lease_times, State)),
                     cleanups := maps:remove(Id, Cleanups)}, Result};
             _ -> {return, nil}
         end
@@ -262,6 +264,7 @@ publish_with_cleanup(Queue = {_, _, MaxItems, MaxBytes, Boundary, _, _},
                     high_bytes := max(TotalBytes, maps:get(high_bytes, State)),
                     cleanups := NextCleanups, cleanup_keys := NextKeys,
                     leases := NextLeases#{Id => {pending, Bytes, Now, Message}},
+                    lease_times := maps:put(Id, Now, maps:get(lease_times, State)),
                     notified := true}, {published, Id, not Notified}}
         end
     end).
@@ -274,9 +277,11 @@ activate_cleanup(Queue, Key) ->
             {ok, Id} ->
                 case maps:get(Id, Leases) of
                     {cleanup, Bytes, _, Message} ->
-                        Entry = {pending, Bytes, erlang:monotonic_time(millisecond), Message},
+                        At = erlang:monotonic_time(millisecond),
+                        Entry = {pending, Bytes, At, Message},
                         {replace, (append_pending(State, Id))#{
                             leases := Leases#{Id := Entry},
+                            lease_times := maps:put(Id, At, maps:get(lease_times, State)),
                             notified := true},
                             {published, Id, not maps:get(notified, State)}};
                     _ -> {return, {ok, nil}}
@@ -305,6 +310,7 @@ retain(Queue = {_, Owner, MaxItems, MaxBytes, Boundary, _, _}, Value, Completing
                                         foreign_lease(Producer, Owner),
                     high_items := max(Items + 1, maps:get(high_items, State)),
                     high_bytes := max(Used + Bytes, maps:get(high_bytes, State)),
+                    lease_times := maps:put(Id, At, maps:get(lease_times, State)),
                     leases := Leases#{Id => {retained, Bytes, At, Producer, none}}},
                 {replace, Next, {ok, Id}}
         end
@@ -403,6 +409,7 @@ reclaim_retained(State, Owner, ShouldRelease) ->
                 true ->
                     {Keep#{
                         leases := maps:remove(Id, maps:get(leases, Keep)),
+                        lease_times := maps:remove(Id, maps:get(lease_times, Keep)),
                         items := maps:get(items, Keep) - 1,
                         bytes := maps:get(bytes, Keep) - Size,
                         foreign_retained := maps:get(foreign_retained, Keep) -
@@ -524,6 +531,7 @@ publish(Queue = {_, _, MaxItems, MaxBytes, Boundary, _, _}, Message, Bytes)
                     high_items := max(Items + 1, maps:get(high_items, State)),
                     high_bytes := max(Used + Bytes, maps:get(high_bytes, State)),
                     pending := queue:in(Id, maps:get(pending, State)),
+                    lease_times := maps:put(Id, Now, maps:get(lease_times, State)),
                     leases := Leases#{Id => Entry}, notified := true},
                 {replace, Next, {published, Id, not Notified}}
         end
@@ -703,6 +711,7 @@ release(Queue = {_, Owner, _, _, _, _, _}, Id) ->
                                  cancelled := maps:get(cancelled, State) + Cancelled,
                                  bytes := maps:get(bytes, State) - Bytes,
                                  leases := Rest, cleanups := RemainingCleanups,
+                                 lease_times := maps:remove(Id, maps:get(lease_times, State)),
                                  cleanup_keys := maps:remove(Id, Keys)}, Result}
         end
     end) of
@@ -733,10 +742,19 @@ close_once(Queue) ->
     end.
 
 snapshot({Table, _, MaxItems, MaxBytes, Boundary, _, _}) ->
-    case safe_lookup(Table, state) of
+    %% One projection of one committed row: never copy leases, pending controls,
+    %% cleanup closures, or application payloads into a diagnostic caller.
+    %% Rejections are observed separately; they never mutate the CAS ledger.
+    Match = [{{state, #{items => '$1', bytes => '$2', high_items => '$3',
+                       high_bytes => '$4', cancelled => '$5',
+                       lease_times => '$6'}}, [],
+              [#{items => '$1', bytes => '$2', high_items => '$3',
+                 high_bytes => '$4', cancelled => '$5',
+                 lease_times => '$6'}]}],
+    case project(Table, Match) of
         [] -> {error, unavailable};
-        [{state, State}] ->
-            case observed_state(Table, State) of
+        [Scalars] ->
+            case observed_state(Table, Scalars) of
                 {ok, Observed} -> {ok, occupancy(Observed, MaxItems, MaxBytes, Boundary)};
                 {error, unavailable} = Error -> Error
             end
@@ -835,10 +853,11 @@ finish(Queue, State, Result) ->
 
 occupancy(State, MaxItems, MaxBytes, Boundary) ->
     Now = erlang:monotonic_time(millisecond),
-    Oldest = maps:fold(fun
-        (_, {cleanup, _, _, _}, At) -> At;
-        (_, Entry, At) -> min(element(3, Entry), At)
-    end, Now, maps:get(leases, State)),
+    %% O(outstanding leases), but only compact metadata is copied/projected.
+    %% Dormant cleanup has no timestamp; running and retained work still does.
+    %% Keep producer timestamps, even when CAS/publication order differs.
+    Oldest = maps:fold(fun(_, At, Min) -> min(At, Min) end,
+                      Now, maps:get(lease_times, State)),
     {occupancy, Boundary, maps:get(items, State), maps:get(bytes, State), MaxItems, MaxBytes,
      maps:get(high_items, State), maps:get(high_bytes, State),
      maps:get(rejected, State), maps:get(cancelled, State),
@@ -862,6 +881,16 @@ emit({Table, _, MaxItems, MaxBytes, Boundary, true, _}, State, Result) ->
 safe_lookup(Table, Key) ->
     try ets:lookup(Table, Key)
     catch error:badarg -> []
+    end.
+
+project(Table, Match) ->
+    try ets:select(Table, Match)
+    catch error:badarg ->
+        %% Only owner/table loss is a missing queue, not a bad match spec.
+        case ets:info(Table) of
+            undefined -> [];
+            _ -> erlang:error(badarg)
+        end
     end.
 
 replace(Table, Match) ->

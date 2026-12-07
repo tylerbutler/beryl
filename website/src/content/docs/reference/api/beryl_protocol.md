@@ -140,6 +140,95 @@ pub type Action {
 
 Execute in order. Never bypass an admission or cleanup barrier on failure.
 
+#### Constructors
+
+##### `DeliverJoin`
+
+```gleam
+DeliverJoin(
+  channel: Channel,
+  operation: Operation(JoinKind),
+  topic: String,
+  payload: dynamic.Dynamic
+)
+```
+
+Ask the host application to authorize a new channel instance.
+
+##### `AdmitJoin`
+
+```gleam
+AdmitJoin(
+  channel: Channel,
+  operation: Operation(AdmissionKind),
+  topic: String
+)
+```
+
+Ask the host to admit subscriptions before confirming the join.
+
+##### `Joined`
+
+```gleam
+Joined(
+  channel: Channel,
+  topic: String
+)
+```
+
+Notify the host that authorization and subscription admission succeeded.
+
+##### `DeliverMessage`
+
+```gleam
+DeliverMessage(
+  channel: Channel,
+  topic: String,
+  event: String,
+  payload: dynamic.Dynamic,
+  operation: option.Option(Operation(ReplyKind))
+)
+```
+
+Deliver an application event to the host.
+
+##### `CloseChannel`
+
+```gleam
+CloseChannel(
+  channel: Channel,
+  operation: Operation(CleanupKind),
+  topic: String,
+  reason: CloseReason
+)
+```
+
+Ask the host to drain and clean up a closing channel instance.
+
+##### `Send`
+
+```gleam
+Send(Outbound)
+```
+
+Encode and send one logical outbound message through the active codec.
+
+##### `CloseConnection`
+
+```gleam
+CloseConnection(reason: CloseReason)
+```
+
+Close the transport after the connection's cleanup barriers finish.
+
+##### `Deadline`
+
+```gleam
+Deadline(deadline_milliseconds: option.Option(Int))
+```
+
+Set or cancel the host's heartbeat timer.
+
 <div class="api-entry-anchor" id="api-type-admissionkind" aria-hidden="true"></div>
 
 ### `AdmissionKind`
@@ -151,6 +240,16 @@ pub type AdmissionKind {
 ```
 
 Kind of capability delivered for subscription admission.
+
+#### Constructors
+
+##### `AdmissionKind`
+
+```gleam
+AdmissionKind
+```
+
+Marks a host subscription-admission capability.
 
 <div class="api-entry-anchor" id="api-type-channel" aria-hidden="true"></div>
 
@@ -174,6 +273,16 @@ pub type CleanupKind {
 
 Kind of capability delivered for channel drain and cleanup.
 
+#### Constructors
+
+##### `CleanupKind`
+
+```gleam
+CleanupKind
+```
+
+Marks a channel drain/cleanup capability.
+
 <div class="api-entry-anchor" id="api-type-closemode" aria-hidden="true"></div>
 
 ### `CloseMode`
@@ -186,6 +295,24 @@ pub type CloseMode {
 ```
 
 When the host invalidates a closing channel's pending replies and pushes.
+
+#### Constructors
+
+##### `InvalidateImmediately`
+
+```gleam
+InvalidateImmediately
+```
+
+Invalidate pending replies and pushes when channel close begins.
+
+##### `DrainBeforeCleanup`
+
+```gleam
+DrainBeforeCleanup
+```
+
+Permit committed replies and pushes until drain or cleanup completes.
 
 <div class="api-entry-anchor" id="api-type-closereason" aria-hidden="true"></div>
 
@@ -201,6 +328,40 @@ pub type CloseReason {
 ```
 
 Logical channel/connection closure reason.
+
+#### Constructors
+
+##### `Normal`
+
+```gleam
+Normal
+```
+
+A normal channel leave, replacement, or host-requested close.
+
+##### `Shutdown`
+
+```gleam
+Shutdown
+```
+
+The host is shutting down.
+
+##### `HeartbeatTimeout`
+
+```gleam
+HeartbeatTimeout
+```
+
+The connection missed its heartbeat deadline.
+
+##### `Fault`
+
+```gleam
+Fault(String)
+```
+
+A host or protocol failure, with a description supplied by its caller.
 
 <div class="api-entry-anchor" id="api-type-config" aria-hidden="true"></div>
 
@@ -227,6 +388,48 @@ pub type ConfigLimit {
 ```
 
 A configurable protocol limit.
+
+#### Constructors
+
+##### `MaxTopicBytes`
+
+```gleam
+MaxTopicBytes
+```
+
+Maximum UTF-8 bytes in an inbound topic.
+
+##### `MaxEventBytes`
+
+```gleam
+MaxEventBytes
+```
+
+Maximum UTF-8 bytes in an inbound application event name.
+
+##### `MaxChannels`
+
+```gleam
+MaxChannels
+```
+
+Maximum retained channel instances, including cleanup barriers.
+
+##### `MaxPending`
+
+```gleam
+MaxPending
+```
+
+Maximum pending join and application reply operations.
+
+##### `HeartbeatTimeoutMilliseconds`
+
+```gleam
+HeartbeatTimeoutMilliseconds
+```
+
+Maximum time between heartbeats, in milliseconds.
 
 <div class="api-entry-anchor" id="api-type-connection" aria-hidden="true"></div>
 
@@ -268,6 +471,55 @@ pub type Decoded {
 
 Codec-normalized inbound frames. Framing and rate limiting stay in the host.
 
+#### Constructors
+
+##### `Join`
+
+```gleam
+Join(
+  topic: String,
+  payload: dynamic.Dynamic,
+  join_reference: option.Option(String),
+  reference: option.Option(String)
+)
+```
+
+A request to authorize and join a topic.
+
+##### `Message`
+
+```gleam
+Message(
+  topic: String,
+  event: String,
+  payload: dynamic.Dynamic,
+  join_reference: option.Option(String),
+  reference: option.Option(String)
+)
+```
+
+An application event for a joined topic.
+
+##### `Leave`
+
+```gleam
+Leave(
+  topic: String,
+  join_reference: option.Option(String),
+  reference: option.Option(String)
+)
+```
+
+A request to leave a topic.
+
+##### `Heartbeat`
+
+```gleam
+Heartbeat(reference: option.Option(String))
+```
+
+A connection heartbeat that refreshes the deadline and receives a reply.
+
 <div class="api-entry-anchor" id="api-type-error" aria-hidden="true"></div>
 
 ### `Error`
@@ -301,6 +553,54 @@ InvalidConfig(
 ```
 
 The named limit is outside its supported range.
+
+##### `InvalidIdentity`
+
+```gleam
+InvalidIdentity
+```
+
+The connection epoch is empty or exceeds 256 UTF-8 bytes.
+
+##### `InvalidClock`
+
+```gleam
+InvalidClock
+```
+
+A supplied time is outside the safe range or precedes a required checkpoint.
+
+##### `CounterExhausted`
+
+```gleam
+CounterExhausted
+```
+
+Allocating another channel or operation would exhaust the identity counter.
+
+##### `InvalidSnapshot`
+
+```gleam
+InvalidSnapshot
+```
+
+The snapshot is malformed or violates protocol state invariants.
+
+##### `UnsupportedVersion`
+
+```gleam
+UnsupportedVersion(Int)
+```
+
+The snapshot declares an unsupported version; carries that version number.
+
+##### `SnapshotTooLarge`
+
+```gleam
+SnapshotTooLarge
+```
+
+The encoded or supplied snapshot exceeds 1 MiB.
 
 <div class="api-entry-anchor" id="api-type-input" aria-hidden="true"></div>
 
@@ -352,6 +652,99 @@ A transition input. Stale capabilities and completions are successful no-ops.
 
 #### Constructors
 
+##### `Receive`
+
+```gleam
+Receive(Decoded)
+```
+
+Process one frame decoded by the host.
+
+##### `AcceptJoin`
+
+```gleam
+AcceptJoin(
+  operation: Operation(JoinKind),
+  payload: json.Json,
+  close_mode: CloseMode
+)
+```
+
+Authorize a join and request host subscription admission.
+
+##### `RejectJoin`
+
+```gleam
+RejectJoin(
+  operation: Operation(JoinKind),
+  payload: json.Json
+)
+```
+
+Reject a pending join with an application response.
+
+##### `CallbackFinished`
+
+```gleam
+CallbackFinished(operation: Operation(JoinKind))
+```
+
+Reject a join left unanswered when the raw host callback returns.
+
+##### `AdmissionFinished`
+
+```gleam
+AdmissionFinished(
+  operation: Operation(AdmissionKind),
+  accepted: Bool
+)
+```
+
+Report completion of the host's subscription-admission barrier.
+
+##### `Reply`
+
+```gleam
+Reply(
+  operation: Operation(ReplyKind),
+  status: Status,
+  payload: json.Json
+)
+```
+
+Consume a pending application reply capability and send its response.
+
+##### `Discard`
+
+```gleam
+Discard(operation: Operation(ReplyKind))
+```
+
+Consume a pending reply capability without sending a response.
+
+##### `Push`
+
+```gleam
+Push(
+  channel: Channel,
+  event: String,
+  payload: json.Json
+)
+```
+
+Send an unsolicited event to an instance that can still receive pushes.
+
+##### `BeginClose`
+
+```gleam
+BeginClose(
+  channel: Channel,
+  reason: CloseReason
+)
+```
+
+Begin teardown of one channel instance.
+
 ##### `DrainFinished`
 
 ```gleam
@@ -362,6 +755,30 @@ DrainFinished(
 ```
 
 Finish committed work and retain its final close outcome for cleanup.
+
+##### `CleanupFinished`
+
+```gleam
+CleanupFinished(operation: Operation(CleanupKind))
+```
+
+Release the cleanup barrier and emit the channel's terminal message.
+
+##### `CheckDeadline`
+
+```gleam
+CheckDeadline
+```
+
+Check heartbeat expiry using the time supplied to `step`.
+
+##### `Disconnect`
+
+```gleam
+Disconnect(reason: CloseReason)
+```
+
+Begin connection teardown and close it after its cleanup barriers finish.
 
 <div class="api-entry-anchor" id="api-type-joinkind" aria-hidden="true"></div>
 
@@ -374,6 +791,16 @@ pub type JoinKind {
 ```
 
 Kind of capability delivered for join authorization.
+
+#### Constructors
+
+##### `JoinKind`
+
+```gleam
+JoinKind
+```
+
+Marks a join-authorization capability.
 
 <div class="api-entry-anchor" id="api-type-operation" aria-hidden="true"></div>
 
@@ -416,6 +843,54 @@ pub type Outbound {
 
 Logical outbound messages, translated through the host's active codec.
 
+#### Constructors
+
+##### `ReplyMessage`
+
+```gleam
+ReplyMessage(
+  join_reference: option.Option(String),
+  reference: option.Option(String),
+  topic: String,
+  status: Status,
+  payload: json.Json
+)
+```
+
+A correlated join, leave, application, or protocol reply.
+
+##### `PushMessage`
+
+```gleam
+PushMessage(
+  topic: String,
+  event: String,
+  payload: json.Json
+)
+```
+
+An unsolicited application event.
+
+##### `TerminalMessage`
+
+```gleam
+TerminalMessage(
+  join_reference: option.Option(String),
+  topic: String,
+  reason: CloseReason
+)
+```
+
+A channel close or error notification after host cleanup.
+
+##### `HeartbeatReply`
+
+```gleam
+HeartbeatReply(reference: option.Option(String))
+```
+
+A connection heartbeat acknowledgement.
+
 <div class="api-entry-anchor" id="api-type-replykind" aria-hidden="true"></div>
 
 ### `ReplyKind`
@@ -427,6 +902,16 @@ pub type ReplyKind {
 ```
 
 Kind of capability delivered for an application reply or discard.
+
+#### Constructors
+
+##### `ReplyKind`
+
+```gleam
+ReplyKind
+```
+
+Marks an application reply/discard capability.
 
 <div class="api-entry-anchor" id="api-type-state" aria-hidden="true"></div>
 
@@ -451,6 +936,24 @@ pub type Status {
 
 Reply status before framing.
 
+#### Constructors
+
+##### `StatusOk`
+
+```gleam
+StatusOk
+```
+
+A successful application or protocol reply.
+
+##### `StatusError`
+
+```gleam
+StatusError
+```
+
+An application or protocol error reply.
+
 <div class="api-entry-anchor" id="api-type-validationerror" aria-hidden="true"></div>
 
 ### `ValidationError`
@@ -463,6 +966,24 @@ pub type ValidationError {
 ```
 
 Validation errors that beryl translates for its public API.
+
+#### Constructors
+
+##### `EmptyTopic`
+
+```gleam
+EmptyTopic
+```
+
+The topic or topic pattern is empty.
+
+##### `InvalidFormat`
+
+```gleam
+InvalidFormat(String)
+```
+
+The topic, pattern, or event violates syntax rules; carries the reason.
 
 ## Functions
 

@@ -1,11 +1,9 @@
 package = "beryl"
-kind = "Performance"
+kind = "Fixed"
 body = '''
-#### Idle connections stop polling their work queues.
+#### Rejected presence observers stop accepting messages immediately.
 
-beryl schedules recovery checks while queue work remains outstanding instead
-of waking each idle router, socket, and topic worker every 100 milliseconds.
-Rejected publications no longer compete with consumers for queue-state updates.
-Completing running work avoids scanning pending frames, and suspended sockets
-skip frames they have already checked until their eligibility changes.
+When a channel configures a presence callback without a presence handle, its
+sender now reports `Closed` before the rejected worker exits. Messages can no
+longer be accepted into a queue that the worker will not process.
 '''
