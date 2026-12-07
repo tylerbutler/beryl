@@ -29,6 +29,12 @@ import rasa/monotonic
 import test_helper
 import unitest
 
+type BacklogInfo {
+  Add(Int)
+  Drain
+  Crash
+}
+
 pub type Poke {
   Poke
 }
@@ -186,6 +192,66 @@ fn wait_until_dead(pid: process.Pid) -> Nil {
 }
 
 // --- isolation ---------------------------------------------------------------
+
+pub fn queued_info_keeps_callback_order_and_failed_state_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let senders = process.new_subject()
+  let cleanup = process.new_subject()
+  let entered = process.new_subject()
+  let gate = new_gate()
+  let handler =
+    channel.handler("room:*", fn(context) {
+      process.send(senders, context.self)
+      channel.accept([])
+      |> channel.on_info(fn(amounts: List(Int), info) {
+        let count = list.fold(amounts, 0, fn(total, amount) { total + amount })
+        case info {
+          Add(0) -> {
+            process.send(entered, Nil)
+            wait_for_gate(gate)
+            channel.stay(amounts)
+          }
+          Add(amount) ->
+            channel.next([amount, ..amounts], [
+              channel.push("before", json.int(count)),
+              channel.push("after", json.int(count + amount)),
+            ])
+          Drain ->
+            channel.next(amounts, [channel.push("drained", json.int(count))])
+          Crash -> panic as "info cleanup probe"
+        }
+      })
+      |> channel.on_terminate(fn(amounts, _) {
+        process.send(cleanup, amounts)
+        []
+      })
+    })
+  let channels = helper.start(config(), [handler])
+  let frames = helper.connect(channels, "s1")
+  helper.join(channels, "s1", "room:a", "jr-1", "r-1")
+  let _ = helper.recv(frames)
+  let assert Ok(sender) = process.receive(senders, 1000)
+  channel.notify(sender, Add(0)) |> should.be_ok
+  process.receive(entered, 1000) |> should.equal(Ok(Nil))
+  channel.notify(sender, Add(2)) |> should.be_ok
+  channel.notify(sender, Add(3)) |> should.be_ok
+  channel.notify(sender, Drain) |> should.be_ok
+  release_gate(gate)
+  [
+    "[null,null,\"room:a\",\"before\",0]",
+    "[null,null,\"room:a\",\"after\",2]",
+    "[null,null,\"room:a\",\"before\",2]",
+    "[null,null,\"room:a\",\"after\",5]",
+    "[null,null,\"room:a\",\"drained\",5]",
+  ]
+  |> list.each(fn(expected) { helper.recv(frames) |> should.equal(expected) })
+  channel.notify(sender, Crash) |> should.be_ok
+  let _ = helper.recv(frames)
+  process.receive(cleanup, 1000) |> should.equal(Ok([3, 2]))
+  channel.notify(sender, Add(9)) |> should.be_error
+  beryl.stop(channels) |> should.be_ok
+}
 
 pub fn each_topic_runs_in_its_own_process_test() -> Nil {
   let reports = process.new_subject()
