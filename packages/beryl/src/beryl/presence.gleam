@@ -462,6 +462,8 @@ pub type PresenceTrackError {
   TrackRequestFailed(overload.CallError)
   /// The CRDT did not expose its local clock after joining. Nothing changed.
   TrackInvalidCrdtState
+  /// Metadata is invalid JSON or an object field exceeds 64 nested containers. Nothing changed.
+  TrackInvalidMetadata
 }
 
 /// Errors from an update to a tracked presence.
@@ -472,6 +474,8 @@ pub type PresenceUpdateError {
   RequestFailed(overload.CallError)
   /// The CRDT did not expose its local clock after joining. The old reference remains valid.
   UpdateInvalidCrdtState
+  /// Metadata is invalid JSON or an object field exceeds 64 nested containers. The old reference remains valid.
+  UpdateInvalidMetadata
 }
 
 /// Messages that the presence actor handles.
@@ -1439,15 +1443,18 @@ fn restore_owner_values(crdt: State, snapshot: State) -> State
 /// single leave would remove every metadata stored under the same key. Any
 /// client-supplied `phx_ref` is replaced. Non-object metas are stored
 /// unchanged (Phoenix requires object metas for its Presence helpers).
-fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
+fn meta_with_phx_ref(
+  metadata: json.Json,
+  reference: String,
+) -> Result(json.Json, Nil) {
   case
     json.parse(
       from: json.to_string(metadata),
       using: decode.dict(decode.string, decode.dynamic),
     )
   {
-    // nolint: thrown_away_error -- a non-object metadata is stored unchanged by design (see doc comment); the parse error carries no other information
-    Error(_) -> metadata
+    Error(json.UnableToDecode(_)) -> Ok(metadata)
+    Error(_) -> Error(Nil)
     Ok(fields) ->
       fields
       |> dict.delete("phx_ref")
@@ -1461,7 +1468,6 @@ fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
         |> list.append([#("phx_ref", json.string(reference))])
         |> json.object
       })
-      |> result.unwrap(metadata)
   }
 }
 
@@ -1483,6 +1489,8 @@ fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
 ///
 /// `TrackInvalidCrdtState` means the CRDT local-clock lookup failed; no entry,
 /// diff, or read-model change was made.
+/// `TrackInvalidMetadata` means an object field exceeds 64 nested containers.
+/// The mutation is rejected before publishing any entry or diff.
 pub fn track(
   presence: Presence,
   topic: String,
@@ -1510,6 +1518,8 @@ pub fn track(
 /// A timeout cancels pending work, but a running mutation may still complete.
 /// `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
 /// entry and reference remain unchanged, and no diff is emitted.
+/// `UpdateInvalidMetadata` means an object field exceeds 64 nested containers.
+/// The old entry and reference remain unchanged, and no diff is emitted.
 pub fn update(
   presence: Presence,
   reference: String,
@@ -1832,7 +1842,14 @@ fn handle_message(
           metadata,
           SupersedeNothing,
         ),
-        fn() { reply(Error(TrackInvalidCrdtState)) },
+        fn(reason) {
+          reply(
+            Error(case reason {
+              InvalidMetadata(_) -> TrackInvalidMetadata
+              InvalidCrdtState(_) -> TrackInvalidCrdtState
+            }),
+          )
+        },
       )
       log_tracked(logger, topic, key, session_id, reference)
       // The read model was published inside `do_track`, before this reply,
@@ -1879,7 +1896,7 @@ fn handle_message(
               metadata,
               SupersedeSameKey(explicit: replace, owner: owner),
             ),
-            fn() {
+            fn(_reason) {
               process.send(reply, MutationAck(tag, operation_id, TrackFailed))
             },
           )
@@ -2008,7 +2025,14 @@ fn handle_update(
           metadata,
           SupersedePublicRef(reference),
         ),
-        fn() { reply(Error(UpdateInvalidCrdtState)) },
+        fn(reason) {
+          reply(
+            Error(case reason {
+              InvalidMetadata(_) -> UpdateInvalidMetadata
+              InvalidCrdtState(_) -> UpdateInvalidCrdtState
+            }),
+          )
+        },
       )
       log_tracked(logger, topic, key, session_id, new_ref)
       reply(Ok(new_ref))
@@ -2049,21 +2073,26 @@ fn handle_dead_track_owner(
   }
 }
 
-type TrackMutationError {
+type TrackRejection {
+  InvalidMetadata(Nil)
   InvalidCrdtState(Nil)
+}
+
+type TrackMutationError {
+  Rejected(TrackRejection)
   PublicationFailed(ReadTableWriteError)
 }
 
 fn continue_with_track(
   actor_state: ActorState,
   tracked: Result(value, TrackMutationError),
-  failed: fn() -> Nil,
+  failed: fn(TrackRejection) -> Nil,
   next: fn(value) -> actor.Next(ActorState, Message),
 ) -> actor.Next(ActorState, Message) {
   case tracked {
     Ok(value) -> next(value)
-    Error(InvalidCrdtState(_)) -> {
-      failed()
+    Error(Rejected(reason)) -> {
+      failed(reason)
       actor.continue(actor_state)
     }
     Error(PublicationFailed(_)) -> actor.stop()
@@ -2352,7 +2381,10 @@ fn do_track(
   supersede: Supersede,
 ) -> Result(#(ActorState, String, json.Json), TrackMutationError) {
   let reference = generate_ref()
-  let stored_metadata = meta_with_phx_ref(metadata, reference)
+  use stored_metadata <- result.try(
+    meta_with_phx_ref(metadata, reference)
+    |> result.map_error(fn(error) { Rejected(InvalidMetadata(error)) }),
+  )
   // Superseding removes the old entries and adds the new one before
   // anything is published, so the topic's snapshot moves straight from the
   // old metadata to the new one — never through an intermediate state without
@@ -2384,7 +2416,7 @@ fn do_track(
       log.error(internal.logger("beryl.presence"), "Local CRDT clock missing", [
         #("replica", replica),
       ])
-      InvalidCrdtState(error)
+      Rejected(InvalidCrdtState(error))
     }),
   )
   let change =

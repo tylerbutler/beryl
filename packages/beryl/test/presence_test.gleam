@@ -1,6 +1,7 @@
 import beryl/overload
 import beryl/presence
 import gleam/dict
+import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
 import gleam/list
@@ -45,6 +46,58 @@ pub fn main() -> Nil {
 
 fn test_config(replica: String) -> presence.Config {
   presence.default_config(replica)
+}
+
+pub fn deep_metadata_rejection_does_not_publish_or_replace_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let diffs = process.new_subject()
+  let assert Ok(tracker) =
+    presence.start(
+      test_config("metadata-depth")
+      |> presence.with_on_diff(fn(diff) { process.send(diffs, diff) }),
+    )
+  let nested =
+    list.fold(list.repeat(Nil, 65), json.string("leaf"), fn(value, _) {
+      json.object([#("nested", value)])
+    })
+  let metadata =
+    json.object([
+      #("phx_ref", json.string("client-ref")),
+      #("value", nested),
+    ])
+  // Every field is convertible at depth 64, but not at depth 65.
+  let boundary =
+    list.fold(list.repeat(Nil, 64), json.string("leaf"), fn(value, _) {
+      json.object([#("nested", value)])
+    })
+  let assert Ok(reference) =
+    presence.track(
+      tracker,
+      "room:lobby",
+      "user",
+      "session",
+      json.object([
+        #("phx_ref", json.string("client-ref")),
+        #("value", boundary),
+      ]),
+    )
+  let assert Ok(_) = process.receive(diffs, 1000)
+  let before = presence.list(tracker, "room:lobby")
+  let assert Ok([entry]) = before
+  json.parse(
+    json.to_string(entry.metadata),
+    decode.field("phx_ref", decode.string, decode.success),
+  )
+  |> should.equal(Ok(reference))
+  presence.track(tracker, "room:lobby", "user", "other-session", metadata)
+  |> should.equal(Error(presence.TrackInvalidMetadata))
+  presence.update(tracker, reference, metadata)
+  |> should.equal(Error(presence.UpdateInvalidMetadata))
+  presence.list(tracker, "room:lobby") |> should.equal(before)
+  process.receive(diffs, 0) |> should.equal(Error(Nil))
+  presence.untrack(tracker, reference) |> should.equal(Ok(Nil))
+  let assert Ok(_) = process.receive(diffs, 1000)
+  test_helper.kill_presence(tracker)
 }
 
 pub fn track_replies_when_the_local_clock_is_missing_test() -> Nil {

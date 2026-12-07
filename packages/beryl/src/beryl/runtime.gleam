@@ -6187,7 +6187,7 @@ fn finish_presence_operation(
       Ok(presence.TrackFailed)
     -> {
       state.logger
-      |> log.error("PresenceTrack rejected: invalid CRDT state", [
+      |> log.error("PresenceTrack rejected", [
         #("socket_id", socket_id),
         #("topic", topic_name),
         #("key", key),
