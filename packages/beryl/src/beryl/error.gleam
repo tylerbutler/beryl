@@ -1,5 +1,6 @@
 //// Shared beryl-owned error helpers.
 
+import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/int
 import gleam/otp/actor
@@ -78,9 +79,9 @@ fn exit_reason_to_string(reason: process.ExitReason) -> String {
   case reason {
     process.Normal -> "normal"
     process.Killed -> "killed"
-    process.Abnormal(_) -> "abnormal: " <> describe_abnormal_exit(reason)
+    process.Abnormal(reason) -> "abnormal: " <> describe_abnormal_exit(reason)
   }
 }
 
-@external(erlang, "beryl_error_ffi", "describe_abnormal_exit")
-fn describe_abnormal_exit(reason: process.ExitReason) -> String
+@external(erlang, "beryl_error_ffi", "describe_operation_failure")
+fn describe_abnormal_exit(reason: Dynamic) -> String
