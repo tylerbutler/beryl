@@ -1,5 +1,6 @@
 -module(beryl_connection_limit_test_ffi).
--export([measure/2, recover_queue/1, no_op_turns/1, publish_cancellation/1, sync/1]).
+-export([measure/2, measure_checkpoint/2, recover_queue/1, no_op_turns/1,
+         publish_cancellation/1, checkpoint_boundary/2, sync/1]).
 
 -define(TIMEOUT_MS, 5000).
 
@@ -46,6 +47,99 @@ publish_cancellation({permit, _Limiter, Ref, Token, Cancellations}) ->
 sync(Pid) when is_pid(Pid) ->
     _ = sys:get_state(Pid, 1000),
     nil.
+
+%% The fixture killed the worker, claimed its private checkpoint, and now
+%% owns it. Simulate only the interrupted row/token boundary, leaving rate
+%% history and all other rows unchanged. Unexpected fixture shapes fail.
+-spec checkpoint_boundary(ets:table(), binary()) -> nil.
+checkpoint_boundary(Table, Mode) ->
+    Owner = self(),
+    Owner = ets:info(Table, owner),
+    private = ets:info(Table, protection),
+    case Mode of
+        <<"invalid_marker">> ->
+            true = ets:insert(Table, {checkpoint_ready, {saved_bucket, nil}});
+        <<"invalid_row">> ->
+            true = ets:insert(Table, {{bucket_key, <<"bad">>}, ready});
+        _ ->
+            {Status, Remove} = case Mode of
+                <<"pending_before_row">> -> {0, true};
+                <<"pending_after_row">> -> {0, false};
+                <<"cancelled_before_delete">> -> {2, false};
+                <<"cancelled_after_delete">> -> {2, true}
+            end,
+            [{Key, Token}] = [
+                {Key, Token}
+                || {Key = {reservation_key, _Ref},
+                    {saved_reservation, {reservation, _IP, _Owner, _Monitor, Token}}}
+                    <- ets:tab2list(Table)
+            ],
+            _Previous = 'rasa@atomic':exchange(Token, Status),
+            case Remove of
+                true -> true = ets:delete(Table, Key);
+                false -> ok
+            end
+    end,
+    nil.
+
+%% Count checkpoint mutation attempts and the largest inserted value in words.
+%% Only the exact limiter is traced. Full call arguments are needed for size;
+%% use this with the bounded per-row checkpoint, not a full-state baseline.
+%% The action runs in the Gleam caller; its preceding Release messages are
+%% ordered by sync before disabling tracing. Unrelated senders need their own
+%% acknowledgement in Action. No trace messages reach the caller's mailbox.
+-spec measure_checkpoint(pid(), fun(() -> nil)) ->
+    {non_neg_integer(), non_neg_integer(), non_neg_integer()}.
+measure_checkpoint(Pid, Action) when is_pid(Pid), is_function(Action, 0) ->
+    nil = sync(Pid),
+    {Collector, Monitor} = spawn_monitor(fun() -> collect_checkpoint_session(Pid) end),
+    try
+        Session = trace:session_create(?MODULE, Collector, []),
+        try
+            1 = trace:function(
+                Session, {beryl_heirloom_ffi, insert, 3}, true, [local]),
+            1 = trace:function(
+                Session, {beryl_connection_limit_ffi, remove_checkpoint_entry, 2},
+                true, [local]),
+            1 = trace:process(Session, Pid, true, [call]),
+            nil = Action(),
+            nil = sync(Pid),
+            1 = trace:process(Session, Pid, false, [call]),
+            Collector ! {finish, Session},
+            receive
+                {'DOWN', Monitor, process, Collector, {measurement, Counts}} ->
+                    Counts;
+                {'DOWN', Monitor, process, Collector, Reason} ->
+                    erlang:error({checkpoint_trace_failed, Reason})
+            after ?TIMEOUT_MS ->
+                erlang:error(checkpoint_trace_timeout)
+            end
+        after
+            trace:session_destroy(Session)
+        end
+    after
+        exit(Collector, kill),
+        erlang:demonitor(Monitor, [flush])
+    end.
+
+collect_checkpoint_session(Pid) ->
+    receive
+        {finish, Session} ->
+            Delivery = trace:delivered(Session, Pid),
+            collect_checkpoint(Pid, Delivery, 0, 0, 0)
+    end.
+
+collect_checkpoint(Pid, Delivery, Writes, Deletes, Largest) ->
+    receive
+        {trace, Pid, call, {beryl_heirloom_ffi, insert, [_Table, _Key, Value]}} ->
+            Words = erts_debug:flat_size(Value),
+            collect_checkpoint(Pid, Delivery, Writes + 1, Deletes, max(Largest, Words));
+        {trace, Pid, call,
+            {beryl_connection_limit_ffi, remove_checkpoint_entry, [_Table, _Key]}} ->
+            collect_checkpoint(Pid, Delivery, Writes, Deletes + 1, Largest);
+        {trace_delivered, Pid, Delivery} ->
+            exit({measurement, {Writes, Deletes, Largest}})
+    end.
 
 %% Action runs in the calling Gleam test. It must finish with a synchronous
 %% capped Acquire on this same limiter, ordering all preceding test work.
