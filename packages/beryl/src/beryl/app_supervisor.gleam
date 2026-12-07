@@ -5,7 +5,7 @@
 //// cannot distinguish those cases by exit reason alone, so this wrapper tracks
 //// intentional stops and translates only exhaustion into an abnormal exit.
 
-import beryl/internal
+import beryl/endpoint
 import beryl/overload
 import beryl/work_queue
 import gleam/erlang/process
@@ -79,15 +79,9 @@ pub fn start(
 ) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
   let parent = process.self()
 
-  actor.new_with_initialiser(5000, fn(subject) {
-    use #(timer_subject, _) <- result.try(
-      internal.pin_subject(subject)
-      |> result.map_error(fn(error) {
-        case error {
-          Nil -> "App owner timer unavailable"
-        }
-      }),
-    )
+  actor.new_with_initialiser(5000, fn(named_subject) {
+    let subject = endpoint.publish(name)
+    let timer_subject = subject
     process.trap_exits(True)
     case start_supervisor() {
       Error(error) -> Error(start_error_message(error))
@@ -102,6 +96,7 @@ pub fn start(
         let runtime_stopped = process.new_subject()
         let selector =
           process.new_selector()
+          |> process.select(named_subject)
           |> process.select(subject)
           |> process.select_map(runtime_stopped, RuntimeStopped)
           |> process.select_monitors(RuntimeDown)

@@ -231,7 +231,7 @@ fn check_presence_timer(kind: String) -> Nil {
   let assert Ok(_) =
     presence.track(handle, "room:timer", "user", "socket", json.null())
   process.subject_owner(presence.subject(handle)) |> should.equal(Ok(owner))
-  let #(_, own_timer, _) =
+  let #(own_target, own_timer, _) =
     with_timer_trace(owner, fn() {
       let assert Ok(timer) = next_presence_timer(owner, kind, delay + 1000)
       timer
@@ -240,7 +240,8 @@ fn check_presence_timer(kind: String) -> Nil {
   deadline_barrier(old_timer, delay + 1000) |> should.equal(Ok(Nil))
   deadline_barrier(own_timer, delay + 1000) |> should.equal(Ok(Nil))
   barrier(100)
-  queued_presence_tick_count(owner, old_target, kind) |> should.equal(1)
+  queued_presence_tick_count(owner, old_target, kind) |> should.equal(0)
+  queued_presence_tick_count(owner, own_target, kind) |> should.equal(1)
   process.subject_owner(old_target) |> should.equal(Ok(old_owner))
   test_helper.resume_process(owner)
   let #(new_target, new_timer, _) =
