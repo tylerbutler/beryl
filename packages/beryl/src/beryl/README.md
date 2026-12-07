@@ -108,7 +108,7 @@ internal module remains an implementation detail.
   `error.gleam:CallError`, `error.gleam:OperationFailure`,
   `error.gleam:StartFailure`, `error.gleam:describe_operation_failure`,
   `error.gleam:describe_call_error`, `error.gleam:describe_start_failure`,
-  `error.gleam:from_actor_start_error`).
+  `error.gleam:actor_start_error_to_start_failure`).
 
 ### Transport and encoding
 

@@ -29,25 +29,25 @@ fn subject_owner_rejection(mode: String) -> Nil
 @external(erlang, "beryl_pubsub_test_ffi", "local_subject_owners")
 fn local_subject_owners() -> Nil
 
-pub fn actor_call_and_send_reject_remote_subject_owner_test() -> Nil {
+pub fn actor_call_reject_remote_subject_owner_test() -> Nil {
   test_helper.with_isolated_caller(2000, fn() {
     subject_owner_rejection("remote")
   })
 }
 
-pub fn actor_call_and_send_reject_non_pid_subject_owners_test() -> Nil {
+pub fn actor_call_reject_non_pid_subject_owners_test() -> Nil {
   test_helper.with_isolated_caller(2000, fn() {
     subject_owner_rejection("non_pid")
   })
 }
 
-pub fn actor_call_and_send_reject_dead_subject_owner_test() -> Nil {
+pub fn actor_call_reject_dead_subject_owner_test() -> Nil {
   test_helper.with_isolated_caller(2000, fn() {
     subject_owner_rejection("dead")
   })
 }
 
-pub fn actor_call_and_send_preserve_local_and_named_subjects_test() -> Nil {
+pub fn actor_call_preserve_local_and_named_subjects_test() -> Nil {
   use <- unitest.tag("serial")
   test_helper.with_isolated_caller(2000, local_subject_owners)
 }

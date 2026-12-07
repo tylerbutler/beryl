@@ -1,5 +1,5 @@
 -module(beryl_pubsub_ffi).
--export([start_pg_scope/1, start_memberships/1,
+-export([start_pg_scope/1, start_memberships/2,
          registered_scope/1, is_local_pid/1,
          try_pg_join/3, try_pg_leave/3, try_pg_local_members/2,
          new_readiness/0, publish_readiness/2, clear_readiness/1,
@@ -8,17 +8,21 @@
 
 start_pg_scope(Scope) ->
     try beryl_pubsub_supervisor:start_scope(Scope) of
-        {ok, RegistryPid} ->
-            'beryl@pubsub_membership':from_pid(RegistryPid);
+        {ok, Registry} -> {ok, Registry};
         {error, Reason} -> {error, Reason}
     catch
         %% Only OTP call exits are operational failures. Defects still raise.
         exit:{_, {gen_server, call, _}} = Reason -> {error, Reason}
     end.
 
-start_memberships(Scope) ->
+start_memberships(Scope, Endpoints) ->
     case 'beryl@pubsub_membership':start(Scope) of
-        {ok, {started, Pid, _Registry}} -> {ok, Pid};
+        {ok, {started, Pid, Registry}} ->
+            %% This child-start callback runs in the scope supervisor, the sole
+            %% writer. Publish the exact actor-created handle before returning
+            %% the pid to OTP. A single slot replaces the previous incarnation.
+            true = ets:insert(Endpoints, {endpoint, Pid, Registry}),
+            {ok, Pid};
         {error, Reason} -> {error, Reason}
     end.
 

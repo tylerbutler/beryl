@@ -112,6 +112,141 @@ fn membership_nonowner_unchanged(scope: atom.Atom) -> Nil
 @external(erlang, "beryl_pubsub_test_ffi", "membership_dead_table_unavailable")
 fn membership_dead_table_unavailable(scope: atom.Atom) -> Nil
 
+@external(erlang, "beryl_pubsub_ffi", "start_pg_scope")
+fn start_registry(
+  scope: atom.Atom,
+) -> Result(pubsub_membership.Registry, error.OperationFailure)
+
+@external(erlang, "beryl_pubsub_test_ffi", "registry_subject")
+fn registry_subject(
+  registry: pubsub_membership.Registry,
+) -> process.Subject(pubsub_membership.Message)
+
+@external(erlang, "beryl_pubsub_test_ffi", "ready_request")
+fn ready_request(
+  reply: process.Subject(Result(Nil, pubsub_membership.RegistryError)),
+) -> pubsub_membership.Message
+
+@external(erlang, "beryl_pubsub_test_ffi", "ready_after_registry_exit")
+fn ready_after_registry_exit(
+  registry: pubsub_membership.Registry,
+  reply: process.Subject(Result(Nil, pubsub_membership.RegistryError)),
+) -> pubsub_membership.Message
+
+@external(erlang, "beryl_ffi", "actor_call")
+fn registry_call(
+  subject: process.Subject(pubsub_membership.Message),
+  timeout: Int,
+  request: fn(process.Subject(Result(Nil, pubsub_membership.RegistryError))) ->
+    pubsub_membership.Message,
+) -> Result(Result(Nil, pubsub_membership.RegistryError), error.CallError)
+
+@external(erlang, "beryl_pubsub_test_ffi", "with_exact_call_state")
+fn with_exact_call_state(action: fn() -> Nil) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "with_unpublished_endpoint")
+fn with_unpublished_endpoint(
+  scope: atom.Atom,
+  mode: String,
+  action: fn() -> Nil,
+) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "expired_registry")
+fn expired_registry(scope: atom.Atom) -> pubsub_membership.Registry
+
+pub fn registry_publication_tracks_actor_incarnation_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let scope = atom.create("test_pubsub_endpoint_incarnation")
+  let registry = start_registry(scope) |> should.be_ok
+  pubsub_membership.ready(registry) |> should.equal(Ok(Nil))
+  let subject = registry_subject(registry)
+  process.subject_owner(subject)
+  |> should.equal(Ok(pubsub_membership.pid(registry)))
+  pubsub_membership.join(registry, "room:endpoint", process.self())
+  |> should.equal(Ok(Nil))
+  let old_pg = kill_scope(scope)
+  test_helper.wait_until(
+    fn() {
+      recovered(scope, old_pg, "room:endpoint", 1)
+      && pubsub_membership.ready(registry) == Ok(Nil)
+    },
+    5000,
+    10,
+  )
+  start_registry(scope) |> should.equal(Ok(registry))
+  registry_call(subject, 1000, ready_request) |> should.equal(Ok(Ok(Nil)))
+  let old_pg = scope_pid(scope)
+  kill_registry(scope)
+  test_helper.wait_until(
+    fn() { recovered(scope, old_pg, "room:endpoint", 0) },
+    5000,
+    10,
+  )
+  let replacement = start_registry(scope) |> should.be_ok
+  { pubsub_membership.pid(replacement) != pubsub_membership.pid(registry) }
+  |> should.be_true
+  { registry_subject(replacement) != subject } |> should.be_true
+  pubsub_membership.ready(replacement) |> should.equal(Ok(Nil))
+  pubsub_membership.ready(registry)
+  |> should.equal(Error(pubsub_membership.CallFailed(error.CallUnavailable)))
+}
+
+pub fn registry_discovery_requires_current_publication_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_pubsub_endpoint_publication")
+  let registry = start_registry(scope) |> should.be_ok
+  list.each(["absent", "stale"], fn(mode) {
+    with_unpublished_endpoint(scope, mode, fn() {
+      let assert Error(reason) = start_registry(scope)
+      error.describe_operation_failure(reason)
+      |> should.equal("scope_restarting")
+      let assert Error(pubsub.StartupFailed(_)) =
+        pubsub.start(pubsub.config_with_scope(atom.to_string(scope)))
+      Nil
+    })
+    start_registry(scope) |> should.equal(Ok(registry))
+  })
+}
+
+pub fn registry_publication_dies_with_scope_supervisor_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_pubsub_endpoint_lifetime")
+  let expired = expired_registry(scope)
+  pubsub_membership.ready(expired)
+  |> should.equal(Error(pubsub_membership.CallFailed(error.CallUnavailable)))
+  let replacement = start_registry(scope) |> should.be_ok
+  { replacement != expired } |> should.be_true
+  pubsub_membership.ready(replacement) |> should.equal(Ok(Nil))
+}
+
+pub fn registry_endpoint_calls_clean_only_their_own_state_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_pubsub_endpoint_call_cleanup")
+  let registry = start_registry(scope) |> should.be_ok
+  pubsub_membership.ready(registry) |> should.equal(Ok(Nil))
+  let subject = registry_subject(registry)
+  use <- with_exact_call_state
+  registry_call(subject, 1000, ready_request) |> should.equal(Ok(Ok(Nil)))
+  with_suspended_registry(scope, fn(_) {
+    registry_call(subject, 1, ready_request)
+    |> should.equal(Error(error.CallTimedOut))
+  })
+  // This same-actor barrier ensures the timed-out request's late reply was sent.
+  pubsub_membership.ready(registry) |> should.equal(Ok(Nil))
+  let assert Error(error.CallDown(_)) =
+    registry_call(subject, 1000, fn(reply) {
+      // The request factory runs after actor_call monitors the captured owner,
+      // but before it sends. No replacement endpoint may be adopted here.
+      ready_after_registry_exit(registry, reply)
+    })
+  registry_call(subject, 1000, ready_request)
+  |> should.equal(Error(error.CallUnavailable))
+}
+
 fn with_membership_registry(
   scope: atom.Atom,
   action: fn(pubsub_membership.Registry) -> Nil,
@@ -178,6 +313,77 @@ pub fn pubsub_empty_sync_releases_owner_test() -> Nil {
   test_helper.monitor_count(pubsub_membership.pid(registry))
   |> should.equal(baseline)
   pubsub_native.try_local_members(scope, "room:empty") |> should.equal(Ok([]))
+}
+
+pub fn membership_notification_accepts_before_reconciliation_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_membership_notification_acceptance")
+  use <- with_unmanaged_scope(scope)
+  process.link(scope_pid(scope))
+  use registry <- with_membership_registry(scope)
+  pubsub_membership.ready(registry) |> should.be_ok
+  let intent = pubsub_membership.new_intent()
+  let owner = pubsub_membership.pid(registry)
+  test_helper.suspend_process(owner)
+  pubsub_membership.set_membership(registry, intent, "room:accepted", True)
+  |> should.equal(Ok(Nil))
+  pubsub_native.try_local_members(scope, "room:accepted")
+  |> should.equal(Ok([]))
+  pubsub_membership.set_membership(registry, intent, "room:discarded", True)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.set_membership(registry, intent, "room:discarded", False)
+  |> should.equal(Ok(Nil))
+  test_helper.resume_process(owner)
+  pubsub_membership.ready(registry) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:accepted")
+  |> should.equal(Ok([process.self()]))
+  pubsub_native.try_local_members(scope, "room:discarded")
+  |> should.equal(Ok([]))
+  pubsub_membership.set_membership(registry, intent, "room:accepted", False)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.ready(registry) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:accepted")
+  |> should.equal(Ok([]))
+}
+
+pub fn membership_notification_rejects_dead_and_stale_registry_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_membership_notification_stale")
+  use <- with_unmanaged_scope(scope)
+  process.link(scope_pid(scope))
+  let old = pubsub_membership.start(scope) |> should.be_ok
+  pubsub_membership.ready(old.data) |> should.be_ok
+  let monitor = process.monitor(old.pid)
+  process.unlink(old.pid)
+  process.kill(old.pid)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down })
+  |> process.selector_receive(1000)
+  |> should.be_ok
+  let intent = pubsub_membership.new_intent()
+  let messages = test_helper.mailbox_length(process.self())
+  let monitors = test_helper.monitor_count(process.self())
+  pubsub_membership.set_membership(old.data, intent, "room:stale", True)
+  |> should.equal(Error(Nil))
+  use replacement <- with_membership_registry(scope)
+  { pubsub_membership.pid(replacement) == old.pid } |> should.be_false
+  pubsub_membership.ready(replacement) |> should.be_ok
+  pubsub_membership.set_membership(old.data, intent, "room:stale", True)
+  |> should.equal(Error(Nil))
+  pubsub_membership.set_membership(replacement, intent, "room:fresh", True)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.ready(replacement) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:stale")
+  |> should.equal(Ok([]))
+  pubsub_native.try_local_members(scope, "room:fresh")
+  |> should.equal(Ok([process.self()]))
+  pubsub_membership.set_membership(replacement, intent, "room:fresh", False)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.ready(replacement) |> should.be_ok
+  test_helper.mailbox_length(process.self()) |> should.equal(messages)
+  test_helper.monitor_count(process.self()) |> should.equal(monitors)
 }
 
 pub fn pubsub_empty_sync_survives_scope_recovery_test() -> Nil {
