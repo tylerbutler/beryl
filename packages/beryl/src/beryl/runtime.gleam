@@ -331,7 +331,7 @@ type RuntimeRole(message) {
     socket_monitors: Dict(process.Monitor, String),
     stop_reply: Option(Subject(app_supervisor.StopCompletion)),
     /// None means terminal stop requests have already been sent.
-    stop_finalized: Option(Set(Pid)),
+    stop_outstanding: Option(Set(Pid)),
   )
   SocketActorRole(
     router: Subject(Message(message)),
@@ -743,7 +743,7 @@ pub fn start_named(
           socket_actors: dict.new(),
           socket_monitors: dict.new(),
           stop_reply: None,
-          stop_finalized: Some(set.new()),
+          stop_outstanding: Some(set.new()),
         ),
       )
     // Heartbeats are per-socket timers, so the router runs no sweep and
@@ -1315,11 +1315,9 @@ fn handle_message(
     }
     StopPhaseDone(pid) ->
       case state.role {
-        RouterRole(socket_actors:, stop_finalized: Some(finalized), ..) as role -> {
-          let owned =
-            dict.values(socket_actors) |> list.any(fn(ref) { ref.pid == pid })
+        RouterRole(stop_outstanding: Some(outstanding), ..) as role -> {
           use <- bool.guard(
-            when: !state.stopping || !owned,
+            when: !state.stopping || !set.contains(outstanding, pid),
             return: actor.continue(state),
           )
           let state =
@@ -1327,12 +1325,12 @@ fn handle_message(
               ..state,
               role: RouterRole(
                 ..role,
-                stop_finalized: Some(set.insert(finalized, pid)),
+                stop_outstanding: Some(set.delete(outstanding, pid)),
               ),
             )
           actor.continue(begin_stop_phase_two_if_ready(state))
         }
-        RouterRole(stop_finalized: None, ..) -> actor.continue(state)
+        RouterRole(stop_outstanding: None, ..) -> actor.continue(state)
         SocketActorRole(..) -> actor.continue(state)
       }
     StopSocketActor -> {
@@ -1566,9 +1564,11 @@ fn remove_socket_actor(
 ) -> actor.Next(State(model, message), Message(message)) {
   case state.role {
     SocketActorRole(..) -> actor.continue(state)
-    RouterRole(socket_actors:, socket_monitors:, stop_reply:, ..) as role -> {
+    RouterRole(socket_actors:, socket_monitors:, stop_reply:, stop_outstanding:) as role -> {
       work_queue.remove_target(state.inbox, socket_id)
-      let #(topics, socket_monitors) = case dict.get(socket_actors, socket_id) {
+      let #(topics, socket_monitors, stop_outstanding) = case
+        dict.get(socket_actors, socket_id)
+      {
         // Demonitoring flushes a `Down` already in the mailbox, so a normal
         // close can never be swept a second time as a crash.
         Ok(ref) -> {
@@ -1580,9 +1580,10 @@ fn remove_socket_actor(
             socket_monitors
               |> dict.delete(ref.monitor)
               |> dict.delete(ref.admission_monitor),
+            option.map(stop_outstanding, set.delete(_, ref.pid)),
           )
         }
-        Error(Nil) -> #(set.new(), socket_monitors)
+        Error(Nil) -> #(set.new(), socket_monitors, stop_outstanding)
       }
       // Missing leaves remain here; late joins cannot pass owns_socket
       // after removal. Both indexes change together in each router turn.
@@ -1599,6 +1600,7 @@ fn remove_socket_actor(
             ..role,
             socket_actors: socket_actors,
             socket_monitors: socket_monitors,
+            stop_outstanding: stop_outstanding,
           ),
         )
       case stop_reply, dict.is_empty(socket_actors) {
@@ -1620,15 +1622,12 @@ fn begin_stop_phase_two_if_ready(
   state: State(model, message),
 ) -> State(model, message) {
   case state.role {
-    SocketActorRole(..) | RouterRole(stop_finalized: None, ..) -> state
-    RouterRole(socket_actors:, stop_finalized: Some(finalized), ..) as role -> {
-      let refs = dict.values(socket_actors)
-      use <- bool.guard(
-        when: !list.all(refs, fn(ref) { set.contains(finalized, ref.pid) }),
-        return: state,
-      )
-      list.each(refs, fn(ref) { process.send(ref.subject, StopSocketActor) })
-      State(..state, role: RouterRole(..role, stop_finalized: None))
+    SocketActorRole(..) | RouterRole(stop_outstanding: None, ..) -> state
+    RouterRole(socket_actors:, stop_outstanding: Some(outstanding), ..) as role -> {
+      use <- bool.guard(when: !set.is_empty(outstanding), return: state)
+      dict.values(socket_actors)
+      |> list.each(fn(ref) { process.send(ref.subject, StopSocketActor) })
+      State(..state, role: RouterRole(..role, stop_outstanding: None))
     }
   }
 }
@@ -2675,7 +2674,8 @@ fn begin_router_stop(
       |> log.info("Runtime stopping", [
         #("socket_count", int.to_string(dict.size(socket_actors))),
       ])
-      dict.values(socket_actors)
+      let refs = dict.values(socket_actors)
+      refs
       |> list.each(fn(ref) { process.send(ref.subject, FinalizeForStop) })
       let _timer =
         process.send_after(
@@ -2687,7 +2687,13 @@ fn begin_router_stop(
         State(
           ..state,
           stopping: True,
-          role: RouterRole(..role, stop_reply: Some(reply)),
+          role: RouterRole(
+            ..role,
+            stop_reply: Some(reply),
+            stop_outstanding: Some(
+              refs |> list.map(fn(ref) { ref.pid }) |> set.from_list,
+            ),
+          ),
         )
       case dict.is_empty(socket_actors) {
         True -> handle_queued_work(state)

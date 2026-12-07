@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Performance"
+body = """
+#### Shutdown acknowledgement processing avoids repeated socket scans.
+
+beryl tracks the socket actors still completing the first shutdown phase.
+Acknowledgements and actor exits update that set without scanning every
+connection. This reduces router work when applications stop with many sockets,
+while preserving the two-phase drain and its existing timeout."""
