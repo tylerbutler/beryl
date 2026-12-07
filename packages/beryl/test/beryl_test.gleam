@@ -348,6 +348,9 @@ pub fn sanitize_for_log_test() -> Nil {
   topic.sanitize_for_log("room:\u{007F}lobby")
   |> should.equal("room:?lobby")
 
+  topic.sanitize_for_log("\u{007e}\u{0080}\u{009f}\u{00a0}")
+  |> should.equal("\u{007e}??\u{00a0}")
+
   topic.sanitize_for_log("")
   |> should.equal("")
 }

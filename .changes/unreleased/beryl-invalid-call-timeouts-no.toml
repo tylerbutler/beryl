@@ -1,0 +1,8 @@
+package = "beryl"
+kind = "Fixed"
+body = """
+#### Invalid call timeouts no longer dispatch mutations.
+
+Group and synchronous presence calls reject timeouts outside 1..4_294_967_295 milliseconds with typed errors before constructing or dispatching requests. Builder signatures stay unchanged. Nonpositive presence broadcast intervals still disable periodic snapshot requests.
+
+Topic, pattern, and event validation now reject C1 control characters (U+0080..U+009F), and topic log sanitization replaces them with question marks. Decoded application payloads are unchanged. Exhaustive matches on call errors must handle the new invalid-timeout variants."""

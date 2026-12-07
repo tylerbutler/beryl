@@ -152,7 +152,7 @@ The group was not found.
 GroupCallFailed(error.CallError)
 ```
 
-The actor was unavailable, exited, or did not reply in time.
+The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
 
 <div class="api-entry-anchor" id="api-type-groups" aria-hidden="true"></div>
 
@@ -364,3 +364,7 @@ Set the timeout for synchronous group operations, in milliseconds.
  `list_groups`. These functions return `GroupCallFailed` if no reply arrives
  in time. The caller retains no monitor and receives no late reply.
  A timed-out mutation may still be applied.
+
+ The supported range is 1..4_294_967_295 ms. Other values are retained in
+ the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
+ before constructing or sending a request.

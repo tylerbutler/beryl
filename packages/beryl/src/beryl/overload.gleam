@@ -28,6 +28,8 @@ pub type CallError {
   /// A timeout does not prove that the operation was not applied.
   RequestTimedOut
   OwnerUnavailable
+  /// A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
+  RequestInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// Owner-independent accounting. Bytes exclude opaque function environments.

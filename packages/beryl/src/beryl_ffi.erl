@@ -134,6 +134,9 @@ with_reply_subject(Action) ->
 
 %% The reply alias drops late responses; the monitor distinguishes owner death
 %% from timeout. Both are removed on every exit path.
+actor_call(_Subject, Timeout, _Request)
+        when not is_integer(Timeout); Timeout < 1; Timeout > 4294967295 ->
+    {error, {call_invalid_timeout, Timeout}};
 actor_call(Subject, Timeout, Request) ->
     case connection_limit_subject_owner(Subject) of
         undefined ->
@@ -149,7 +152,7 @@ actor_call(Subject, Timeout, Request) ->
                     {Tag, Value} -> {ok, Value};
                     {'DOWN', Monitor, process, Owner, Reason} ->
                         {error, {call_down, gleam_erlang_ffi:cast_exit_reason(Reason)}}
-                after max(0, Timeout) ->
+                after Timeout ->
                     {error, call_timed_out}
                 end
             after

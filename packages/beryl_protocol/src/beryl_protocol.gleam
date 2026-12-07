@@ -534,7 +534,7 @@ fn has_control_characters(value: String) -> Bool {
   |> string.to_utf_codepoints
   |> list.any(fn(codepoint) {
     let code = string.utf_codepoint_to_int(codepoint)
-    code < 32 || code == 127
+    code < 32 || code >= 127 && code <= 159
   })
 }
 

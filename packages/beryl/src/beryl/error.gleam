@@ -1,6 +1,7 @@
 //// Shared beryl-owned error helpers.
 
 import gleam/erlang/process
+import gleam/int
 import gleam/otp/actor
 
 /// A synchronous actor call could not obtain a reply.
@@ -8,6 +9,8 @@ pub type CallError {
   CallUnavailable
   CallDown(reason: process.ExitReason)
   CallTimedOut
+  /// The timeout is outside the supported range of 1..4_294_967_295 ms.
+  CallInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// An underlying native operation failure, retained without lossy conversion.
@@ -26,6 +29,8 @@ pub fn describe_call_error(error: CallError) -> String {
     CallUnavailable -> "actor unavailable"
     CallDown(reason) -> "actor exited: " <> exit_reason_to_string(reason)
     CallTimedOut -> "actor call timed out"
+    CallInvalidTimeout(timeout) ->
+      "invalid actor call timeout: " <> int.to_string(timeout) <> " ms"
   }
 }
 

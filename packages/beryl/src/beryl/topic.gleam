@@ -299,7 +299,7 @@ pub fn sanitize_for_log(value: String) -> String {
   string.to_utf_codepoints(value)
   |> list.map(fn(codepoint) {
     let code = string.utf_codepoint_to_int(codepoint)
-    case code < 32 || code == 127 {
+    case code < 32 || code >= 127 && code <= 159 {
       True -> "?"
       False -> string.from_utf_codepoints([codepoint])
     }

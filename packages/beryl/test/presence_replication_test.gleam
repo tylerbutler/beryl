@@ -153,7 +153,7 @@ pub fn remote_state_triggers_merge_via_pubsub_test() -> Nil {
   let config1 =
     presence.default_config("node1")
     |> presence.with_pubsub(pubsub_instance)
-    |> presence.with_broadcast_interval(0)
+    |> presence.with_broadcast_interval(-1)
   let assert Ok(tracker1) = presence.start(config1)
 
   // Node2 with broadcasting enabled

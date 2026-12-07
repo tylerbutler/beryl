@@ -361,6 +361,7 @@ A runtime system handle.
 pub type StopError {
   NotRunning
   StopTimeout
+  StopInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
@@ -387,6 +388,14 @@ StopTimeout
 
 The runtime did not acknowledge the stop request within the shutdown
  window. The system may still be terminating.
+
+##### `StopInvalidTimeout`
+
+```gleam
+StopInvalidTimeout(timeout_milliseconds: Int)
+```
+
+The internal stop request timeout was invalid; no request was admitted.
 
 ## Functions
 

@@ -89,6 +89,7 @@ pub type CallError {
   AdmissionRejected(AdmissionError)
   RequestTimedOut
   OwnerUnavailable
+  RequestInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
@@ -103,6 +104,14 @@ RequestTimedOut
 ```
 
 A timeout does not prove that the operation was not applied.
+
+##### `RequestInvalidTimeout`
+
+```gleam
+RequestInvalidTimeout(timeout_milliseconds: Int)
+```
+
+A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
 
 <div class="api-entry-anchor" id="api-type-limiterror" aria-hidden="true"></div>
 

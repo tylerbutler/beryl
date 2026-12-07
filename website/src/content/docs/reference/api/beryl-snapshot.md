@@ -65,6 +65,7 @@ pub type SnapshotError {
   RuntimeUnavailable
   RequestTimedOut
   AdmissionRejected(overload.AdmissionError)
+  InvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
@@ -95,6 +96,14 @@ AdmissionRejected(overload.AdmissionError)
 ```
 
 The request did not enter the runtime queue.
+
+##### `InvalidTimeout`
+
+```gleam
+InvalidTimeout(timeout_milliseconds: Int)
+```
+
+The internal request timeout was invalid; no request was admitted.
 
 ## Functions
 

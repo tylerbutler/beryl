@@ -123,6 +123,19 @@ pub fn validation_preserves_public_scope_and_utf8_byte_limits_test() -> Nil {
   protocol.valid_event(config, "éé") |> should.be_false
 }
 
+pub fn identifier_validation_rejects_c1_controls_test() -> Nil {
+  list.each(["\u{007f}", "\u{0080}", "\u{009f}"], fn(control) {
+    protocol.validate_topic("room:" <> control) |> should.be_error
+    protocol.validate_pattern("room:" <> control <> "*") |> should.be_error
+    protocol.validate_event("event" <> control) |> should.be_error
+  })
+  list.each(["\u{007e}", "\u{00a0}"], fn(printable) {
+    protocol.validate_topic("room:" <> printable) |> should.be_ok
+    protocol.validate_pattern("room:" <> printable <> "*") |> should.be_ok
+    protocol.validate_event("event" <> printable) |> should.be_ok
+  })
+}
+
 pub fn focused_limit_builders_preserve_custom_settings_test() -> Nil {
   let assert Ok(original) =
     protocol.with_limits(protocol.config(), 13, 14, 2, 2, 20)

@@ -231,6 +231,8 @@ A running Presence instance.
  - `RequestTimedOut` when the actor does not reply within the configured
    timeout. Pending work is cancelled, but a running mutation may complete.
  - `OwnerUnavailable` when the queue owner exits while the caller waits.
+ - `RequestInvalidTimeout(value)` when the configured timeout is outside
+   1..4_294_967_295 ms. No request is constructed or admitted.
 
  An actor that is already unavailable can cause
  `AdmissionRejected(Unavailable)` during queue lookup.
@@ -289,7 +291,7 @@ Errors from tracking a presence.
 TrackRequestFailed(overload.CallError)
 ```
 
-Admission failed, the actor exited, or the request timed out.
+The timeout was invalid, admission failed, the actor exited, or the request timed out.
 
 ##### `TrackInvalidCrdtState`
 
@@ -329,7 +331,7 @@ The reference is unknown, already removed, or was not returned by `track`.
 RequestFailed(overload.CallError)
 ```
 
-Queue lookup or admission failed, the actor exited, or the request timed out.
+The timeout was invalid, queue lookup or admission failed, the actor exited, or the request timed out.
 
 ##### `UpdateInvalidCrdtState`
 
@@ -552,8 +554,8 @@ Track a presence in a topic.
  to that actor. The reference is also merged into object metas as `phx_ref` for
  Phoenix client compatibility.
 
- Returns `TrackRequestFailed` with `AdmissionRejected`, `OwnerUnavailable`,
- or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
+ Returns `TrackRequestFailed` with `RequestInvalidTimeout`, `AdmissionRejected`,
+ `OwnerUnavailable`, or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
  The timeout is 5 seconds by default. A timeout cancels pending work, but a
  running mutation may still complete.
 
@@ -577,7 +579,7 @@ Untrack a specific presence using the reference returned by `track`.
  An unknown, already-removed, or runtime-owned reference is a no-op that returns
  `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 
- Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+ Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
  directly. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
 
@@ -598,7 +600,7 @@ Untrack all presences locally tracked for a session, such as when a socket
  Replicated entries owned by another presence actor are not removed, even
  when they use the same session ID.
 
- Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+ Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
  directly. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
 
@@ -624,7 +626,7 @@ Replace the metadata of a presence created by `track`.
  or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
  unknown, already removed, or belongs to the internal runtime.
 
- `RequestFailed` wraps `AdmissionRejected`, `OwnerUnavailable`, or
+ `RequestFailed` wraps `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or
  `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
  `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
@@ -669,6 +671,11 @@ Set the timeout for synchronous presence mutations, in milliseconds.
  `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
  Pending work is cancelled, but running mutations may still complete.
  The default is 5000 ms.
+
+ The supported range is 1..4_294_967_295 ms. Other values are retained in
+ the configuration. Mutations return `RequestInvalidTimeout(value)` before
+ queue lookup, request construction, or admission. `track` wraps this error
+ in `TrackRequestFailed`, and `update` in `RequestFailed`.
 
 <div class="api-entry-anchor" id="api-function-with_on_diff" aria-hidden="true"></div>
 
