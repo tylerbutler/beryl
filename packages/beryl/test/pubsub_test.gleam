@@ -273,6 +273,34 @@ fn with_membership_registry(
   Nil
 }
 
+pub fn pubsub_direct_membership_invalidates_intent_snapshot_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_pubsub_mixed_intent")
+  use <- with_unmanaged_scope(scope)
+  use registry <- with_membership_registry(scope)
+  let intent = pubsub_membership.new_intent()
+  let owner = process.self()
+  pubsub_membership.set_membership(registry, intent, "room:keep", True)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+
+  pubsub_membership.join(registry, "room:outside", owner) |> should.be_ok
+  pubsub_membership.set_membership(registry, intent, "room:trigger", True)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:outside")
+  |> should.equal(Ok([]))
+
+  pubsub_membership.leave(registry, "room:keep", owner) |> should.be_ok
+  pubsub_membership.set_membership(registry, intent, "room:trigger", False)
+  |> should.be_ok
+  pubsub_membership.ready(registry) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:keep")
+  |> should.equal(Ok([owner]))
+  pubsub_native.try_local_members(scope, "room:trigger")
+  |> should.equal(Ok([]))
+}
+
 pub fn pubsub_empty_sync_releases_owner_test() -> Nil {
   use <- test_helper.with_isolated_caller(5000)
   let scope = atom.create("test_pubsub_empty_sync")

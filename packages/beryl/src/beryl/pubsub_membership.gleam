@@ -567,7 +567,9 @@ fn handle_process_down(
 fn add_owner(state: State, topic: String, pid: process.Pid) -> State {
   case dict.get(state.owners, pid) {
     Ok(owner) -> {
-      let updated = Owner(..owner, topics: set.insert(owner.topics, topic))
+      // Direct operations require the next intent update to reconcile fully.
+      let updated =
+        Owner(..owner, topics: set.insert(owner.topics, topic), intent: None)
       State(..state, owners: dict.insert(state.owners, pid, updated))
     }
     Error(Nil) -> {
@@ -595,7 +597,7 @@ fn remove_topic(state: State, topic: String, pid: process.Pid) -> State {
             owners: dict.insert(
               state.owners,
               pid,
-              Owner(..owner, topics: topics),
+              Owner(..owner, topics: topics, intent: None),
             ),
           )
         True -> {
