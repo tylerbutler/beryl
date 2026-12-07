@@ -50,7 +50,7 @@ pub fn main() -> Nil {
       )
       |> unitest.run
     }
-    _ -> unitest.main()
+    Ok(_) | Error(Nil) -> unitest.main()
   }
 }
 

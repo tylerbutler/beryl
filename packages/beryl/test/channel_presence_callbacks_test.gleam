@@ -184,7 +184,7 @@ pub fn tracking_and_observing_compose_in_either_builder_order_test() -> Nil {
         entry.session_id |> should.equal("s1")
       }
       presence.Snapshot([entry]) -> entry.session_id |> should.equal("s1")
-      _ -> should.fail()
+      presence.Snapshot([_, _, ..]) | presence.Changed(..) -> should.fail()
     }
     process.receive(trace, 50) |> should.be_error
     disconnect(channels, frames)

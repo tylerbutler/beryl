@@ -136,7 +136,11 @@ fn receive_frame(connection: Connection, kind: FrameKind) -> Int {
   let #(data, bytes) = case kind, request {
     Text, server.SendText(text, bytes) -> #(bit_array.from_string(text), bytes)
     Binary, server.SendBinary(data, bytes) -> #(data, bytes)
-    _, _ -> panic as "Unexpected outbound request"
+    Text, server.SendBinary(..)
+    | Binary, server.SendText(..)
+    | Text, server.Close
+    | Binary, server.Close
+    -> panic as "Unexpected outbound request"
   }
   bit_array.byte_size(data) |> should.equal(128)
   referenced_byte_size(data) |> should.equal(backing_bytes)
