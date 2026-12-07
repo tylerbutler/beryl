@@ -164,8 +164,8 @@ pub fn stop_closes_joined_channels_before_presence_publisher_test() -> Nil {
     "1",
     "{\"username\":\"ada\"}",
   )
-  let _join_reply = showcase_harness.recv(frames)
-  let _roster = showcase_harness.recv(frames)
+  let _join_reply = showcase_harness.receive(frames)
+  let _roster = showcase_harness.receive(frames)
   showcase_harness.presence_is_running(system) |> should.be_true
 
   without_error_logs(fn() { showcase_harness.stop(system) })
