@@ -1,3 +1,4 @@
+import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/json
 import gleam/option.{Some}
@@ -11,12 +12,12 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
-fn payload(raw: String) {
+fn payload(raw: String) -> Dynamic {
   let assert Ok(value) = json.parse(from: raw, using: decode.dynamic)
   value
 }
 
-pub fn presence_state_and_diff_update_online_users_test() {
+pub fn presence_state_and_diff_update_online_users_test() -> Nil {
   let assert Ok(presence.State(initial)) =
     presence.decode_state(payload(
       "{\"user:1\":{\"metas\":[{\"name\":\"Ada\",\"avatar_url\":\"/ada.png\",\"phx_ref\":\"1\"}]}}",
@@ -35,7 +36,7 @@ pub fn presence_state_and_diff_update_online_users_test() {
   ])
 }
 
-pub fn duplicate_join_refs_do_not_duplicate_users_test() {
+pub fn duplicate_join_refs_do_not_duplicate_users_test() -> Nil {
   let assert Ok(event) =
     presence.decode_state(payload(
       "{\"user:1\":{\"metas\":[{\"name\":\"Ada\",\"avatar_url\":\"/ada.png\",\"phx_ref\":\"1\"}]}}",
@@ -54,7 +55,7 @@ pub fn duplicate_join_refs_do_not_duplicate_users_test() {
   ])
 }
 
-pub fn channel_events_map_through_one_lustre_message_branch_test() {
+pub fn channel_events_map_through_one_lustre_message_branch_test() -> Nil {
   let model = lustre_presence_client.initial_model()
   let #(connected, _) =
     lustre_presence_client.update(
