@@ -1009,7 +1009,17 @@ fn guard_socket_owner(router_pid: Pid, socket_pid: Pid) -> Nil {
         })
         |> process.selector_receive_forever
       case exited {
-        SocketOwnerRouterExited -> process.kill(socket_pid)
+        SocketOwnerRouterExited -> {
+          // Let RouterDown sweep presence before killing a blocked callback.
+          let stopped =
+            process.new_selector()
+            |> process.select_specific_monitor(socket_monitor, fn(_) { Nil })
+            |> process.selector_receive(100)
+          case stopped {
+            Ok(Nil) -> Nil
+            Error(Nil) -> process.kill(socket_pid)
+          }
+        }
         SocketOwnerActorExited -> Nil
       }
     })

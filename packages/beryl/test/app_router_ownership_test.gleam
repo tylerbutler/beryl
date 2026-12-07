@@ -53,6 +53,21 @@ fn guardian(
 @external(erlang, "beryl_router_ownership_test_ffi", "with_suspended")
 fn with_suspended(pid: process.Pid, action: fn() -> value) -> value
 
+@external(erlang, "beryl_router_ownership_test_ffi", "router_death")
+fn router_death(
+  router: process.Pid,
+  socket: process.Pid,
+  guardian: process.Pid,
+  cooperative: Bool,
+) -> #(process.ExitReason, process.ExitReason)
+
+@external(erlang, "beryl_router_ownership_test_ffi", "with_presence_sweep")
+fn with_presence_sweep(
+  socket: process.Pid,
+  handle: presence.Presence,
+  action: fn() -> value,
+) -> value
+
 @external(erlang, "beryl_supervisor_test_ffi", "active_child_count")
 fn active_child_count(pid: process.Pid) -> Int
 
@@ -226,10 +241,11 @@ pub fn blocked_update_router_death_test() -> Nil {
   let Started(old_socket, old_sender) = connect(fixture, "same-id")
   socket.notify(old_sender, Block) |> should.equal(Ok(Nil))
   let assert Ok(_closed_gate) = process.receive(fixture.entered, 1000)
-  process.kill(router)
+  let guardian_pid = find_guardian(router, old_socket)
+  // Observe the grace receive while the callback's gate remains closed.
+  router_death(router, old_socket, guardian_pid, False)
+  |> should.equal(#(process.Killed, process.Normal))
   let _new_router = replacement(sockets, router)
-  // Deliberately do not discover a guardian here: this must fail on the old
-  // runtime at actor survival, not at absence of the proposed implementation.
   await_dead(old_socket)
   socket.notify(old_sender, Ping) |> should.be_error
   test_helper.wait_until(fn() { active_child_count(factory) == 0 }, 2000, 5)
@@ -434,6 +450,43 @@ fn await_presence_refs(
   let references = list.sort(references, string.compare)
   test_helper.wait_until(fn() { presence_refs(handle) == references }, 2000, 5)
   presence_refs(handle) |> should.equal(references)
+}
+
+/// RouterDown gets a cooperative turn and invokes the runtime-owned sweep,
+/// rather than relying solely on presence's independent owner-death cleanup.
+pub fn cooperative_router_death_sweeps_presence_test() -> Nil {
+  use <- unitest.tag("serial")
+  let assert Ok(handle) = presence.start(presence.default_config("cooperative"))
+  let assert Ok(presence_pid) = process.subject_owner(presence.subject(handle))
+  process.unlink(presence_pid)
+  use <-
+    with_cleanup(_, fn() {
+      process.kill(presence_pid)
+      await_dead(presence_pid)
+    })
+  let assert Ok(public_ref) =
+    presence.track(handle, "room:a", "user", "cooperative", json.object([]))
+  use fixture <- with_presence_fixture(False, Some(handle))
+  let sockets = fixture.sockets
+  let router = app_test_helper.runtime_pid(sockets)
+  let Started(socket_pid, sender) = connect(fixture, "cooperative")
+  app_test_helper.join(sockets, "cooperative", "room:a", "join", "reply")
+  process.receive(fixture.acknowledged, 1000) |> should.equal(Ok(Nil))
+  test_helper.wait_until(
+    fn() { list.length(presence_refs(handle)) == 2 },
+    2000,
+    5,
+  )
+  presence_refs(handle) |> list.length |> should.equal(2)
+  let guardian_pid = find_guardian(router, socket_pid)
+  with_presence_sweep(socket_pid, handle, fn() {
+    // The helper suspends the socket until the guardian consumes router DOWN,
+    // then resumes immediately. This fixture has no other normal stop source.
+    router_death(router, socket_pid, guardian_pid, True)
+    |> should.equal(#(process.Normal, process.Normal))
+  })
+  socket.notify(sender, Ping) |> should.be_error
+  await_presence_refs(handle, [public_ref])
 }
 
 /// Old runtime-owned refs disappear independently of the blocked callback;
