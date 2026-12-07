@@ -30,11 +30,11 @@ socket_actor(Router, SocketId) ->
 
 %% Regression-only inspection. Layout mismatches, missing actors, process exits
 %% and system-message timeouts are test failures, not empty snapshots.
-%% worker_reports is appended before role: the earlier indices stay fixed.
+%% timer_subject is appended after role at element 25: earlier indices stay fixed.
 runtime_state(Pid) ->
     State = sys:get_state(Pid, 1000),
     true = is_tuple(State)
-        andalso (tuple_size(State) =:= 24 orelse tuple_size(State) =:= 25)
+        andalso tuple_size(State) =:= 26
         andalso element(1, State) =:= state,
     State.
 
@@ -44,7 +44,7 @@ runtime_state(Pid) ->
 socket_subject(Router, SocketId) when is_binary(SocketId) ->
     State = runtime_state(Router),
     {router_role, Actors, Monitors, _StopReply, _StopFinalized} =
-        element(tuple_size(State), State),
+        element(25, State),
     true = is_map(Actors) andalso is_map(Monitors),
     {socket_actor_ref, Subject, Pid, ActorMonitor, AdmissionMonitor,
      _Admission, Close, _Queue, _Topics, _ConnectedAt} = maps:get(SocketId, Actors),

@@ -5,6 +5,7 @@
 //// cannot distinguish those cases by exit reason alone, so this wrapper tracks
 //// intentional stops and translates only exhaustion into an abnormal exit.
 
+import beryl/internal
 import beryl/overload
 import beryl/work_queue
 import gleam/erlang/process
@@ -55,6 +56,7 @@ type StopProgress {
 type State {
   State(
     self_subject: process.Subject(Message),
+    timer_subject: process.Subject(Message),
     parent: process.Pid,
     supervisor: process.Pid,
     stop_state: StopState,
@@ -78,6 +80,14 @@ pub fn start(
   let parent = process.self()
 
   actor.new_with_initialiser(5000, fn(subject) {
+    use #(timer_subject, _) <- result.try(
+      internal.pin_subject(subject)
+      |> result.map_error(fn(error) {
+        case error {
+          Nil -> "App owner timer unavailable"
+        }
+      }),
+    )
     process.trap_exits(True)
     case start_supervisor() {
       Error(error) -> Error(start_error_message(error))
@@ -88,7 +98,7 @@ pub fn start(
             process.send(subject, WorkAvailable)
           })
         work_queue.name(inbox, name)
-        let _timer = process.send_after(subject, 100, RecoverWork)
+        let _timer = process.send_after(timer_subject, 100, RecoverWork)
         let runtime_stopped = process.new_subject()
         let selector =
           process.new_selector()
@@ -99,6 +109,7 @@ pub fn start(
 
         actor.initialised(State(
           self_subject: subject,
+          timer_subject: timer_subject,
           parent: parent,
           supervisor: started.pid,
           stop_state: Running,
@@ -183,7 +194,7 @@ fn handle_message(
     StopRuntime(started, finished) ->
       handle_stop_request(state, started, finished)
     RecoverWork -> {
-      let _timer = process.send_after(state.self_subject, 100, RecoverWork)
+      let _timer = process.send_after(state.timer_subject, 100, RecoverWork)
       handle_message(state, WorkAvailable)
     }
     RuntimeStopped(completion) ->
