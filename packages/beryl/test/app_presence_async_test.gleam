@@ -274,7 +274,8 @@ pub fn resumed_work_allows_worker_monitor_test() -> Nil {
             _ -> Nil
           }
         }
-        _ -> process.send(frames, frame)
+        codec.Join | codec.Leave | codec.Heartbeat | codec.Event(_) ->
+          process.send(frames, frame)
       }
       Ok(Nil)
     },
