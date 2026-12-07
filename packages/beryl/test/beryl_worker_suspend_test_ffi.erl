@@ -36,18 +36,9 @@ arm(Guard, Tag, Alias) ->
     Worker = self(),
     Monitor = erlang:monitor(process, Guard),
     try
-        %% gleam_erlang sends {SubjectTag, Message}; this unnamed actor owns
-        %% the reference-tagged subject. Only this private worker receives
-        %% worker_recovery_tick. Consume exactly its initial one-shot wake,
-        %% forcing delivery before suspend without letting the actor handle it.
-        %% No further recovery timer is scheduled until a tick is handled.
-        receive
-            {SubjectTag, worker_recovery_tick} when is_reference(SubjectTag) -> ok;
-            {'DOWN', Monitor, process, Guard, Reason} ->
-                error({suspension_guard_unavailable, Reason})
-        after 1000 ->
-            error(worker_recovery_tick_timeout)
-        end,
+        %% Idle workers have no recovery timer. The guard sends suspend before
+        %% armed, so per-sender ordering places suspend in this mailbox before
+        %% we return and the worker queues its own halt after the callback.
         Guard ! {Tag, arm, Worker},
         receive
             {Tag, armed} -> {Worker, {Worker, Alias}};

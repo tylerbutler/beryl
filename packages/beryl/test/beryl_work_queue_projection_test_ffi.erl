@@ -15,9 +15,13 @@ run() ->
         scalar_contract(),
         lease_lifecycle(),
         cleanup_age(),
+        selective_lifecycle(),
+        skipped_timeout_cancels(),
         timeout_cancels(),
         producer_failures(),
         concurrent_snapshots(),
+        independent_rejections(),
+        rejection_telemetry(),
         projection_payload_independence(),
         delayed_publication()
     end),
@@ -98,13 +102,19 @@ lease_lifecycle() ->
 
 cleanup_age() ->
     Queue = new(4),
-    {ok, Id} = ?Q:publish_with_cleanup(Queue, key, <<"request">>, <<"cleanup">>),
+    RequestMessage = <<"request">>,
+    CleanupMessage = <<"cleanup">>,
+    %% Literal binary backing allocation differs between supported OTP versions.
+    CleanupBytes = binary:referenced_byte_size(CleanupMessage),
+    TotalBytes = CleanupBytes + binary:referenced_byte_size(RequestMessage),
+    {ok, Id} = ?Q:publish_with_cleanup(Queue, key, RequestMessage, CleanupMessage),
     check(Queue),
     {ok, {Id, <<"request">>}} = ?Q:take(Queue),
     nil = ?Q:release(Queue, Id),
     check(Queue),
     none = oldest(Queue),
-    {ok, {occupancy, worker_queue, 1, 7, 4, 1048576, 2, 14, 0, 0, 0}} =
+    {ok, {occupancy, worker_queue, 1, CleanupBytes, 4, 1048576,
+          2, TotalBytes, 0, 0, 0}} =
         ?Q:snapshot(Queue),
     Before = erlang:monotonic_time(millisecond),
     tick(Before),
@@ -115,6 +125,71 @@ cleanup_age() ->
     check(Queue),
     nil = ?Q:release(Queue, Cleanup),
     check(Queue).
+
+%% Timestamp metadata follows leases, not either segment of the selective FIFO.
+selective_lifecycle() ->
+    Queue = new(16),
+    {ok, First} = ?Q:publish(Queue, first, 1),
+    {ok, Second} = ?Q:publish(Queue, second, 2),
+    {ok, Third} = ?Q:publish(Queue, third, 3),
+    {ok, {Second, second}} =
+        ?Q:take_matching_for(Queue, stable, fun(M) -> M =:= second end),
+    check(Queue),
+    nil = ?Q:release(Queue, Second),
+    check(Queue),
+    %% Append reserved work and activate a cleanup behind a cached prefix.
+    {ok, Held} = ?Q:retain(Queue, nil),
+    {ok, Held} = ?Q:publish_reserved(Queue, Held, reserved),
+    {ok, Request} = ?Q:publish_with_cleanup(Queue, key, request, cleanup),
+    Eligible = fun(M) -> M =:= request orelse M =:= cleanup end,
+    {ok, {Request, request}} =
+        ?Q:take_matching_for(Queue, request, Eligible),
+    nil = ?Q:release(Queue, Request),
+    check(Queue),
+    {ok, nil} = ?Q:activate_cleanup(Queue, key),
+    check(Queue),
+    {ok, {Cleanup, cleanup}} =
+        ?Q:take_matching_for(Queue, request, Eligible),
+    nil = ?Q:release(Queue, Cleanup),
+    check(Queue),
+    %% A pending release normalizes both segments and removes its timestamp.
+    nil = ?Q:release(Queue, First),
+    check(Queue),
+    {ok, {Held, reserved}} =
+        ?Q:take_matching(Queue, fun(M) -> M =:= reserved end),
+    check(Queue),
+    nil = ?Q:release(Queue, Held),
+    {ok, {Third, third}} = ?Q:take(Queue),
+    nil = ?Q:release(Queue, Third),
+    check(Queue),
+    none = oldest(Queue),
+    %% Releasing dormant cleanup removes its reverse index without adding age.
+    {ok, Again} = ?Q:publish_with_cleanup(Queue, key, again, cleanup),
+    {ok, {Again, again}} = ?Q:take(Queue),
+    nil = ?Q:release(Queue, Again),
+    [{state, #{cleanups := #{key := Dormant}}}] = ets:lookup(element(1, Queue), state),
+    nil = ?Q:release(Queue, Dormant),
+    [{state, #{cleanup_keys := Keys, cleanups := Cleanups}}] =
+        ets:lookup(element(1, Queue), state),
+    0 = map_size(Keys),
+    0 = map_size(Cleanups),
+    check(Queue).
+
+skipped_timeout_cancels() ->
+    %% Wake runs synchronously after publication. As owner, move the request
+    %% into the skipped segment before bounded_call reaches its zero timeout.
+    Queue = ?Q:new(4, 1048576, worker_queue, false, fun() ->
+        {error, nil} = ?Q:take_matching_for(get(timeout_queue), stable, fun(_) -> false end),
+        nil
+    end),
+    put(timeout_queue, Queue),
+    try
+        {error, request_timed_out} =
+            ?Q:call(Queue, 0, fun(Reply) -> {request, Reply} end),
+        check(Queue),
+        none = oldest(Queue),
+        {error, empty} = ?Q:take(Queue)
+    after erase(timeout_queue) end.
 
 timeout_cancels() ->
     Queue = new(2),
@@ -208,6 +283,67 @@ concurrent_snapshots() ->
         none = oldest(Queue)
     after lists:foreach(fun({Pid, Monitor}) -> stop(Pid, Monitor) end, Producers) end.
 
+independent_rejections() ->
+    Queue = new(1),
+    {ok, Id} = ?Q:publish(Queue, payload(large), 1),
+    [{state, Before}] = ets:lookup(element(1, Queue), state),
+    false = maps:is_key(rejected, Before),
+    Producers = [spawn_monitor(fun() ->
+        lists:foreach(fun(_) ->
+            {error, {overloaded, worker_queue}} = ?Q:publish(Queue, ignored, 1)
+        end, lists:seq(1, 50))
+    end) || _ <- lists:seq(1, 4)],
+    try
+        lists:foreach(fun({Pid, Monitor}) ->
+            receive {'DOWN', Monitor, process, Pid, normal} -> ok
+            after 5000 -> error(rejection_timeout) end
+        end, Producers),
+        [{state, Before}] = ets:lookup(element(1, Queue), state),
+        {ok, {occupancy, worker_queue, 1, 1, 1, 1048576, 1, 1, 200, 0, _}} =
+            ?Q:snapshot(Queue),
+        check(Queue),
+        nil = ?Q:release(Queue, Id),
+        check(Queue)
+    after lists:foreach(fun({Pid, Monitor}) -> stop(Pid, Monitor) end, Producers) end.
+
+rejection_telemetry() ->
+    Parent = self(),
+    Tag = make_ref(),
+    Queue = ?Q:new(1, 32, worker_queue, true, fun() -> nil end),
+    ok = telemetry:attach(Tag, [beryl, queue, occupancy],
+        fun(_, Measurements, Metadata, _) ->
+            case self() =:= Parent of
+                true ->
+                    Parent ! {Tag, maps:get(rejected, Measurements),
+                              maps:get(outcome, Metadata)};
+                false -> ok
+            end
+        end, nil),
+    try
+        {ok, Id} = ?Q:publish(Queue, payload(large), 1),
+        rejection_event(Tag, 0, changed),
+        [{state, Before}] = ets:lookup(element(1, Queue), state),
+        {error, {item_too_large, worker_queue}} = ?Q:publish(Queue, ignored, 33),
+        rejection_event(Tag, 1, rejected),
+        {error, {overloaded, worker_queue}} = ?Q:retain(Queue, nil),
+        rejection_event(Tag, 2, rejected),
+        [{state, Before}] = ets:lookup(element(1, Queue), state),
+        check(Queue),
+        nil = ?Q:close(Queue),
+        rejection_event(Tag, 2, changed),
+        {error, closed} = ?Q:publish(Queue, ignored, 33),
+        rejection_event(Tag, 3, rejected),
+        nil = ?Q:release(Queue, Id),
+        rejection_event(Tag, 3, changed),
+        check(Queue)
+    after
+        ok = telemetry:detach(Tag)
+    end.
+
+rejection_event(Tag, Count, Outcome) ->
+    receive {Tag, Count, Outcome} -> ok
+    after 0 -> error({missing_rejection_telemetry, Count, Outcome}) end.
+
 %% Pause a real publication after its candidate (including timestamp metadata) is
 %% computed. A later timestamp commits first, forcing the old producer to retry.
 delayed_publication() ->
@@ -254,9 +390,11 @@ check(Queue) ->
     {ok, {occupancy, worker_queue, Items, Bytes, _, _, High, HighBytes,
           Rejected, Cancelled, Age}} = ?Q:snapshot(Queue),
     After = erlang:monotonic_time(millisecond),
-    [Items, Bytes, High, HighBytes, Rejected, Cancelled] =
+    [{rejected, Rejected}] = ets:lookup(element(1, Queue), rejected),
+    false = maps:is_key(rejected, State),
+    [Items, Bytes, High, HighBytes, Cancelled] =
         [maps:get(Key, State) || Key <-
-            [items, bytes, high_items, high_bytes, rejected, cancelled]],
+            [items, bytes, high_items, high_bytes, cancelled]],
     case ExpectedAt of
         none -> 0 = Age;
         _ ->

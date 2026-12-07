@@ -700,14 +700,14 @@ pub fn start_named(
     // actor's selector.
     let acknowledgement_subject = process.new_subject()
     let inbox =
-      work_queue.new(
+      work_queue.new_with_recovery(
         config.router_queue_limits,
         overload.RouterQueue,
         config.telemetry,
-        fn() { process.send(subject, WorkAvailable) },
+        fn() { process.send(timer_subject, WorkAvailable) },
+        fn() { schedule_work_recovery(timer_subject) },
       )
     work_queue.name(inbox, name)
-    schedule_work_recovery(timer_subject)
     let base =
       State(
         sockets: dict.new(),
@@ -896,13 +896,13 @@ fn start_socket_actor(
     let acknowledgement_subject = process.new_subject()
     let worker_reports = process.new_subject()
     let inbox =
-      work_queue.new(
+      work_queue.new_with_recovery(
         config.socket_queue_limits,
         overload.SocketQueue,
         config.telemetry,
         fn() { process.send(subject, WorkAvailable) },
+        fn() { schedule_work_recovery(subject) },
       )
-    schedule_work_recovery(subject)
     // Start topic workers under a factory supervisor that links to this
     // actor. A worker crash does not stop the socket, but all workers stop
     // with the socket.
@@ -1051,9 +1051,8 @@ fn schedule_boot_check(subject: Subject(Message(message))) -> Nil {
   Nil
 }
 
-fn schedule_work_recovery(subject: Subject(Message(message))) -> Nil {
-  let _timer = process.send_after(subject, 100, WorkRecoveryTick)
-  Nil
+fn schedule_work_recovery(subject: Subject(Message(message))) -> process.Timer {
+  process.send_after(subject, 100, WorkRecoveryTick)
 }
 
 fn handle_available_work(
@@ -1144,16 +1143,21 @@ fn handle_queued_work(
 fn handle_suspended_work(
   state: State(model, message),
 ) -> actor.Next(State(model, message), Message(message)) {
+  let waiting_workers =
+    state.suspended
+    |> dict.to_list
+    |> list.filter_map(fn(entry) {
+      case entry.1.waiting {
+        WorkerWait(worker:, ..) -> Ok(#(entry.0, worker.pid))
+        PresenceWait(..) -> Error(Nil)
+      }
+    })
   let next =
-    work_queue.take_matching(state.inbox, fn(message) {
+    work_queue.take_matching_for(state.inbox, waiting_workers, fn(message) {
       case message {
         Broadcast(..) | LocalBroadcast(..) -> True
         WorkerReport(socket_id, _, pid, _, _) ->
-          case dict.get(state.suspended, socket_id) {
-            Ok(Suspension(waiting: WorkerWait(worker: worker, ..), ..)) ->
-              pid == worker.pid
-            Ok(Suspension(waiting: PresenceWait(..), ..)) | Error(Nil) -> False
-          }
+          list.contains(waiting_workers, #(socket_id, pid))
         AdmitSocket(..)
         | SocketDisconnected(..)
         | RouteDecoded(..)
@@ -1206,8 +1210,7 @@ fn handle_message(
   case message {
     WorkAvailable -> handle_available_work(state)
     WorkRecoveryTick -> {
-      schedule_work_recovery(state.timer_subject)
-      work_queue.recover(state.inbox)
+      work_queue.recover_active(state.inbox)
       consume_work_available(state.self_subject)
       handle_available_work(state)
     }
@@ -7860,10 +7863,13 @@ fn start_worker(
 ) -> actor.StartResult(WorkerStarted) {
   actor.new_with_initialiser(worker_join_timeout_ms, fn(subject) {
     let input =
-      work_queue.new(limits, overload.WorkerQueue, telemetry, fn() {
-        process.send(subject, WorkerAvailable)
-      })
-    schedule_worker_recovery(subject)
+      work_queue.new_with_recovery(
+        limits,
+        overload.WorkerQueue,
+        telemetry,
+        fn() { process.send(subject, WorkerAvailable) },
+        fn() { schedule_worker_recovery(subject) },
+      )
     let events = process.new_subject()
     let context =
       socket.WorkerContext(
@@ -8009,7 +8015,7 @@ fn handle_worker_msg(
         | WorkerAwaitingPresence(_, link, _)
         | WorkerInitialized(_, link, _)
         | WorkerRunning(_, link)
-        | WorkerClosing(_, link) -> schedule_worker_recovery(link.subject)
+        | WorkerClosing(_, link) -> work_queue.recover_active(link.input)
         WorkerRefusing -> Nil
       }
     }
@@ -8028,9 +8034,8 @@ fn handle_worker_msg(
   }
 }
 
-fn schedule_worker_recovery(subject: Subject(WorkerMessage)) -> Nil {
-  let _timer = process.send_after(subject, 100, WorkerRecoveryTick)
-  Nil
+fn schedule_worker_recovery(subject: Subject(WorkerMessage)) -> process.Timer {
+  process.send_after(subject, 100, WorkerRecoveryTick)
 }
 
 /// Serve one message; `Error(Nil)` once the worker has stopped.
