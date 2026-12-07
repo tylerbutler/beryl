@@ -7951,6 +7951,7 @@ fn start_worker(
       socket.WorkerAccepted(reply:, effects:, worker:) ->
         case worker.on_presence, has_presence {
           Some(_), False -> {
+            work_queue.close(input)
             process.send(subject, WorkerHalt)
             #(
               WorkerRefusing,
