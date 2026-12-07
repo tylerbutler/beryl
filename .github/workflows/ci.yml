@@ -485,7 +485,7 @@ jobs:
           setsid bash -c '
             cd examples/load_test
             exec env PORT="$1" gleam run -m "$2"
-          ' _ "$PORT" "load_test_${{ matrix.transport }}" >"$SERVER_LOG" 2>&1 &
+          ' _ "$PORT" "load_test/${{ matrix.transport }}_server" >"$SERVER_LOG" 2>&1 &
           server_pid=$!
           cleanup() {
             if ! kill -0 -- "-$server_pid" 2>/dev/null; then

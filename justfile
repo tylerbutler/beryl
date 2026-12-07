@@ -226,10 +226,10 @@ examples-cursors-docker tag="beryl-cursors":
 
 # Run the headless benchmark target with Ewe or Mist.
 load-server-ewe:
-    cd examples/load_test && gleam run -m load_test_ewe
+    cd examples/load_test && gleam run -m load_test/ewe_server
 
 load-server-mist:
-    cd examples/load_test && gleam run -m load_test_mist
+    cd examples/load_test && gleam run -m load_test/mist_server
 
 # Build the benchmark image from the repository root. Select SERVER=ewe|mist.
 load-server-docker server="ewe" tag="beryl-load-test":
