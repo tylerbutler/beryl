@@ -401,6 +401,146 @@ pub fn referenced_leave_ack_precedes_close_and_terminal_test() -> Nil {
   Nil
 }
 
+pub fn leave_during_authorization_echoes_instance_and_invalidates_join_test() -> Nil {
+  let #(state, _, operation) = request_join(initial(), "room:a", "j1")
+  assert_pending_leave(state)
+  let assert #(state, [_, _]) =
+    apply(
+      state,
+      protocol.Receive(protocol.Leave("room:a", Some("j1"), Some("leave"))),
+      0,
+    )
+  protocol.pending_join(state, "room:a") |> should.be_error
+  let assert #(_, []) =
+    apply(
+      state,
+      protocol.AcceptJoin(
+        operation,
+        json.null(),
+        protocol.InvalidateImmediately,
+      ),
+      0,
+    )
+  Nil
+}
+
+pub fn leave_during_admission_echoes_instance_and_invalidates_admission_test() -> Nil {
+  let #(state, _, operation) = request_join(initial(), "room:a", "j1")
+  let assert #(state, [protocol.AdmitJoin(_, admission, _)]) =
+    apply(
+      state,
+      protocol.AcceptJoin(
+        operation,
+        json.null(),
+        protocol.InvalidateImmediately,
+      ),
+      0,
+    )
+  assert_pending_leave(state)
+  let assert #(state, [_, _]) =
+    apply(
+      state,
+      protocol.Receive(protocol.Leave("room:a", Some("j1"), Some("leave"))),
+      0,
+    )
+  let assert #(_, []) =
+    apply(state, protocol.AdmissionFinished(admission, True), 0)
+  Nil
+}
+
+fn assert_pending_leave(state: protocol.State) -> Nil {
+  let assert #(unchanged, []) =
+    apply(
+      state,
+      protocol.Receive(protocol.Leave("room:a", Some("old"), Some("leave"))),
+      0,
+    )
+  unchanged |> should.equal(state)
+  list.each([Some("j1"), None], fn(join_reference) {
+    let #(next, actions) =
+      apply(
+        state,
+        protocol.Receive(protocol.Leave("room:a", join_reference, Some("leave"))),
+        0,
+      )
+    let assert [
+      protocol.Send(protocol.ReplyMessage(
+        Some("j1"),
+        Some("leave"),
+        "room:a",
+        protocol.StatusOk,
+        acknowledgment,
+      )),
+      protocol.Send(protocol.ReplyMessage(
+        Some("j1"),
+        Some("join"),
+        "room:a",
+        protocol.StatusError,
+        rejection,
+      )),
+    ] = actions
+    json.to_string(acknowledgment) |> should.equal("{}")
+    json.to_string(rejection)
+    |> should.equal("{\"reason\":\"join not acknowledged\"}")
+    protocol.pending_count(next) |> should.equal(0)
+  })
+}
+
+pub fn leave_during_cleanup_echoes_instance_and_preserves_barrier_test() -> Nil {
+  list.each(
+    [protocol.InvalidateImmediately, protocol.DrainBeforeCleanup],
+    fn(mode) {
+      let #(state, channel) = join(initial(), "room:a", "j1", mode)
+      let assert #(state, [protocol.CloseChannel(_, cleanup, _, _)]) =
+        apply(state, protocol.BeginClose(channel, protocol.Normal), 0)
+      let assert #(unchanged, []) =
+        apply(
+          state,
+          protocol.Receive(protocol.Leave("room:a", Some("old"), Some("leave"))),
+          0,
+        )
+      unchanged |> should.equal(state)
+      list.each([Some("j1"), None], fn(join_reference) {
+        let assert #(
+          next,
+          [
+            protocol.Send(protocol.ReplyMessage(
+              Some("j1"),
+              Some("leave"),
+              "room:a",
+              protocol.StatusOk,
+              acknowledgment,
+            )),
+          ],
+        ) =
+          apply(
+            state,
+            protocol.Receive(protocol.Leave(
+              "room:a",
+              join_reference,
+              Some("leave"),
+            )),
+            0,
+          )
+        json.to_string(acknowledgment) |> should.equal("{}")
+        next |> should.equal(state)
+        protocol.pending_cleanup(next, "room:a") |> should.equal(Ok(cleanup))
+        let assert #(
+          _,
+          [
+            protocol.Send(protocol.TerminalMessage(
+              Some("j1"),
+              "room:a",
+              protocol.Normal,
+            )),
+          ],
+        ) = apply(next, protocol.CleanupFinished(cleanup), 0)
+        Nil
+      })
+    },
+  )
+}
+
 pub fn old_leave_cannot_cancel_a_pending_replacement_test() -> Nil {
   list.each([False, True], fn(awaiting_admission) {
     let #(state, _) =
