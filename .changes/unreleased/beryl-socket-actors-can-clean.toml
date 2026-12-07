@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Socket actors can clean up after a router crash.
+
+Socket actors now have up to 100 milliseconds to finish cooperative presence
+cleanup when their router exits. Blocked actors are still forcibly terminated
+after that grace period without stopping the enclosing application.
+'''

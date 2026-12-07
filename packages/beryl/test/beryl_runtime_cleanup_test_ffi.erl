@@ -1,7 +1,83 @@
 -module(beryl_runtime_cleanup_test_ffi).
 -export([reductions/1, target_present/2, router_queue/1, with_root/2,
          with_full_router/2, down_pending/2, metadata/0, assert_monitor_index/2,
-         measure_callback/1, owned_table_snapshot/0]).
+         measure_callback/1, owned_table_snapshot/0, router_subject/1,
+         assert_stop_phase/3, with_suspended_actors/2]).
+
+%% Return the stored Subject, not a fabricated subject with a fresh tag.
+%% State has 25 fields: self_subject is element 8, role is element 25.
+-spec router_subject(pid()) ->
+    {subject, pid(), reference()} | {named_subject, atom()}.
+router_subject(Router) ->
+    State = router_state(Router),
+    Subject = element(8, State),
+    case Subject of
+        {subject, Router, Tag} when is_reference(Tag) -> ok;
+        {named_subject, Name} when is_atom(Name) ->
+            Router = whereis(Name)
+    end,
+    Subject.
+
+%% Option(Set(Pid)) is {some, {set, Map}} or none. gleam/set's Erlang
+%% token is [], and gleam/dict uses native maps. Compare the whole set,
+%% including tokens, so missing and unexpected PIDs both fail the test.
+-spec assert_stop_phase(pid(), [pid()], boolean()) -> nil.
+assert_stop_phase(Router, ExpectedOutstandingPids, PhaseTwoStarted) ->
+    State = router_state(Router),
+    {router_role, _Actors, _Monitors, _StopReply, Outstanding} =
+        element(25, State),
+    lists:foreach(fun(Pid) -> true = is_pid(Pid) end, ExpectedOutstandingPids),
+    ExpectedSet = {set, maps:from_list([{Pid, []} || Pid <- ExpectedOutstandingPids])},
+    case PhaseTwoStarted of
+        false ->
+            {some, ActualSet} = Outstanding,
+            case ActualSet =:= ExpectedSet of
+                true -> nil;
+                false -> error({stop_outstanding_mismatch, ExpectedSet, ActualSet})
+            end;
+        true ->
+            true = ExpectedSet =:= {set, #{}},
+            none = Outstanding,
+            nil
+    end.
+
+router_state(Router) ->
+    State = sys:get_state(Router, 1000),
+    true = is_tuple(State) andalso tuple_size(State) =:= 26
+        andalso element(1, State) =:= state,
+    {router_role, _Actors, _Monitors, _StopReply, _StopOutstanding} =
+        element(25, State),
+    State.
+
+%% Own only successful suspensions. Nested after blocks unwind earlier
+%% actors even if a later suspension, the action, or a resume fails.
+%% Actors must be live, local OTP actors and not already sys:suspended.
+-spec with_suspended_actors([pid()], fun(() -> T)) -> T.
+with_suspended_actors([], Action) ->
+    Action();
+with_suspended_actors([Pid | Rest], Action) ->
+    ok = sys:suspend(Pid, 1000),
+    try with_suspended_actors(Rest, Action)
+    after
+        resume_live_actor(Pid)
+    end.
+
+resume_live_actor(Pid) ->
+    case is_process_alive(Pid) of
+        false -> ok;
+        true ->
+            try sys:resume(Pid, 1000)
+            catch
+                exit:{Reason, {sys, resume, [Pid, 1000]}}:Stack
+                        when Reason =:= noproc; Reason =:= killed ->
+                    %% Killing a suspended actor is deliberate fault injection.
+                    %% Handle only its death race, never a timeout or other exit.
+                    case is_process_alive(Pid) of
+                        false -> ok;
+                        true -> erlang:raise(exit, {Reason, {sys, resume, [Pid, 1000]}}, Stack)
+                    end
+            end
+    end.
 
 %% Preserve the callback's exact Gleam value; failures remain test failures.
 -spec measure_callback(fun(() -> T)) -> {T, non_neg_integer()}.
@@ -33,7 +109,7 @@ assert_monitor_index(Router, ExpectedActors) ->
     State = sys:get_state(Router, 1000),
     true = is_tuple(State) andalso tuple_size(State) =:= 26
         andalso element(1, State) =:= state,
-    {router_role, Actors, Monitors, _StopReply, _StopFinalized} = element(25, State),
+    {router_role, Actors, Monitors, _StopReply, _StopOutstanding} = element(25, State),
     true = is_map(Actors) andalso is_map(Monitors),
     Expected = maps:from_list(ExpectedActors),
     true = map_size(Expected) =:= length(ExpectedActors),

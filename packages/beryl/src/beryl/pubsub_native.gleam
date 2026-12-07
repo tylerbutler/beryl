@@ -8,7 +8,7 @@
 import beryl/error
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
-import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/process.{type Pid}
 
 /// An error returned by a protected Erlang `pg` operation.
 pub type PgError =
@@ -91,10 +91,6 @@ pub fn try_local_members(
   scope: atom.Atom,
   topic: String,
 ) -> Result(List(Pid), PgError)
-
-/// Build a typed subject for a known process and message tag.
-@external(erlang, "gleam@erlang@process", "unsafely_create_subject")
-pub fn subject_for_pid(pid: Pid, tag: atom.Atom) -> Subject(message)
 
 /// Check whether a PID belongs to the local BEAM node.
 @external(erlang, "beryl_pubsub_ffi", "is_local_pid")
