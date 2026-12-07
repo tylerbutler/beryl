@@ -92,6 +92,7 @@
 import beryl/app_supervisor
 import beryl/atomic_token
 import beryl/connection_limit
+import beryl/endpoint
 import beryl/internal
 import beryl/log
 import beryl/overload
@@ -1529,7 +1530,7 @@ fn stop_runtime(
   subject: Subject(runtime.Message(message)),
   finished: Subject(app_supervisor.StopCompletion),
 ) -> Result(process.Monitor, Nil) {
-  case internal.pin_subject(subject) {
+  case endpoint.capture(subject) {
     Error(Nil) -> Error(Nil)
     Ok(#(subject, pid)) -> {
       let monitor = process.monitor(pid)

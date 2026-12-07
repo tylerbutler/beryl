@@ -5,7 +5,7 @@
 //// cannot distinguish those cases by exit reason alone, so this wrapper tracks
 //// intentional stops and translates only exhaustion into an abnormal exit.
 
-import beryl/internal
+import beryl/endpoint
 import beryl/overload
 import beryl/work_queue
 import gleam/erlang/atom
@@ -80,7 +80,9 @@ pub fn start(
 ) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
   let parent = process.self()
 
-  actor.new_with_initialiser(5000, fn(subject) {
+  actor.new_with_initialiser(5000, fn(named_subject) {
+    let subject = endpoint.publish(name)
+    let timer_subject = subject
     use limits <- result.try(
       overload.limits(items: 1, bytes: 256)
       |> result.map_error(fn(error) {
@@ -89,14 +91,6 @@ pub fn start(
             "App owner queue item limit must be positive"
           overload.InvalidByteLimit ->
             "App owner queue byte limit must be positive"
-        }
-      }),
-    )
-    use #(timer_subject, _) <- result.try(
-      internal.pin_subject(subject)
-      |> result.map_error(fn(error) {
-        case error {
-          Nil -> "App owner timer unavailable"
         }
       }),
     )
@@ -113,6 +107,7 @@ pub fn start(
         let runtime_stopped = process.new_subject()
         let selector =
           process.new_selector()
+          |> process.select(named_subject)
           |> process.select(subject)
           |> process.select_map(runtime_stopped, RuntimeStopped)
           |> process.select_monitors(RuntimeDown)
