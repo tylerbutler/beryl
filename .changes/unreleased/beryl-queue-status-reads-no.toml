@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Performance"
+body = '''
+#### Queue status reads no longer copy pending payloads.
+
+Queue status checks and occupancy snapshots read compact fields from ETS
+instead of copying queued payload structures into the caller. Occupancy counts,
+byte charges, and the age of the oldest outstanding work retain their existing
+meaning.
+'''
