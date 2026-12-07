@@ -712,6 +712,7 @@ pub fn warn_if_unprotected(config: Config) -> Nil {
     && config.message_rate <= 0
     && config.join_rate <= 0
     && config.channel_rate <= 0
+    && !list.any(config.topic_rates, fn(entry) { option.is_some(entry.1) })
   use <- bool.guard(when: !unprotected, return: Nil)
   internal.configured_logger("beryl", internal_logging_config(config.logging))
   |> log.warn("No abuse controls configured", [
