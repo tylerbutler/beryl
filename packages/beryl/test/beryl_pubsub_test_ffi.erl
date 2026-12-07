@@ -10,6 +10,8 @@
          owner_down_prunes_pending_leaves/1,
          pending_leaves_survive_empty_sync/1,
          pending_fixture_caller_exit_cleans_up/1,
+         membership_burst_coalesces/1, membership_reconciliation_wakes_again/1,
+         membership_nonowner_unchanged/1, membership_dead_table_unavailable/1,
          subject_owner_rejection/1, local_subject_owners/0,
          registry_subject/1, ready_request/1, ready_after_registry_exit/2,
          with_exact_call_state/1, with_unpublished_endpoint/3,
@@ -96,6 +98,183 @@ expired_registry(Scope) ->
             false -> ok
         end
     end.
+
+%% Invoke from Gleam's with_isolated_caller with a distinct scope per test.
+%% Only new_intent constructs Intent; these matches assert its actual runtime
+%% layout. rasa 2.1.0 ships {table, Ref}/{atomic, Ref} Erlang representations.
+%% Keep table/atomic operations on rasa's public compiled Gleam API.
+with_intent_fixture(Scope, Action) ->
+    with_pending_fixture(Scope, fun(Registry, RegistryPid, FakePg) ->
+        Intent = 'beryl@pubsub_membership':new_intent(),
+        {intent, Table, Producer, _Notify} = Intent,
+        Producer = self(),
+        try Action(Registry, RegistryPid, FakePg, Intent)
+        after {ok, nil} = 'rasa@table':drop(Table)
+        end
+    end).
+
+set_fixture_membership(Registry, Intent, Topic, Joined) ->
+    {ok, nil} = 'beryl@pubsub_membership':set_membership(
+        Registry, Intent, Topic, Joined).
+
+queued_intent_wakes(Registry, Owner, Intent) ->
+    {subject, Pid, Tag} = registry_subject(Registry),
+    {messages, Messages} = process_info(Pid, messages),
+    [Message || Message = {MessageTag, {sync_owner, P, I}} <- Messages,
+        MessageTag =:= Tag, P =:= Owner, I =:= Intent].
+
+assert_intent_wakes(Registry, Owner, Intent, Count) ->
+    Count = length(queued_intent_wakes(Registry, Owner, Intent)),
+    ok.
+
+assert_fixture_topics(Pid, Owner, Expected) ->
+    {Owners, _Pending} = fixture_memberships(sys:get_state(Pid, 1000)),
+    Actual = case 'gleam@dict':get(Owners, Owner) of
+        {error, nil} -> [];
+        {ok, {owner, Owner, _Monitor, Topics}} -> 'gleam@set':to_list(Topics)
+    end,
+    Sorted = lists:sort(Expected),
+    Sorted = lists:sort(Actual),
+    ok.
+
+membership_burst_coalesces(Scope) ->
+    with_intent_fixture(Scope, fun(Registry, Pid, _Pg, Intent) ->
+        {intent, Table, Owner, Notify} = Intent,
+        true = erlang:suspend_process(Pid),
+        try
+            lists:foreach(fun(_) ->
+                set_fixture_membership(Registry, Intent, <<"churn">>, true),
+                set_fixture_membership(Registry, Intent, <<"churn">>, false)
+            end, lists:seq(1, 100)),
+            set_fixture_membership(Registry, Intent, <<"final">>, true),
+            assert_intent_wakes(Registry, Owner, Intent, 1),
+            1 = 'rasa@atomic':get(Notify),
+            {ok, [{<<"final">>, nil}]} = 'rasa@table':to_list(Table)
+        after erlang:resume_process(Pid)
+        end,
+        assert_fixture_topics(Pid, Owner, [<<"final">>]),
+        0 = 'rasa@atomic':get(Notify),
+        assert_intent_wakes(Registry, Owner, Intent, 0),
+        nil
+    end).
+
+membership_reconciliation_wakes_again(Scope) ->
+    with_intent_fixture(Scope, fun(Registry, Pid, Pg, Intent) ->
+        {intent, Table, Owner, Notify} = Intent,
+        Token = make_ref(),
+        configure_fixture_pg(Pg, {hold_join, self(), Token}),
+        set_fixture_membership(Registry, Intent, <<"before">>, true),
+        %% A join call proves traversal has finished and the actor is still
+        %% reconciling its first snapshot. No scheduling guess or sleep.
+        receive {Token, Pg, join_blocked} -> ok
+        after 1000 -> error(join_did_not_reach_pg)
+        end,
+        try
+            0 = 'rasa@atomic':get(Notify),
+            set_fixture_membership(Registry, Intent, <<"before">>, false),
+            set_fixture_membership(Registry, Intent, <<"after">>, true),
+            assert_intent_wakes(Registry, Owner, Intent, 1),
+            1 = 'rasa@atomic':get(Notify),
+            {ok, [{<<"after">>, nil}]} = 'rasa@table':to_list(Table)
+        after Pg ! {Token, finish_join}
+        end,
+        %% The snapshot is sent by the producer behind its second SyncOwner.
+        assert_fixture_topics(Pid, Owner, [<<"after">>]),
+        0 = 'rasa@atomic':get(Notify),
+        assert_intent_wakes(Registry, Owner, Intent, 0),
+        nil
+    end).
+
+membership_nonowner_unchanged(Scope) ->
+    with_intent_fixture(Scope, fun(Registry, Pid, _Pg, Intent) ->
+        {intent, Table, Owner, Notify} = Intent,
+        true = erlang:suspend_process(Pid),
+        try
+            %% Check both a clear notification and an already-pending wake.
+            reject_fixture_nonowner(Registry, Intent),
+            {ok, []} = 'rasa@table':to_list(Table),
+            0 = 'rasa@atomic':get(Notify),
+            assert_intent_wakes(Registry, Owner, Intent, 0),
+            set_fixture_membership(Registry, Intent, <<"kept">>, true),
+            {messages, Before} = process_info(Pid, messages),
+            reject_fixture_nonowner(Registry, Intent),
+            {messages, Before} = process_info(Pid, messages),
+            {ok, [{<<"kept">>, nil}]} = 'rasa@table':to_list(Table),
+            1 = 'rasa@atomic':get(Notify),
+            assert_intent_wakes(Registry, Owner, Intent, 1)
+        after erlang:resume_process(Pid)
+        end,
+        assert_fixture_topics(Pid, Owner, [<<"kept">>]),
+        nil
+    end).
+
+reject_fixture_nonowner(Registry, Intent) ->
+    Alias = erlang:alias(),
+    Worker = spawn_link(fun() ->
+        lists:foreach(fun({Topic, Joined}) ->
+            {error, nil} = 'beryl@pubsub_membership':set_membership(
+                Registry, Intent, Topic, Joined)
+        end, [{<<"intruder">>, true}, {<<"kept">>, false}]),
+        Alias ! {Alias, self(), rejected}
+    end),
+    try
+        receive {Alias, Worker, rejected} -> ok
+        after 1000 -> error(nonowner_mutation_did_not_return)
+        end
+    after
+        erlang:unalias(Alias),
+        stop_fixture_process(Worker)
+    end.
+
+membership_dead_table_unavailable(Scope) ->
+    with_intent_fixture(Scope, fun(Registry, Pid, _Pg, EmptyIntent) ->
+        Alias = erlang:alias(),
+        Producer = spawn_link(fun() ->
+            Intent = 'beryl@pubsub_membership':new_intent(),
+            Alias ! {Alias, self(), Intent},
+            owner_loop()
+        end),
+        try
+            DeadIntent = receive {Alias, Producer, Value} -> Value
+            after 1000 -> error(producer_intent_not_received)
+            end,
+            {intent, Table, Producer, Notify} = DeadIntent,
+            {ok, []} = 'rasa@table':to_list(Table),
+            stop_fixture_process(Producer),
+            {error, nil} = 'rasa@table':to_list(Table),
+            %% Exercise private take_intent through the real actor. An
+            %% unavailable snapshot must not be interpreted as empty intent.
+            %% Deliberately target our live owner so DOWN cannot mask a clear.
+            {ok, nil} = 'beryl@pubsub_membership':join(
+                Registry, <<"kept">>, self()),
+            registry_send(Registry, {sync_owner, self(), DeadIntent}),
+            assert_fixture_topics(Pid, self(), [<<"kept">>]),
+            0 = 'rasa@atomic':get(Notify),
+            set_fixture_membership(Registry, EmptyIntent, <<"kept">>, false),
+            assert_fixture_topics(Pid, self(), []),
+            assert_fixture_failed_writes(Registry, Pid),
+            nil
+        after
+            erlang:unalias(Alias),
+            stop_fixture_process(Producer)
+        end
+    end).
+
+assert_fixture_failed_writes(Registry, Pid) ->
+    Intent = 'beryl@pubsub_membership':new_intent(),
+    {intent, Table, Owner, Notify} = Intent,
+    {ok, nil} = 'rasa@table':drop(Table),
+    true = erlang:suspend_process(Pid),
+    try
+        lists:foreach(fun(Joined) ->
+            {error, nil} = 'beryl@pubsub_membership':set_membership(
+                Registry, Intent, <<"unavailable">>, Joined),
+            0 = 'rasa@atomic':get(Notify),
+            assert_intent_wakes(Registry, Owner, Intent, 0)
+        end, [true, false])
+    after erlang:resume_process(Pid)
+    end,
+    ok.
 
 %% Invalid native owners never cross a typed Gleam Subject boundary.
 %% Run in with_isolated_caller so exact mailbox and monitor checks are private.
@@ -203,7 +382,7 @@ pending_leaves_survive_empty_sync(Scope) ->
         Other = spawn_link(fun owner_loop/0),
         Detached = spawn_link(fun owner_loop/0),
         Intent = 'beryl@pubsub_membership':new_intent(),
-        {IntentTable, _, _} = Intent,
+        {intent, IntentTable, _, _} = Intent,
         try
             lists:foreach(fun(Owner) -> join_fixture_topics(Registry, Owner) end,
                 [First, Other, Detached]),
@@ -280,7 +459,7 @@ pending_leaves_survive_empty_sync(Scope) ->
                 lists:foreach(fun erlang:unalias/1, Snapshots)
             end
         after
-            ets:delete(IntentTable),
+            {ok, nil} = 'rasa@table':drop(IntentTable),
             lists:foreach(fun stop_fixture_process/1, [First, Other, Detached])
         end
     end).
@@ -406,8 +585,18 @@ fixture_pg(Mode) ->
             Caller ! {Ref, self(), configured},
             fixture_pg(NextMode);
         {'$gen_call', From, {join_local, _Topic, _Owner}} ->
-            gen_server:reply(From, ok),
-            fixture_pg(Mode);
+            case Mode of
+                {hold_join, Caller, Token} ->
+                    Caller ! {Token, self(), join_blocked},
+                    receive {Token, finish_join} ->
+                        gen_server:reply(From, ok)
+                    after 5000 -> error(fake_pg_join_release_timed_out)
+                    end,
+                    fixture_pg(success);
+                _ ->
+                    gen_server:reply(From, ok),
+                    fixture_pg(Mode)
+            end;
         {'$gen_call', From, {leave_local, _Topic, _Owner}} ->
             case Mode of
                 success -> gen_server:reply(From, ok);
@@ -555,9 +744,25 @@ with_suspended_registry(Scope, Action) ->
     end.
 
 membership_intent_size(Owner) ->
-    lists:sum([ets:info(Table, size) || Table <- ets:all(),
-        ets:info(Table, name) =:= beryl_pubsub_ffi,
-        ets:info(Table, owner) =:= Owner]).
+    %% The router owns exactly one rasa protected set (its intent); queues
+    %% and read models use other names. Never sum unrelated rasa tables.
+    case [Table || Table <- ets:all(),
+            ets:info(Table, name) =:= rasa_table,
+            ets:info(Table, owner) =:= Owner,
+            ets:info(Table, type) =:= set,
+            ets:info(Table, protection) =:= protected] of
+        [] ->
+            false = is_process_alive(Owner),
+            0;
+        [Table] ->
+            Rows = ets:tab2list(Table),
+            true = lists:all(fun
+                ({Topic, nil}) when is_binary(Topic) -> true;
+                (_) -> false
+            end, Rows),
+            length(Rows);
+        _ -> error(ambiguous_membership_intent_table)
+    end.
 
 nonlocal_leave_preserves_registry(Scope) ->
     Registry = start_ready(Scope),
