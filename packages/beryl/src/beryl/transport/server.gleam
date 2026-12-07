@@ -107,7 +107,11 @@ pub type OutboundConfigError {
 
 /// An unexpected error while forcibly closing a connection.
 pub type ForceCloseError {
-  ForceCloseFailed(reason: String)
+  /// The transport could not force the underlying socket closed.
+  ForceCloseFailed(
+    /// A safe error description for logging, without payloads or metadata.
+    reason: String,
+  )
 }
 
 /// An error from writing an outbound WebSocket frame.
@@ -602,8 +606,18 @@ fn retained_bytes(data: BitArray) -> Int
 /// not necessarily the frame's logical length. Pass it unchanged to
 /// `finish_outbound_write`.
 pub type SendRequest {
-  SendText(String, bytes: Int)
-  SendBinary(BitArray, bytes: Int)
+  /// Write the supplied string as a WebSocket text frame.
+  SendText(
+    String,
+    /// The reserved retained-binary charge; pass unchanged to write completion.
+    bytes: Int,
+  )
+  /// Write the supplied bytes as a WebSocket binary frame.
+  SendBinary(
+    BitArray,
+    /// The reserved retained-binary charge; pass unchanged to write completion.
+    bytes: Int,
+  )
   /// Runtime-initiated close (e.g. heartbeat eviction).
   Close
 }

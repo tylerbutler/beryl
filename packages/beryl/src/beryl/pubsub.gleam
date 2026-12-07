@@ -90,10 +90,15 @@ import gleam/result
 /// Failed or timed-out mutations may already have recorded their intent.
 /// Retrying join and leave is idempotent; errors do not roll intent back.
 pub type PubsubError {
+  /// The node-owned scope could not start or attach; retains the native failure.
   StartupFailed(error.OperationFailure)
+  /// A call to the scope's membership registry failed.
   MembershipCallFailed(error.CallError)
+  /// The scope has not finished restoring live local memberships.
   ScopeRecovering
+  /// An operation on the scope's `pg` process failed; retains the native failure.
   PgUnavailable(error.OperationFailure)
+  /// The requested subscriber owner belongs to another BEAM node.
   OwnerNotLocal
 }
 

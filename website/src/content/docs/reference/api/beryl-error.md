@@ -58,6 +58,30 @@ A synchronous actor call could not obtain a reply.
 
 #### Constructors
 
+##### `CallUnavailable`
+
+```gleam
+CallUnavailable
+```
+
+The actor could not be reached for the call.
+
+##### `CallDown`
+
+```gleam
+CallDown(reason: process.ExitReason)
+```
+
+The actor exited before replying.
+
+##### `CallTimedOut`
+
+```gleam
+CallTimedOut
+```
+
+The actor did not reply before the call deadline.
+
 ##### `CallInvalidTimeout`
 
 ```gleam

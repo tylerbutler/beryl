@@ -9,11 +9,20 @@ import gleam/otp/actor
 /// Exhaustive matches must include `CallInvalidTimeout`, even when the
 /// configured timeout is known to be valid.
 pub type CallError {
+  /// The actor could not be reached for the call.
   CallUnavailable
-  CallDown(reason: process.ExitReason)
+  /// The actor exited before replying.
+  CallDown(
+    /// The exit reason reported by the actor monitor.
+    reason: process.ExitReason,
+  )
+  /// The actor did not reply before the call deadline.
   CallTimedOut
   /// The timeout is outside the supported range of 1..4_294_967_295 ms.
-  CallInvalidTimeout(timeout_milliseconds: Int)
+  CallInvalidTimeout(
+    /// The rejected timeout in milliseconds.
+    timeout_milliseconds: Int,
+  )
 }
 
 /// An underlying native operation failure, retained without lossy conversion.

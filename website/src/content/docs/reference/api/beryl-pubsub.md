@@ -215,6 +215,48 @@ A PubSub operation could not complete.
  Failed or timed-out mutations may already have recorded their intent.
  Retrying join and leave is idempotent; errors do not roll intent back.
 
+#### Constructors
+
+##### `StartupFailed`
+
+```gleam
+StartupFailed(error.OperationFailure)
+```
+
+The node-owned scope could not start or attach; retains the native failure.
+
+##### `MembershipCallFailed`
+
+```gleam
+MembershipCallFailed(error.CallError)
+```
+
+A call to the scope's membership registry failed.
+
+##### `ScopeRecovering`
+
+```gleam
+ScopeRecovering
+```
+
+The scope has not finished restoring live local memberships.
+
+##### `PgUnavailable`
+
+```gleam
+PgUnavailable(error.OperationFailure)
+```
+
+An operation on the scope's `pg` process failed; retains the native failure.
+
+##### `OwnerNotLocal`
+
+```gleam
+OwnerNotLocal
+```
+
+The requested subscriber owner belongs to another BEAM node.
+
 <div class="api-entry-anchor" id="api-type-pubsubfrom" aria-hidden="true"></div>
 
 ### `PubsubFrom`
