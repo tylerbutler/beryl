@@ -920,6 +920,119 @@ pub fn pending_capacity_closes_and_cleanup_returns_ledger_to_zero_test() -> Nil 
   protocol.next_deadline(state) |> should.equal(None)
 }
 
+pub fn pending_quota_tracks_interleaved_join_phases_and_replies_test() -> Nil {
+  let assert Ok(config) = protocol.with_max_pending(protocol.config(), 2)
+  let assert Ok(state) = protocol.new(config, "interleaved", 0)
+  let #(state, _, first) = request_join(state, "room:a", "same")
+  let assert #(state, [protocol.AdmitJoin(_, old_admission, _)]) =
+    apply(
+      state,
+      protocol.AcceptJoin(first, json.null(), protocol.InvalidateImmediately),
+      0,
+    )
+  protocol.pending_count(state) |> should.equal(1)
+  let #(state, _, second) = request_join(state, "room:b", "same")
+  protocol.pending_count(state) |> should.equal(2)
+  let assert #(
+    state,
+    [
+      protocol.Send(protocol.ReplyMessage(..)),
+      protocol.DeliverJoin(_, retry, _, _),
+    ],
+  ) =
+    apply(
+      state,
+      protocol.Receive(protocol.Join(
+        "room:a",
+        dynamic.nil(),
+        Some("same"),
+        Some("join"),
+      )),
+      0,
+    )
+  protocol.pending_count(state) |> should.equal(2)
+  let assert #(state, []) =
+    apply(state, protocol.AdmissionFinished(old_admission, True), 0)
+  let #(state, _) = apply(state, protocol.RejectJoin(retry, json.null()), 0)
+  protocol.pending_count(state) |> should.equal(1)
+  let #(state, _, unanswered) = request_join(state, "room:c", "same")
+  protocol.pending_count(state) |> should.equal(2)
+  let #(state, _) = apply(state, protocol.CallbackFinished(unanswered), 0)
+  protocol.pending_count(state) |> should.equal(1)
+  let assert #(state, [protocol.AdmitJoin(_, admission, _)]) =
+    apply(
+      state,
+      protocol.AcceptJoin(second, json.null(), protocol.InvalidateImmediately),
+      0,
+    )
+  protocol.pending_count(state) |> should.equal(1)
+  let #(state, _) = apply(state, protocol.AdmissionFinished(admission, True), 0)
+  protocol.pending_count(state) |> should.equal(0)
+  let #(state, reply) = request(state, "room:b", "same")
+  let #(state, _, pending) = request_join(state, "room:c", "same")
+  protocol.pending_count(state) |> should.equal(2)
+  let assert #(state, []) = apply(state, protocol.Discard(reply), 0)
+  protocol.pending_count(state) |> should.equal(1)
+  let #(state, _) = apply(state, protocol.Disconnect(protocol.Shutdown), 0)
+  protocol.pending_count(state) |> should.equal(0)
+  protocol.pending_join(state, "room:c") |> should.be_error
+  let assert #(_, []) =
+    apply(
+      state,
+      protocol.AcceptJoin(pending, json.null(), protocol.InvalidateImmediately),
+      0,
+    )
+  Nil
+}
+
+pub fn shared_wire_references_remain_channel_scoped_across_cleanup_test() -> Nil {
+  list.each(
+    [protocol.InvalidateImmediately, protocol.DrainBeforeCleanup],
+    fn(mode) {
+      let #(state, old_channel) = join(initial(), "room:a", "same", mode)
+      let #(state, other_channel) = join(state, "room:b", "same", mode)
+      let #(state, old_reply) = request(state, "room:a", "same")
+      let #(state, other_reply) = request(state, "room:b", "same")
+      protocol.pending_count(state) |> should.equal(2)
+      let assert #(state, [protocol.CloseChannel(_, cleanup, _, _)]) =
+        apply(state, protocol.BeginClose(old_channel, protocol.Normal), 0)
+      protocol.can_push(state, old_channel)
+      |> should.equal(mode == protocol.DrainBeforeCleanup)
+      protocol.pending_count(state)
+      |> should.equal(case mode {
+        protocol.InvalidateImmediately -> 1
+        protocol.DrainBeforeCleanup -> 2
+      })
+      let #(state, _) = apply(state, protocol.CleanupFinished(cleanup), 0)
+      protocol.can_push(state, old_channel) |> should.be_false
+      protocol.can_push(state, other_channel) |> should.be_true
+      protocol.pending_count(state) |> should.equal(1)
+      protocol.reply_pending(state, old_reply) |> should.be_false
+      protocol.reply_pending(state, other_reply) |> should.be_true
+      let #(state, current_channel) = join(state, "room:a", "same", mode)
+      { current_channel == old_channel } |> should.be_false
+      let #(state, current_reply) = request(state, "room:a", "same")
+      let assert #(state, []) = apply(state, protocol.Discard(old_reply), 0)
+      protocol.pending_count(state) |> should.equal(2)
+      protocol.reply_pending(state, current_reply) |> should.be_true
+      protocol.reply_wire_key(state, other_reply)
+      |> should.equal(Ok(#("room:b", Some("same"), Some("same"))))
+      let #(state, _) =
+        apply(
+          state,
+          protocol.Reply(other_reply, protocol.StatusOk, json.null()),
+          0,
+        )
+      let #(state, _) = request(state, "room:b", "same")
+      protocol.pending_count(state) |> should.equal(2)
+      let assert #(state, []) =
+        apply(state, protocol.Push(old_channel, "late", json.null()), 0)
+      protocol.can_push(state, current_channel) |> should.be_true
+      Nil
+    },
+  )
+}
+
 pub fn heartbeat_boundary_and_application_traffic_do_not_refresh_deadline_test() -> Nil {
   let assert Ok(config) =
     protocol.with_limits(protocol.config(), 256, 64, 2, 10, 10)
@@ -1008,6 +1121,87 @@ pub fn snapshot_lost_authorization_and_cleanup_require_rejoin_test() -> Nil {
   let assert Ok(#(restored, _)) = protocol.restore(snapshot, 0, 0)
   let assert #(_, []) = apply(restored, protocol.CleanupFinished(cleanup), 0)
   Nil
+}
+
+pub fn restore_rebuilds_indices_for_only_surviving_memberships_test() -> Nil {
+  let #(state, survivor) =
+    join(initial(), "room:a", "same", protocol.InvalidateImmediately)
+  let #(state, _) = join(state, "room:b", "same", protocol.DrainBeforeCleanup)
+  let #(state, lost_reply) = request(state, "room:b", "same")
+  let #(state, _, lost_join) = request_join(state, "room:c", "same")
+  let #(state, _, authorizing) = request_join(state, "room:d", "same")
+  let assert #(state, [protocol.AdmitJoin(_, lost_admission, _)]) =
+    apply(
+      state,
+      protocol.AcceptJoin(
+        authorizing,
+        json.null(),
+        protocol.InvalidateImmediately,
+      ),
+      0,
+    )
+  let #(state, closing) =
+    join(state, "room:e", "same", protocol.DrainBeforeCleanup)
+  let #(state, _) = request(state, "room:e", "same")
+  let assert #(state, [protocol.CloseChannel(_, lost_cleanup, _, _)]) =
+    apply(state, protocol.BeginClose(closing, protocol.Normal), 0)
+  protocol.pending_count(state) |> should.equal(4)
+  let assert Ok(snapshot) = protocol.export(state, 0)
+  let snapshot =
+    string.replace(
+      snapshot,
+      "\"version\":1",
+      "\"version\":1,\"pending_joins\":999,\"channel_topics\":{},\"reply_references\":{}",
+    )
+  let assert Ok(#(
+    restored,
+    [
+      protocol.Send(protocol.TerminalMessage(
+        _,
+        "room:b",
+        protocol.Fault("work_lost"),
+      )),
+      protocol.Send(protocol.TerminalMessage(
+        _,
+        "room:c",
+        protocol.Fault("work_lost"),
+      )),
+      protocol.Send(protocol.TerminalMessage(
+        _,
+        "room:d",
+        protocol.Fault("work_lost"),
+      )),
+      protocol.Send(protocol.TerminalMessage(
+        _,
+        "room:e",
+        protocol.Fault("work_lost"),
+      )),
+      protocol.Deadline(Some(60_001)),
+    ],
+  )) = protocol.restore(snapshot, 0, 0)
+  protocol.topics(restored) |> should.equal(["room:a"])
+  protocol.pending_count(restored) |> should.equal(0)
+  protocol.can_push(restored, survivor) |> should.be_true
+  protocol.can_push(restored, closing) |> should.be_false
+  list.each(
+    [
+      protocol.Discard(lost_reply),
+      protocol.RejectJoin(lost_join, json.null()),
+      protocol.AdmissionFinished(lost_admission, True),
+      protocol.CleanupFinished(lost_cleanup),
+    ],
+    fn(input) {
+      let assert #(unchanged, []) = apply(restored, input, 0)
+      unchanged |> should.equal(restored)
+    },
+  )
+  let #(state, reply) = request(restored, "room:a", "same")
+  protocol.reply_wire_key(state, reply)
+  |> should.equal(Ok(#("room:a", Some("same"), Some("same"))))
+  let #(state, _) =
+    join(state, "room:b", "same", protocol.InvalidateImmediately)
+  let #(state, _) = request(state, "room:b", "same")
+  protocol.pending_count(state) |> should.equal(2)
 }
 
 pub fn sleeping_past_deadline_closes_before_accepting_commands_test() -> Nil {
