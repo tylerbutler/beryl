@@ -66,12 +66,19 @@ pub fn describe_start_failure(failure: StartFailure) -> String {
 }
 
 /// Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
-pub fn from_actor_start_error(error: actor.StartError) -> StartFailure {
+pub fn actor_start_error_to_start_failure(
+  error: actor.StartError,
+) -> StartFailure {
   case error {
     actor.InitTimeout -> StartFailure(StartTimedOut)
     actor.InitFailed(reason) -> StartFailure(StartFailed(reason))
     actor.InitExited(reason) -> StartFailure(StartExited(reason))
   }
+}
+
+/// Compatibility alias for `actor_start_error_to_start_failure`.
+pub fn from_actor_start_error(error: actor.StartError) -> StartFailure {
+  actor_start_error_to_start_failure(error)
 }
 
 fn exit_reason_to_string(reason: process.ExitReason) -> String {
