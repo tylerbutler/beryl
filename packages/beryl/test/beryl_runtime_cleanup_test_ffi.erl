@@ -1,6 +1,27 @@
 -module(beryl_runtime_cleanup_test_ffi).
 -export([reductions/1, target_present/2, router_queue/1, with_root/2,
-         with_full_router/2, down_pending/2, metadata/0, assert_monitor_index/2]).
+         with_full_router/2, down_pending/2, metadata/0, assert_monitor_index/2,
+         measure_callback/1, owned_table_snapshot/0]).
+
+%% Preserve the callback's exact Gleam value; failures remain test failures.
+-spec measure_callback(fun(() -> T)) -> {T, non_neg_integer()}.
+measure_callback(Callback) ->
+    {reductions, Before} = process_info(self(), reductions),
+    Result = Callback(),
+    {reductions, After} = process_info(self(), reductions),
+    {Result, After - Before}.
+
+%% Read-only caller-owned ETS totals; memory is in native words, not bytes.
+-spec owned_table_snapshot() ->
+    {non_neg_integer(), non_neg_integer(), non_neg_integer()}.
+owned_table_snapshot() ->
+    Owner = self(),
+    Tables = [Table || Table <- ets:all(), ets:info(Table, owner) =:= Owner],
+    lists:foldl(fun(Table, {Count, TotalEntries, MemoryWords}) ->
+        {Count + 1,
+         TotalEntries + ets:info(Table, size),
+         MemoryWords + ets:info(Table, memory)}
+    end, {0, 0, 0}, Tables).
 
 %% Regression-only full-state inspection, NEVER a measurement barrier.
 %% Match the private State's exact tag/arity (24 fields), final role field,
