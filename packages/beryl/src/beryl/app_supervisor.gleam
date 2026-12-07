@@ -8,6 +8,7 @@
 import beryl/internal
 import beryl/overload
 import beryl/work_queue
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
@@ -293,5 +294,19 @@ fn start_error_message(error: actor.StartError) -> String {
   }
 }
 
-@external(erlang, "beryl_ffi", "stop_supervisor")
-fn stop_supervisor(pid: process.Pid) -> Nil
+fn stop_supervisor(pid: process.Pid) -> Nil {
+  process.unlink(pid)
+  let monitor = process.monitor(pid)
+  process.send_abnormal_exit(pid, atom.create("shutdown"))
+  case
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(_) { Nil })
+    |> process.selector_receive(5000)
+  {
+    Ok(Nil) -> Nil
+    Error(Nil) -> {
+      process.demonitor_process(monitor)
+      process.kill(pid)
+    }
+  }
+}
