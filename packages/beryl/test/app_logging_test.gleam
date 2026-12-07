@@ -27,7 +27,7 @@ pub fn start_warns_when_no_abuse_controls_configured_test() -> Nil {
     app_test_helper.start_app(
       beryl.config(wire.phoenix_codec()),
       init: fn(_info) { #(Nil, []) },
-      update: fn(model: Nil, _ev: socket.Input(Nil)) { Next(model, []) },
+      update: fn(model: Nil, _event: socket.Input(Nil)) { Next(model, []) },
     )
 
   test_helper.receive_log(selector, "No abuse controls configured", 10)
@@ -46,7 +46,7 @@ pub fn start_does_not_warn_when_a_limit_is_configured_test() -> Nil {
       beryl.config(wire.phoenix_codec())
         |> beryl.with_message_rate(per_second: 100, burst: 200),
       init: fn(_info) { #(Nil, []) },
-      update: fn(model: Nil, _ev: socket.Input(Nil)) { Next(model, []) },
+      update: fn(model: Nil, _event: socket.Input(Nil)) { Next(model, []) },
     )
 
   test_helper.receive_log(selector, "No abuse controls configured", 2)
