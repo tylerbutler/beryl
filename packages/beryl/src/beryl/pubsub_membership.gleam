@@ -5,6 +5,7 @@
 //// Owner monitors remove normal stale state. Full owner liveness checks run
 //// only during recovery, so healthy membership operations stay independent
 //// of the total subscriber count.
+//// Coalesced intent updates read only changed topics after the first snapshot.
 ////
 //// Calls use a timeout-safe Erlang boundary. A timed-out caller does not keep
 //// a monitor or receive a late reply.
@@ -36,6 +37,11 @@ pub opaque type Registry {
 }
 
 /// Latest topic intent owned by one runtime router.
+///
+/// The native three-field handle contains protected desired storage, its
+/// producer PID, and opaque notification/delta storage. Both tables live only
+/// as long as the producer. Updates must run in that producer; reads must be
+/// serialised by one consumer.
 pub type Intent
 
 /// Create coalesced intent storage owned by the calling router.
@@ -45,8 +51,18 @@ pub fn new_intent() -> Intent
 @external(erlang, "beryl_pubsub_ffi", "set_membership_intent")
 fn update_intent(intent: Intent, topic: String, joined: Bool) -> Bool
 
+// Full desired snapshot, clearing notification before capture. Use on first
+// consumer sync, registry restart, or intent replacement, not steady-state.
+// Missing tables return Error(Nil); owner/access misuse remains a process error.
 @external(erlang, "beryl_pubsub_ffi", "take_membership_intent")
 fn take_intent(intent: Intent) -> Result(List(String), Nil)
+
+// Changed topics only, with current authoritative desired membership, not the
+// captured edge's Bool. Native values are {ok, [{binary(), boolean()}]} or
+// {error, nil}; no custom constructor tag or version crosses this boundary.
+// Record these changes and pending leaves before fallible pg operations.
+@external(erlang, "beryl_pubsub_ffi", "drain_membership_intent")
+fn drain_intent(intent: Intent) -> Result(List(#(String, Bool)), Nil)
 
 /// A membership operation failure.
 pub type RegistryError {
@@ -79,7 +95,12 @@ pub opaque type Message {
 }
 
 type Owner {
-  Owner(pid: process.Pid, monitor: process.Monitor, topics: Set(String))
+  Owner(
+    pid: process.Pid,
+    monitor: process.Monitor,
+    topics: Set(String),
+    intent: Option(Intent),
+  )
 }
 
 type PgGeneration {
@@ -321,15 +342,66 @@ fn sync_owner(
   owner: process.Pid,
   intent: Intent,
 ) -> actor.Next(State, Message) {
-  case take_intent(intent) {
-    Error(Nil) -> actor.continue(state)
-    Ok(topics) -> sync_topics(state, owner, set.from_list(topics))
+  case dict.get(state.owners, owner) {
+    Ok(value) if value.intent == Some(intent) ->
+      case drain_intent(intent) {
+        Error(Nil) -> actor.continue(state)
+        Ok(changes) -> sync_changes(state, owner, intent, value.topics, changes)
+      }
+    Ok(_) | Error(Nil) ->
+      case take_intent(intent) {
+        Error(Nil) -> actor.continue(state)
+        Ok(topics) -> sync_topics(state, owner, intent, set.from_list(topics))
+      }
   }
+}
+
+fn sync_changes(
+  state: State,
+  owner: process.Pid,
+  intent: Intent,
+  previous: Set(String),
+  changes: List(#(String, Bool)),
+) -> actor.Next(State, Message) {
+  let #(desired, removed, added) =
+    list.fold(changes, #(previous, set.new(), set.new()), fn(acc, change) {
+      let #(desired, removed, added) = acc
+      let #(topic, joined) = change
+      case joined, set.contains(desired, topic) {
+        True, False -> #(
+          set.insert(desired, topic),
+          removed,
+          set.insert(added, topic),
+        )
+        False, True -> #(
+          set.delete(desired, topic),
+          set.insert(removed, topic),
+          added,
+        )
+        _, _ -> acc
+      }
+    })
+  let pending =
+    list.fold(changes, state.pending_leaves, fn(pending, change) {
+      case change.1 {
+        True -> set.delete(pending, #(owner, change.0))
+        False -> pending
+      }
+    })
+  apply_topics(
+    State(..state, pending_leaves: pending),
+    owner,
+    intent,
+    desired,
+    removed,
+    added,
+  )
 }
 
 fn sync_topics(
   state: State,
   owner: process.Pid,
+  intent: Intent,
   desired: Set(String),
 ) -> actor.Next(State, Message) {
   let previous = case dict.get(state.owners, owner) {
@@ -338,6 +410,31 @@ fn sync_topics(
   }
   let removed = set.difference(previous, desired)
   let added = set.difference(desired, previous)
+  let pending = case set.is_empty(state.pending_leaves) {
+    True -> state.pending_leaves
+    False ->
+      set.fold(desired, state.pending_leaves, fn(pending, topic) {
+        set.delete(pending, #(owner, topic))
+      })
+  }
+  apply_topics(
+    State(..state, pending_leaves: pending),
+    owner,
+    intent,
+    desired,
+    removed,
+    added,
+  )
+}
+
+fn apply_topics(
+  state: State,
+  owner: process.Pid,
+  intent: Intent,
+  desired: Set(String),
+  removed: Set(String),
+  added: Set(String),
+) -> actor.Next(State, Message) {
   let state = case dict.get(state.owners, owner), set.is_empty(desired) {
     Ok(value), True -> {
       process.demonitor_process(value.monitor)
@@ -350,7 +447,7 @@ fn sync_topics(
         owners: dict.insert(
           state.owners,
           owner,
-          Owner(..value, topics: desired),
+          Owner(..value, topics: desired, intent: Some(intent)),
         ),
       )
     Error(Nil), False ->
@@ -359,17 +456,13 @@ fn sync_topics(
         owners: dict.insert(
           state.owners,
           owner,
-          Owner(owner, process.monitor(owner), desired),
+          Owner(owner, process.monitor(owner), desired, Some(intent)),
         ),
       )
   }
   let pending =
     set.fold(removed, state.pending_leaves, fn(pending, topic) {
       set.insert(pending, #(owner, topic))
-    })
-  let pending =
-    set.fold(desired, pending, fn(pending, topic) {
-      set.delete(pending, #(owner, topic))
     })
   let #(outcome, state) =
     synchronise(State(..state, pending_leaves: pending), fn(state) {
@@ -483,6 +576,7 @@ fn add_owner(state: State, topic: String, pid: process.Pid) -> State {
           pid: pid,
           monitor: process.monitor(pid),
           topics: set.from_list([topic]),
+          intent: None,
         )
       State(..state, owners: dict.insert(state.owners, pid, owner))
     }

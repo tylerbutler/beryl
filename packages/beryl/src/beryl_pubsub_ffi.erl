@@ -5,23 +5,76 @@
          new_readiness/0, publish_readiness/2, clear_readiness/1,
          query_members/4, query_local_members/4,
          scoped_to_message/1,
-         new_membership_intent/0, set_membership_intent/3, take_membership_intent/1]).
+         new_membership_intent/0, set_membership_intent/3,
+         take_membership_intent/1, drain_membership_intent/1]).
 
 new_membership_intent() ->
-    {ets:new(?MODULE, [set, protected]), self(), atomics:new(1, [])}.
+    %% Both tables die with the producer. Only desired membership is
+    %% authoritative; the public table permits the sole consumer to acknowledge
+    %% exact delta versions, never to change desired membership.
+    Table = ets:new(?MODULE, [set, protected, {read_concurrency, true}]),
+    Delta = ets:new(beryl_pubsub_intent_delta, [set, public]),
+    {Table, self(), {atomics:new(1, []), Delta}}.
 
-set_membership_intent({Table, Owner, Notify}, Topic, Joined) when Owner =:= self() ->
+set_membership_intent({Table, Owner, {Notify, Delta}}, Topic, Joined)
+        when Owner =:= self(), is_binary(Topic), is_boolean(Joined) ->
+    %% Publish BEFORE the authoritative write, not as a later hint increment.
+    %% A consumer that sees this before commit retains a mismatching delta.
+    %% Fresh references also distinguish same-topic ABA updates.
+    true = ets:insert(Delta, {Topic, make_ref(), Joined}),
     case Joined of
         true -> ets:insert(Table, {Topic});
         false -> ets:delete(Table, Topic)
     end,
     atomics:compare_exchange(Notify, 1, 0, 1) =:= ok.
 
-take_membership_intent({Table, _Owner, Notify}) ->
-    %% Clear before reading: an update during reconciliation queues one more wake.
+take_membership_intent({Table, _Owner, {Notify, Delta}}) ->
+    %% Full reconciliation for a new consumer or replacement intent. Capture
+    %% versions BEFORE desired state; never acknowledge a newer raced version
+    %% or a prepublished update missing from this snapshot.
     atomics:put(Notify, 1, 0),
-    try {ok, [Topic || {Topic} <- ets:tab2list(Table)]}
+    try
+        Entries = ets:tab2list(Delta),
+        Topics = [Topic || {Topic} <- ets:tab2list(Table)],
+        Desired = maps:from_list([{Topic, true} || Topic <- Topics]),
+        lists:foreach(fun({Topic, _, _} = Entry) ->
+            acknowledge_intent(Delta, Entry, maps:is_key(Topic, Desired))
+        end, Entries),
+        live_intent_result(Table, Topics)
     catch error:badarg -> {error, nil}
+    end.
+
+drain_membership_intent({Table, _Owner, {Notify, Delta}}) ->
+    %% Clear BEFORE capturing delta or reading desired: a concurrent commit
+    %% queues another wake even if this drain cannot yet observe its intent.
+    atomics:put(Notify, 1, 0),
+    try
+        Changes = lists:map(fun({Topic, _, _} = Entry) ->
+            Joined = ets:member(Table, Topic),
+            acknowledge_intent(Delta, Entry, Joined),
+            {Topic, Joined}
+        end, ets:tab2list(Delta)),
+        %% Even an empty delta must not turn a dead desired table into success.
+        live_intent_result(Table, Changes)
+    catch error:badarg -> {error, nil}
+    end.
+
+acknowledge_intent(Delta, {Topic, Version, Joined}, Joined) ->
+    %% Key-bound match specification: exact conditional deletion is O(1) per
+    %% topic in this set, not a whole-table scan or an unconditional delete.
+    ets:select_delete(Delta, [{{Topic, '$1', '$2'},
+        [{'=:=', '$1', {const, Version}}, {'=:=', '$2', {const, Joined}}],
+        [true]}]),
+    ok;
+acknowledge_intent(_Delta, _Entry, _CurrentJoined) ->
+    %% The producer may be between delta publication and desired commit.
+    %% Return current desired state, but leave this version for the next wake.
+    ok.
+
+live_intent_result(Table, Value) ->
+    case ets:info(Table, owner) of
+        undefined -> {error, nil};
+        _Owner -> {ok, Value}
     end.
 
 start_pg_scope(Scope) ->
@@ -70,7 +123,7 @@ try_pg_local_members(Scope, Group) ->
 %% actual table id across pg restarts. Registry death deletes it automatically.
 %% pg itself uses the scope atom as a named ETS table, so do not reuse that name.
 new_readiness() ->
-    ets:new(?MODULE, [set, protected]).
+    ets:new(?MODULE, [set, protected, {read_concurrency, true}]).
 
 publish_readiness(Table, PgPid) ->
     true = ets:insert(Table, {ready, PgPid}),

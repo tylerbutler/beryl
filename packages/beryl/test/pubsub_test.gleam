@@ -100,6 +100,163 @@ fn pending_leaves_survive_empty_sync(scope: atom.Atom) -> Nil
 @external(erlang, "beryl_pubsub_test_ffi", "pending_fixture_caller_exit_cleans_up")
 fn pending_fixture_caller_exit_cleans_up(scope: atom.Atom) -> Nil
 
+@external(erlang, "beryl_pubsub_test_ffi", "steady_intent_operation_counts")
+fn steady_intent_operation_counts(
+  scope: atom.Atom,
+) -> List(#(Int, Int, Int, Int, Int, Int))
+
+@external(erlang, "beryl_pubsub_test_ffi", "coalesced_intent_updates")
+fn coalesced_intent_updates(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "intent_snapshot_retention")
+fn intent_snapshot_retention(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "intent_update_during_pg_drain")
+fn intent_update_during_pg_drain(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "prepublished_intent_update")
+fn prepublished_intent_update(full_snapshot: Bool) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "otp28_available")
+fn otp28_available() -> Bool
+
+@external(erlang, "beryl_pubsub_test_ffi", "native_intent_race")
+fn native_intent_race(full_snapshot: Bool, prepublication: Bool) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "delete_intent_table")
+fn delete_intent_table(intent: pubsub_membership.Intent, desired: Bool) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "intent_read_concurrency")
+fn intent_read_concurrency(intent: pubsub_membership.Intent) -> #(Bool, Bool)
+
+// Exercise the actual native Result/list/tuple representation from Gleam.
+// These test declarations do not expose either ETS ids or version references.
+@external(erlang, "beryl_pubsub_ffi", "take_membership_intent")
+fn take_test_intent(
+  intent: pubsub_membership.Intent,
+) -> Result(List(String), Nil)
+
+@external(erlang, "beryl_pubsub_ffi", "drain_membership_intent")
+fn drain_test_intent(
+  intent: pubsub_membership.Intent,
+) -> Result(List(#(String, Bool)), Nil)
+
+@external(erlang, "beryl_pubsub_ffi", "set_membership_intent")
+fn write_test_intent(
+  intent: pubsub_membership.Intent,
+  topic: String,
+  joined: Bool,
+) -> Bool
+
+pub fn pubsub_steady_intent_operation_counts_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let counts =
+    steady_intent_operation_counts(atom.create("test_pubsub_steady_counts"))
+  list.length(counts) |> should.equal(3)
+  list.each(counts, fn(count) {
+    let #(desired_scans, delta_scans, differences, full_folds, fold_items, acks) =
+      count
+    desired_scans |> should.equal(0)
+    delta_scans |> should.equal(3)
+    differences |> should.equal(0)
+    full_folds |> should.equal(0)
+    { fold_items <= 9 } |> should.be_true
+    acks |> should.equal(3)
+  })
+}
+
+pub fn pubsub_coalesced_join_leave_rejoin_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  coalesced_intent_updates(atom.create("test_pubsub_coalesced_delta"))
+}
+
+pub fn pubsub_first_sync_and_replacements_retain_desired_topics_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  intent_snapshot_retention(atom.create("test_pubsub_snapshot_retention"))
+}
+
+pub fn pubsub_updates_during_drain_queue_next_sync_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  intent_update_during_pg_drain(atom.create("test_pubsub_drain_next_sync"))
+}
+
+pub fn pubsub_prepublication_drain_preserves_uncommitted_delta_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  prepublished_intent_update(False)
+}
+
+pub fn pubsub_prepublication_snapshot_preserves_uncommitted_delta_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  prepublished_intent_update(True)
+}
+
+pub fn pubsub_native_drain_ack_preserves_same_topic_aba_test() -> Nil {
+  use <- unitest.guard(otp28_available())
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  native_intent_race(False, False)
+}
+
+pub fn pubsub_native_snapshot_captures_versions_before_desired_test() -> Nil {
+  use <- unitest.guard(otp28_available())
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  native_intent_race(True, False)
+}
+
+pub fn pubsub_native_drain_during_prepublication_test() -> Nil {
+  use <- unitest.guard(otp28_available())
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  native_intent_race(False, True)
+}
+
+pub fn pubsub_native_snapshot_during_prepublication_test() -> Nil {
+  use <- unitest.guard(otp28_available())
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  native_intent_race(True, True)
+}
+
+pub fn pubsub_native_intent_results_match_gleam_types_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let intent = pubsub_membership.new_intent()
+  write_test_intent(intent, "room:typed", True) |> should.be_true
+  drain_test_intent(intent) |> should.equal(Ok([#("room:typed", True)]))
+  drain_test_intent(intent) |> should.equal(Ok([]))
+  take_test_intent(intent) |> should.equal(Ok(["room:typed"]))
+  write_test_intent(intent, "room:typed", False) |> should.be_true
+  drain_test_intent(intent) |> should.equal(Ok([#("room:typed", False)]))
+  take_test_intent(intent) |> should.equal(Ok([]))
+}
+
+pub fn pubsub_missing_intent_tables_return_error_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  list.each([True, False], fn(desired) {
+    list.each([True, False], fn(nonempty) {
+      let intent = pubsub_membership.new_intent()
+      case nonempty {
+        True ->
+          write_test_intent(intent, "room:missing", True) |> should.be_true
+        False -> Nil
+      }
+      delete_intent_table(intent, desired)
+      drain_test_intent(intent) |> should.equal(Error(Nil))
+      take_test_intent(intent) |> should.equal(Error(Nil))
+    })
+  })
+}
+
+pub fn pubsub_intent_and_readiness_use_read_concurrency_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  intent_read_concurrency(pubsub_membership.new_intent())
+  |> should.equal(#(True, True))
+}
+
 fn with_membership_registry(
   scope: atom.Atom,
   action: fn(pubsub_membership.Registry) -> Nil,
