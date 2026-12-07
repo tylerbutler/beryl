@@ -278,7 +278,10 @@ pub opaque type State {
     next_channel: Int,
     next_operation: Int,
     memberships: Dict(String, Membership),
+    channel_topics: Dict(Channel, String),
+    pending_joins: Int,
     replies: Dict(Operation(ReplyKind), PendingReply),
+    reply_references: Dict(#(Channel, String), Nil),
     last_heartbeat_milliseconds: Int,
     closing: Option(CloseReason),
     closed: Bool,
@@ -455,7 +458,10 @@ pub fn new(
     next_channel: 1,
     next_operation: 1,
     memberships: dict.new(),
+    channel_topics: dict.new(),
+    pending_joins: 0,
     replies: dict.new(),
+    reply_references: dict.new(),
     last_heartbeat_milliseconds: now_milliseconds,
     closing: None,
     closed: False,
@@ -656,20 +662,18 @@ pub fn stale_join_reference(
   }
 }
 
-// nolint: unused_exports -- host API for draining-worker delivery
 /// Whether pushes/committed worker replies can still target this instance.
 pub fn can_push(state: State, channel: Channel) -> Bool {
-  state.memberships
-  |> dict.values
-  |> list.any(fn(membership) {
-    membership.channel == channel
-    && case membership.phase {
-      Established(_) | Closing(close_mode: DrainBeforeCleanup, ..) -> True
-      Authorizing(..)
-      | Admitting(..)
-      | Closing(close_mode: InvalidateImmediately, ..) -> False
-    }
-  })
+  case membership_for_channel(state, channel) {
+    Ok(membership) ->
+      case membership.phase {
+        Established(_) | Closing(close_mode: DrainBeforeCleanup, ..) -> True
+        Authorizing(..)
+        | Admitting(..)
+        | Closing(close_mode: InvalidateImmediately, ..) -> False
+      }
+    Error(Nil) -> False
+  }
 }
 
 /// Retrieve the outstanding authorization handle for a host callback.
@@ -714,16 +718,7 @@ pub fn pending_cleanup(
 
 /// Number of retained join/reply operations; host byte limits are independent.
 pub fn pending_count(state: State) -> Int {
-  let joins =
-    state.memberships
-    |> dict.values
-    |> list.count(fn(membership) {
-      case membership.phase {
-        Authorizing(..) | Admitting(..) -> True
-        Established(_) | Closing(..) -> False
-      }
-    })
-  joins + dict.size(state.replies)
+  state.pending_joins + dict.size(state.replies)
 }
 
 /// Whether a reply operation is still live.
@@ -731,7 +726,6 @@ pub fn reply_pending(state: State, operation: Operation(ReplyKind)) -> Bool {
   dict.has_key(state.replies, operation)
 }
 
-// nolint: unused_exports -- host API for backwards-compatible BEAM handles
 /// Wire metadata for a host's backwards-compatible public handle wrapper.
 /// These fields are not the operation's identity.
 pub fn reply_wire_key(
@@ -947,10 +941,9 @@ fn begin_join(
       Authorizing(operation, reference),
     )
   #(
-    State(
-      ..state,
-      next_channel: state.next_channel + 1,
-      memberships: dict.insert(state.memberships, topic, membership),
+    put_membership(
+      State(..state, next_channel: state.next_channel + 1),
+      membership,
     ),
     [DeliverJoin(channel, operation, topic, payload)],
   )
@@ -974,9 +967,42 @@ fn membership_for_channel(
   state: State,
   channel: Channel,
 ) -> Result(Membership, Nil) {
-  state.memberships
-  |> dict.values
-  |> list.find(fn(membership) { membership.channel == channel })
+  use topic <- result.try(dict.get(state.channel_topics, channel))
+  dict.get(state.memberships, topic)
+}
+
+fn pending_join_count(membership: Membership) -> Int {
+  case membership.phase {
+    Authorizing(..) | Admitting(..) -> 1
+    Established(_) | Closing(..) -> 0
+  }
+}
+
+fn put_membership(state: State, membership: Membership) -> State {
+  let state = delete_membership(state, membership.topic)
+  State(
+    ..state,
+    memberships: dict.insert(state.memberships, membership.topic, membership),
+    channel_topics: dict.insert(
+      state.channel_topics,
+      membership.channel,
+      membership.topic,
+    ),
+    pending_joins: state.pending_joins + pending_join_count(membership),
+  )
+}
+
+fn delete_membership(state: State, topic: String) -> State {
+  case dict.get(state.memberships, topic) {
+    Error(Nil) -> state
+    Ok(membership) ->
+      State(
+        ..state,
+        memberships: dict.delete(state.memberships, topic),
+        channel_topics: dict.delete(state.channel_topics, membership.channel),
+        pending_joins: state.pending_joins - pending_join_count(membership),
+      )
+  }
 }
 
 fn answer_join(
@@ -992,21 +1018,15 @@ fn answer_join(
       case mode {
         None ->
           Ok(
-            #(
-              State(
-                ..state,
-                memberships: dict.delete(state.memberships, membership.topic),
-              ),
-              [
-                Send(ReplyMessage(
-                  membership.join_reference,
-                  reference,
-                  membership.topic,
-                  StatusError,
-                  payload,
-                )),
-              ],
-            ),
+            #(delete_membership(state, membership.topic), [
+              Send(ReplyMessage(
+                membership.join_reference,
+                reference,
+                membership.topic,
+                StatusError,
+                payload,
+              )),
+            ]),
           )
         Some(mode) -> {
           let admission = Operation(operation.channel, operation.sequence)
@@ -1016,17 +1036,9 @@ fn answer_join(
               phase: Admitting(admission, reference, payload, mode),
             )
           Ok(
-            #(
-              State(
-                ..state,
-                memberships: dict.insert(
-                  state.memberships,
-                  membership.topic,
-                  membership,
-                ),
-              ),
-              [AdmitJoin(membership.channel, admission, membership.topic)],
-            ),
+            #(put_membership(state, membership), [
+              AdmitJoin(membership.channel, admission, membership.topic),
+            ]),
           )
         }
       }
@@ -1047,36 +1059,22 @@ fn finish_admission(
     ->
       case accepted {
         False -> {
-          let state =
-            State(
-              ..state,
-              memberships: dict.delete(state.memberships, membership.topic),
-            )
+          let state = delete_membership(state, membership.topic)
           disconnect(state, Fault("admission_rejected"))
         }
         True -> {
           let membership = Membership(..membership, phase: Established(mode))
           Ok(
-            #(
-              State(
-                ..state,
-                memberships: dict.insert(
-                  state.memberships,
-                  membership.topic,
-                  membership,
-                ),
-              ),
-              [
-                Joined(membership.channel, membership.topic),
-                Send(ReplyMessage(
-                  membership.join_reference,
-                  reference,
-                  membership.topic,
-                  StatusOk,
-                  payload,
-                )),
-              ],
-            ),
+            #(put_membership(state, membership), [
+              Joined(membership.channel, membership.topic),
+              Send(ReplyMessage(
+                membership.join_reference,
+                reference,
+                membership.topic,
+                StatusOk,
+                payload,
+              )),
+            ]),
           )
         }
       }
@@ -1095,14 +1093,8 @@ fn begin_message(
   case reference {
     None -> Ok(#(state, [DeliverMessage(channel, topic, event, payload, None)]))
     Some(reference) -> {
-      let duplicate =
-        state.replies
-        |> dict.values
-        |> list.any(fn(reply) {
-          reply.channel == channel && reply.reference == reference
-        })
       use <- bool.guard(
-        when: duplicate,
+        when: dict.has_key(state.reply_references, #(channel, reference)),
         return: Ok(
           #(state, [
             error_reply(
@@ -1126,6 +1118,11 @@ fn begin_message(
             state.replies,
             operation,
             PendingReply(channel, reference),
+          ),
+          reply_references: dict.insert(
+            state.reply_references,
+            #(channel, reference),
+            Nil,
           ),
         ),
         [DeliverMessage(channel, topic, event, payload, Some(operation))],
@@ -1154,9 +1151,24 @@ fn consume_reply(
         ]
         None, Ok(_) | Some(_), Error(Nil) | None, Error(Nil) -> []
       }
-      #(State(..state, replies: dict.delete(state.replies, operation)), actions)
+      #(delete_reply(state, operation, reply), actions)
     }
   }
+}
+
+fn delete_reply(
+  state: State,
+  operation: Operation(ReplyKind),
+  reply: PendingReply,
+) -> State {
+  State(
+    ..state,
+    replies: dict.delete(state.replies, operation),
+    reply_references: dict.delete(state.reply_references, #(
+      reply.channel,
+      reply.reference,
+    )),
+  )
 }
 
 fn begin_close(
@@ -1194,15 +1206,7 @@ fn begin_close(
           ..membership,
           phase: Closing(operation, reason, mode, replacement, False),
         )
-      let state =
-        State(
-          ..state,
-          memberships: dict.insert(
-            state.memberships,
-            membership.topic,
-            membership,
-          ),
-        )
+      let state = put_membership(state, membership)
       let state = case mode {
         InvalidateImmediately -> drop_channel_replies(state, membership.channel)
         DrainBeforeCleanup -> state
@@ -1223,32 +1227,26 @@ fn reject_pending_for_close(
       answer_join(state, operation, reason("join not acknowledged"), None)
     Admitting(_, reference, _, _) ->
       Ok(
-        #(
-          State(
-            ..state,
-            memberships: dict.delete(state.memberships, membership.topic),
+        #(delete_membership(state, membership.topic), [
+          error_reply(
+            membership.join_reference,
+            reference,
+            membership.topic,
+            "join not acknowledged",
           ),
-          [
-            error_reply(
-              membership.join_reference,
-              reference,
-              membership.topic,
-              "join not acknowledged",
-            ),
-          ],
-        ),
+        ]),
       )
     Established(_) | Closing(..) -> Ok(#(state, []))
   }
 }
 
 fn drop_channel_replies(state: State, channel: Channel) -> State {
-  State(
-    ..state,
-    replies: dict.filter(state.replies, fn(_, reply) {
-      reply.channel != channel
-    }),
-  )
+  dict.fold(state.replies, state, fn(state, operation, reply) {
+    case reply.channel == channel {
+      True -> delete_reply(state, operation, reply)
+      False -> state
+    }
+  })
 }
 
 fn finish_drain(
@@ -1274,13 +1272,9 @@ fn finish_drain(
           ),
         )
       #(
-        State(
-          ..drop_channel_replies(state, membership.channel),
-          memberships: dict.insert(
-            state.memberships,
-            membership.topic,
-            membership,
-          ),
+        put_membership(
+          drop_channel_replies(state, membership.channel),
+          membership,
         ),
         [],
       )
@@ -1301,9 +1295,9 @@ fn finish_cleanup(
       if pending == operation
     -> {
       let state =
-        State(
-          ..drop_channel_replies(state, membership.channel),
-          memberships: dict.delete(state.memberships, membership.topic),
+        delete_membership(
+          drop_channel_replies(state, membership.channel),
+          membership.topic,
         )
       let terminal =
         Send(TerminalMessage(
@@ -1675,16 +1669,18 @@ pub fn restore(
     when: !safe_integer(last_heartbeat_milliseconds),
     return: Error(InvalidClock),
   )
-  let #(memberships, lost_actions) =
+  let reply_generations =
+    exported.replies
+    |> list.map(fn(reply) { #(reply.generation, Nil) })
+    |> dict.from_list
+  let #(state, lost_actions) =
     exported.memberships
     |> list.sort(fn(left, right) { string.compare(left.topic, right.topic) })
-    |> list.fold(#(dict.new(), []), fn(accumulator, item) {
+    |> list.fold(#(initial, []), fn(accumulator, item) {
       let channel = Channel(initial.connection, item.generation)
       let lost =
         item.phase != "established"
-        || list.any(exported.replies, fn(reply) {
-          reply.generation == item.generation
-        })
+        || dict.has_key(reply_generations, item.generation)
       case lost {
         True -> #(accumulator.0, [
           Send(TerminalMessage(
@@ -1700,9 +1696,8 @@ pub fn restore(
             _ -> InvalidateImmediately
           }
           #(
-            dict.insert(
+            put_membership(
               accumulator.0,
-              item.topic,
               Membership(
                 channel,
                 item.topic,
@@ -1717,11 +1712,10 @@ pub fn restore(
     })
   let state =
     State(
-      ..initial,
+      ..state,
       next_channel: exported.next_channel,
       next_operation: exported.next_operation,
       last_heartbeat_milliseconds: last_heartbeat_milliseconds,
-      memberships: memberships,
       closed: exported.closed,
     )
   let restored = case exported.closed, exported.closing {
@@ -1747,6 +1741,7 @@ pub fn restore(
 
 fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
   let config = exported.config
+  let reply_count = list.length(exported.replies)
   use _ <- result.try(with_limits(
     config,
     max_topic_bytes: config.max_topic_bytes,
@@ -1766,7 +1761,7 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
       || exported.heartbeat_remaining_milliseconds
       > config.heartbeat_timeout_milliseconds + 1
       || list.length(exported.memberships) > config.max_channels
-      || list.length(exported.replies) > config.max_pending
+      || reply_count > config.max_pending
       || { exported.closed && exported.memberships != [] }
       || { exported.closed && exported.closing == None }
       || {
@@ -1778,7 +1773,7 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
     None -> Ok(Normal)
     Some(reason) -> decode_reason(reason)
   })
-  use _ <- result.try(
+  use seen_memberships <- result.try(
     list.try_fold(
       exported.memberships,
       #(dict.new(), dict.new(), dict.new(), 0),
@@ -1806,36 +1801,24 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
             _ -> 0
           }
         use <- bool.guard(
-          when: pending + list.length(exported.replies) > config.max_pending,
+          when: pending + reply_count > config.max_pending,
           return: Error(InvalidSnapshot),
         )
         Ok(#(
           dict.insert(seen.0, item.topic, Nil),
-          dict.insert(seen.1, item.generation, Nil),
+          dict.insert(seen.1, item.generation, item),
           sequences,
           pending,
         ))
       },
     ),
   )
-  let reserved_operations =
-    exported.memberships
-    |> list.filter_map(fn(item) {
-      case item.operation {
-        Some(sequence) -> Ok(#(sequence, Nil))
-        None -> Error(Nil)
-      }
-    })
-    |> dict.from_list
   use _ <- result.map(
     list.try_fold(
       exported.replies,
-      #(reserved_operations, dict.new()),
+      #(seen_memberships.2, dict.new()),
       fn(seen, reply) {
-        let membership =
-          list.find(exported.memberships, fn(item) {
-            item.generation == reply.generation
-          })
+        let membership = dict.get(seen_memberships.1, reply.generation)
         let compatible = case membership {
           Ok(item) ->
             item.phase == "established"
