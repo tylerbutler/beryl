@@ -2,6 +2,7 @@
 ////
 //// This internal actor records each local subscriber owner's topics and
 //// restores live memberships after the scope's `pg` process restarts.
+//// Recovery reads each topic once and batches its missing live owners.
 //// Owner monitors remove normal stale state. Full owner liveness checks run
 //// only during recovery, so healthy membership operations stay independent
 //// of the total subscriber count.
@@ -77,7 +78,6 @@ pub type RegistryError {
 
 /// Messages accepted by the membership actor.
 pub opaque type Message {
-  GetRegistry(reply: process.Subject(Registry))
   Ready(reply: process.Subject(Result(Nil, RegistryError)))
   Join(
     topic: String,
@@ -138,19 +138,37 @@ fn call_operation(
   |> result.flatten
 }
 
-@external(erlang, "beryl_ffi", "connection_limit_send")
-fn send(subject: process.Subject(Message), message: Message) -> Bool
+fn send(registry: Registry, message: Message) -> Bool {
+  let subject = registry.subject
+  case process.subject_owner(subject) {
+    Ok(owner) ->
+      case
+        owner == registry.owner
+        && pubsub_native.is_local_pid(owner)
+        && process.is_alive(owner)
+      {
+        True -> {
+          // The subject is bound to the captured PID, not a registered name.
+          // Success means send acceptance, not delivery if the owner exits.
+          process.send(subject, message)
+          True
+        }
+        False -> False
+      }
+    Error(Nil) -> False
+  }
+}
 
 /// Start a membership actor for one `pg` scope.
 pub fn start(
   scope: atom.Atom,
 ) -> Result(actor.Started(Registry), actor.StartError) {
-  actor.new_with_initialiser(call_timeout_ms, fn(_default_subject) {
+  actor.new_with_initialiser(call_timeout_ms, fn(subject) {
     let owner = process.self()
     let registry =
       Registry(
         owner: owner,
-        subject: registry_subject(owner),
+        subject: subject,
         readiness: pubsub_native.new_readiness(),
       )
     schedule_recovery(State(
@@ -168,18 +186,6 @@ pub fn start(
   })
   |> actor.on_message(handle_message)
   |> actor.start
-}
-
-// nolint: unused_exports -- startup adapter invoked from Erlang
-/// Obtain the actor's captured readiness handle once during OTP startup.
-///
-/// Queries never repeat this call and cannot adopt a replacement registry.
-pub fn from_pid(pid: process.Pid) -> Result(Registry, error.CallError) {
-  call(registry_subject(pid), call_timeout_ms, GetRegistry)
-}
-
-fn registry_subject(pid: process.Pid) -> process.Subject(Message) {
-  pubsub_native.subject_for_pid(pid, atom.create("pubsub_memberships"))
 }
 
 /// Return the original process that owns a registry, even after it exits.
@@ -264,7 +270,7 @@ pub fn set_membership(
   case update_intent(intent, topic, joined) {
     False -> Ok(Nil)
     True ->
-      case send(registry.subject, SyncOwner(process.self(), intent)) {
+      case send(registry, SyncOwner(process.self(), intent)) {
         True -> Ok(Nil)
         False -> Error(Nil)
       }
@@ -282,10 +288,6 @@ fn handle_message(
   message: Message,
 ) -> actor.Next(State, Message) {
   case message {
-    GetRegistry(reply) -> {
-      process.send(reply, state.registry)
-      actor.continue(state)
-    }
     Ready(reply) ->
       reply_with(Some(reply), synchronise(state, fn(_) { Ok(Nil) }))
     Join(topic, owner, reply) -> handle_join(state, topic, owner, reply)
@@ -720,12 +722,28 @@ fn replay_owners(
   scope: atom.Atom,
   owners: Dict(process.Pid, Owner),
 ) -> Result(Nil, RegistryError) {
-  dict.fold(owners, Ok(Nil), fn(result, _, owner) {
-    use _ <- result.try(result)
-    list.fold(set.to_list(owner.topics), Ok(Nil), fn(result, topic) {
-      use _ <- result.try(result)
-      join_once(scope, topic, owner.pid)
+  let topics =
+    dict.fold(owners, dict.new(), fn(topics, _, owner) {
+      set.fold(owner.topics, topics, fn(topics, topic) {
+        dict.upsert(topics, topic, fn(members) {
+          [owner.pid, ..option.unwrap(members, [])]
+        })
+      })
     })
+  dict.fold(topics, Ok(Nil), fn(result, topic, desired) {
+    use _ <- result.try(result)
+    use members <- result.try(
+      pubsub_native.try_local_members(scope, topic)
+      |> result.map_error(PgUnavailable),
+    )
+    let existing = set.from_list(members)
+    let missing = list.filter(desired, fn(pid) { !set.contains(existing, pid) })
+    case missing {
+      [] -> Ok(Nil)
+      _ ->
+        pubsub_native.try_join_many(scope, topic, missing)
+        |> result.map_error(PgUnavailable)
+    }
   })
 }
 

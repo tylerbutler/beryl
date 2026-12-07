@@ -94,6 +94,24 @@ pub type FrameKind {
 
 WebSocket data frame kinds.
 
+#### Constructors
+
+##### `TextFrame`
+
+```gleam
+TextFrame
+```
+
+A WebSocket text data frame.
+
+##### `BinaryFrame`
+
+```gleam
+BinaryFrame
+```
+
+A WebSocket binary data frame.
+
 <div class="api-entry-anchor" id="api-type-frameoutcome" aria-hidden="true"></div>
 
 ### `FrameOutcome`
@@ -109,6 +127,48 @@ pub type FrameOutcome {
 ```
 
 Closed terminal outcomes for inbound frame processing.
+
+#### Constructors
+
+##### `FrameRouted`
+
+```gleam
+FrameRouted
+```
+
+The runtime admitted the frame's decoded message or raw binary data.
+
+##### `FrameOversized`
+
+```gleam
+FrameOversized
+```
+
+The frame exceeded the configured inbound byte limit.
+
+##### `FrameRateLimited`
+
+```gleam
+FrameRateLimited
+```
+
+The per-connection frame-rate limiter dropped the frame.
+
+##### `FrameDecodeFailed`
+
+```gleam
+FrameDecodeFailed
+```
+
+The active codec could not decode the frame.
+
+##### `FrameAdmissionRejected`
+
+```gleam
+FrameAdmissionRejected
+```
+
+The runtime rejected admission and the connection must close.
 
 <div class="api-entry-anchor" id="api-type-telemetry" aria-hidden="true"></div>
 
@@ -141,6 +201,32 @@ WebSocket transport implementations in beryl's telemetry schema.
  The fixed labels are `mist`, `ewe`, and `custom`. All third-party
  transports use `Custom`; implementation names cannot become metric labels.
 
+#### Constructors
+
+##### `Mist`
+
+```gleam
+Mist
+```
+
+The Mist transport, with the `mist` metric label.
+
+##### `Ewe`
+
+```gleam
+Ewe
+```
+
+The Ewe transport, with the `ewe` metric label.
+
+##### `Custom`
+
+```gleam
+Custom
+```
+
+A third-party transport, with the fixed `custom` metric label.
+
 <div class="api-entry-anchor" id="api-type-upgradeoutcome" aria-hidden="true"></div>
 
 ### `UpgradeOutcome`
@@ -162,6 +248,46 @@ Closed terminal outcomes for a matched WebSocket upgrade.
 
 #### Constructors
 
+##### `UpgradeSucceeded`
+
+```gleam
+UpgradeSucceeded
+```
+
+The transport's handshake response completed without an HTTP error status.
+
+##### `OriginRejected`
+
+```gleam
+OriginRejected
+```
+
+The request failed the configured origin policy.
+
+##### `VersionRejected`
+
+```gleam
+VersionRejected
+```
+
+The request specified an unsupported wire protocol version.
+
+##### `AuthenticationRejected`
+
+```gleam
+AuthenticationRejected
+```
+
+The configured `on_connect` callback rejected the connection.
+
+##### `CapacityRejected`
+
+```gleam
+CapacityRejected
+```
+
+Connection-slot admission failed, including connection-rate limits.
+
 ##### `ClientIpUnavailable`
 
 ```gleam
@@ -177,6 +303,14 @@ ClientIpExtractionFailed
 ```
 
 The configured client-IP extractor failed.
+
+##### `HandshakeFailed`
+
+```gleam
+HandshakeFailed
+```
+
+The server returned an HTTP error response from the handshake.
 
 ## Type aliases
 

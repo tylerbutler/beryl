@@ -1,8 +1,7 @@
 -module(beryl_ffi).
 -export([logging_debug_enabled/0,
-         stop_supervisor/1, rescue/1,
+         rescue/1,
          actor_call/3, with_reply_subject/1,
-         connection_limit_send/2,
          pin_subject/1, consume_work_available/1]).
 
 logging_debug_enabled() ->
@@ -134,6 +133,9 @@ with_reply_subject(Action) ->
 
 %% The reply alias drops late responses; the monitor distinguishes owner death
 %% from timeout. Both are removed on every exit path.
+actor_call(_Subject, Timeout, _Request)
+        when not is_integer(Timeout); Timeout < 1; Timeout > 4294967295 ->
+    {error, {call_invalid_timeout, Timeout}};
 actor_call(Subject, Timeout, Request) ->
     case connection_limit_subject_owner(Subject) of
         undefined ->
@@ -149,7 +151,7 @@ actor_call(Subject, Timeout, Request) ->
                     {Tag, Value} -> {ok, Value};
                     {'DOWN', Monitor, process, Owner, Reason} ->
                         {error, {call_down, gleam_erlang_ffi:cast_exit_reason(Reason)}}
-                after max(0, Timeout) ->
+                after Timeout ->
                     {error, call_timed_out}
                 end
             after
@@ -159,19 +161,14 @@ actor_call(Subject, Timeout, Request) ->
             end
     end.
 
-connection_limit_send(Subject, Message) ->
-    case connection_limit_subject_owner(Subject) of
-        undefined -> false;
-        Owner ->
-            Owner ! connection_limit_subject_message(Subject, Message),
-            true
-    end.
-
-connection_limit_subject_owner({subject, Owner, _Tag}) ->
+connection_limit_subject_owner({subject, Owner, _Tag})
+        when is_pid(Owner), node(Owner) =:= node() ->
     case is_process_alive(Owner) of
         true -> Owner;
         false -> undefined
     end;
+connection_limit_subject_owner({subject, _Owner, _Tag}) ->
+    undefined;
 connection_limit_subject_owner({named_subject, Name}) ->
     whereis(Name).
 
@@ -179,20 +176,3 @@ connection_limit_subject_message({subject, _Owner, Tag}, Message) ->
     {Tag, Message};
 connection_limit_subject_message({named_subject, Name}, Message) ->
     {Name, Message}.
-
-%% Stop a supervisor process cleanly.
-%% Unlinks first so the calling process is not affected, then sends
-%% a shutdown exit signal which the supervisor handles by terminating
-%% all children before itself.
-stop_supervisor(Pid) ->
-    erlang:unlink(Pid),
-    MRef = erlang:monitor(process, Pid),
-    erlang:exit(Pid, shutdown),
-    receive
-        {'DOWN', MRef, process, Pid, _Reason} -> nil
-    after
-        5000 ->
-            erlang:demonitor(MRef, [flush]),
-            erlang:exit(Pid, kill),
-            nil
-    end.

@@ -28,6 +28,7 @@ Shared beryl-owned error helpers.
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
   <ul>
+<li><a href="#api-function-actor_start_error_to_start_failure"><code>actor_start_error_to_start_failure</code></a></li>
 <li><a href="#api-function-describe_call_error"><code>describe_call_error</code></a></li>
 <li><a href="#api-function-describe_operation_failure"><code>describe_operation_failure</code></a></li>
 <li><a href="#api-function-describe_start_failure"><code>describe_start_failure</code></a></li>
@@ -47,10 +48,48 @@ pub type CallError {
   CallUnavailable
   CallDown(reason: process.ExitReason)
   CallTimedOut
+  CallInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 A synchronous actor call could not obtain a reply.
+
+ Exhaustive matches must include `CallInvalidTimeout`, even when the
+ configured timeout is known to be valid.
+
+#### Constructors
+
+##### `CallUnavailable`
+
+```gleam
+CallUnavailable
+```
+
+The actor could not be reached for the call.
+
+##### `CallDown`
+
+```gleam
+CallDown(reason: process.ExitReason)
+```
+
+The actor exited before replying.
+
+##### `CallTimedOut`
+
+```gleam
+CallTimedOut
+```
+
+The actor did not reply before the call deadline.
+
+##### `CallInvalidTimeout`
+
+```gleam
+CallInvalidTimeout(timeout_milliseconds: Int)
+```
+
+The timeout is outside the supported range of 1..4_294_967_295 ms.
 
 <div class="api-entry-anchor" id="api-type-operationfailure" aria-hidden="true"></div>
 
@@ -79,6 +118,16 @@ A stable description of an internal beryl actor startup failure.
  dependency-specific error constructors.
 
 ## Functions
+
+<div class="api-entry-anchor" id="api-function-actor_start_error_to_start_failure" aria-hidden="true"></div>
+
+### `actor_start_error_to_start_failure`
+
+```gleam
+pub fn actor_start_error_to_start_failure(actor.StartError) -> StartFailure
+```
+
+Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
 
 <div class="api-entry-anchor" id="api-function-describe_call_error" aria-hidden="true"></div>
 
@@ -122,4 +171,4 @@ Return a human-readable description of a startup failure.
 pub fn from_actor_start_error(actor.StartError) -> StartFailure
 ```
 
-Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
+Compatibility alias for `actor_start_error_to_start_failure`.

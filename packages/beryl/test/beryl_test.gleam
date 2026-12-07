@@ -50,7 +50,7 @@ pub fn main() -> Nil {
       )
       |> unitest.run
     }
-    _ -> unitest.main()
+    Ok(_) | Error(Nil) -> unitest.main()
   }
 }
 
@@ -217,6 +217,25 @@ pub fn segment_wildcard_matches_same_shape_topics_test() -> Nil {
   |> should.be_false
 }
 
+pub fn segment_wildcard_preserves_utf_and_empty_segment_matching_test() -> Nil {
+  let pattern = topic.SegmentWildcard(["\u{623f}", "*", "ops"])
+  [
+    #("\u{623f}:\u{1f600}:ops", True),
+    #("\u{623f}::ops", True),
+    #("\u{623f}:ops", False),
+    #("\u{623f}:a:ops:extra", False),
+    #("other:a:ops", False),
+    #("\u{623f}:a:view", False),
+  ]
+  |> list.each(fn(input) {
+    topic.matches(pattern, input.0) |> should.equal(input.1)
+  })
+  topic.matches(topic.SegmentWildcard([]), "") |> should.be_false()
+  topic.matches(topic.SegmentWildcard(["*"]), "") |> should.be_true()
+  topic.extract_wildcards(pattern, "\u{623f}:\u{1f600}:ops")
+  |> should.equal(Ok(["\u{1f600}"]))
+}
+
 pub fn tenant_trailing_wildcard_matches_documents_test() -> Nil {
   let pattern = topic.parse_pattern("document:tenant-a:*")
 
@@ -347,6 +366,9 @@ pub fn sanitize_for_log_test() -> Nil {
 
   topic.sanitize_for_log("room:\u{007F}lobby")
   |> should.equal("room:?lobby")
+
+  topic.sanitize_for_log("\u{007e}\u{0080}\u{009f}\u{00a0}")
+  |> should.equal("\u{007e}??\u{00a0}")
 
   topic.sanitize_for_log("")
   |> should.equal("")
@@ -539,7 +561,7 @@ pub fn start_failure_description_is_public_test() -> Nil {
 
 pub fn start_failure_description_retains_abnormal_exit_reason_test() -> Nil {
   actor.InitExited(process.Abnormal(dynamic.string("worker exploded")))
-  |> beryl_error.from_actor_start_error
+  |> beryl_error.actor_start_error_to_start_failure
   |> beryl_error.describe_start_failure
   |> string.contains("worker exploded")
   |> should.be_true
@@ -548,7 +570,7 @@ pub fn start_failure_description_retains_abnormal_exit_reason_test() -> Nil {
 pub fn start_failure_description_bounds_large_exit_reasons_test() -> Nil {
   let description =
     actor.InitExited(process.Abnormal(dynamic.string(string.repeat("x", 4096))))
-    |> beryl_error.from_actor_start_error
+    |> beryl_error.actor_start_error_to_start_failure
     |> beryl_error.describe_start_failure
   let prefix = "actor init exited: abnormal: "
 

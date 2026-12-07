@@ -4,6 +4,7 @@ import beryl/internal
 import gleam/erlang/process
 import gleam/list
 import gleam/otp/static_supervisor
+import gleam/otp/system
 import gleam/set
 import gleeunit/should
 import test_helper
@@ -21,6 +22,35 @@ fn actor_call(
   timeout: Int,
   request: fn(process.Subject(Nil)) -> process.Subject(Nil),
 ) -> Result(Nil, error.CallError)
+
+@external(erlang, "beryl_pubsub_test_ffi", "subject_owner_rejection")
+fn subject_owner_rejection(mode: String) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "local_subject_owners")
+fn local_subject_owners() -> Nil
+
+pub fn actor_call_reject_remote_subject_owner_test() -> Nil {
+  test_helper.with_isolated_caller(2000, fn() {
+    subject_owner_rejection("remote")
+  })
+}
+
+pub fn actor_call_reject_non_pid_subject_owners_test() -> Nil {
+  test_helper.with_isolated_caller(2000, fn() {
+    subject_owner_rejection("non_pid")
+  })
+}
+
+pub fn actor_call_reject_dead_subject_owner_test() -> Nil {
+  test_helper.with_isolated_caller(2000, fn() {
+    subject_owner_rejection("dead")
+  })
+}
+
+pub fn actor_call_preserve_local_and_named_subjects_test() -> Nil {
+  use <- unitest.tag("serial")
+  test_helper.with_isolated_caller(2000, local_subject_owners)
+}
 
 pub fn actor_call_retains_down_reason_and_cleans_up_test() -> Nil {
   let monitors = test_helper.monitor_count(process.self())
@@ -88,6 +118,80 @@ pub fn configured_call_timeout_is_used_test() -> Nil {
     group.list_groups(groups)
     |> should.equal(Error(group.GroupCallFailed(error.CallTimedOut)))
   })
+}
+
+pub fn invalid_call_timeouts_do_not_construct_or_dispatch_requests_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  list.each([-1, 0, 4_294_967_296, 5_184_000_000], fn(timeout) {
+    let monitors = test_helper.monitor_count(process.self())
+    let messages = test_helper.mailbox_length(process.self())
+    actor_call(process.new_subject(), timeout, fn(_) {
+      panic as "invalid timeout invoked request construction"
+    })
+    |> should.equal(Error(error.CallInvalidTimeout(timeout)))
+    test_helper.monitor_count(process.self()) |> should.equal(monitors)
+    test_helper.mailbox_length(process.self()) |> should.equal(messages)
+
+    let #(groups, spec) =
+      group.default_config()
+      |> group.with_call_timeout(timeout)
+      |> group.supervised_with_config
+    let assert Ok(root) =
+      static_supervisor.new(static_supervisor.OneForOne)
+      |> static_supervisor.add(spec)
+      |> static_supervisor.start()
+    let assert Ok(owner) = process.subject_owner(group.subject(groups))
+    let _state = system.get_state(owner)
+    with_suspended(owner, fn() {
+      let before = test_helper.mailbox_length(owner)
+      let monitors = test_helper.monitor_count(process.self())
+      let messages = test_helper.mailbox_length(process.self())
+      let failure = group.GroupCallFailed(error.CallInvalidTimeout(timeout))
+      group.create(groups, "new") |> should.equal(Error(failure))
+      group.delete(groups, "existing") |> should.equal(Error(failure))
+      group.add(groups, "existing", "room:lobby")
+      |> should.equal(Error(failure))
+      group.remove(groups, "existing", "room:lobby")
+      |> should.equal(Error(failure))
+      group.topics(groups, "existing") |> should.equal(Error(failure))
+      group.list_groups(groups) |> should.equal(Error(failure))
+      test_helper.mailbox_length(owner) |> should.equal(before)
+      test_helper.monitor_count(process.self()) |> should.equal(monitors)
+      test_helper.mailbox_length(process.self()) |> should.equal(messages)
+    })
+    test_helper.monitor_count(process.self()) |> should.equal(monitors)
+    test_helper.mailbox_length(process.self()) |> should.equal(messages)
+    process.is_alive(owner) |> should.be_true
+    stop_test_supervisor(root.pid)
+  })
+}
+
+pub fn maximum_call_timeout_succeeds_with_a_responsive_actor_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  actor_call(call_target("success"), 4_294_967_295, fn(reply) { reply })
+  |> should.equal(Ok(Nil))
+  let #(groups, spec) =
+    group.default_config()
+    |> group.with_call_timeout(4_294_967_295)
+    |> group.supervised_with_config
+  let assert Ok(root) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(spec)
+    |> static_supervisor.start()
+  group.create(groups, "new") |> should.equal(Ok(Nil))
+  group.list_groups(groups) |> should.equal(Ok(["new"]))
+  stop_test_supervisor(root.pid)
+}
+
+fn stop_test_supervisor(pid: process.Pid) -> Nil {
+  let monitor = process.monitor(pid)
+  process.unlink(pid)
+  process.kill(pid)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down })
+  |> process.selector_receive(1000)
+  |> should.be_ok
+  Nil
 }
 
 pub fn group_timeouts_drop_monitors_and_late_replies_test() -> Nil {

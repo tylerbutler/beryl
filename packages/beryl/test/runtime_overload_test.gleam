@@ -69,7 +69,11 @@ pub fn rejected_socket_closer_does_not_block_or_kill_router_test() -> Nil {
               process.receive(release, 2000) |> should.equal(Ok(Nil))
               socket.Next(model, [])
             }
-            _ -> app_test_helper.accepting_update(model, input)
+            socket.Join(..)
+            | socket.Message(..)
+            | socket.Binary(..)
+            | socket.Closed(..) ->
+              app_test_helper.accepting_update(model, input)
           }
         },
       )
@@ -174,7 +178,11 @@ fn rejected_broadcast_aborts_later_effects(disconnect_first: Bool) -> Nil {
               socket.Push(topic, "unexpected", json.null()),
             ])
           }
-          _ -> app_test_helper.accepting_update(model, input)
+          socket.Join(..)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> app_test_helper.accepting_update(model, input)
         }
       },
     )
@@ -439,7 +447,11 @@ fn rejected_index_closes(disconnect_first: Bool) -> Nil {
               socket.Broadcast("room:a", "unexpected", json.null()),
             ])
           }
-          _ -> app_test_helper.accepting_update(model, input)
+          socket.Join(..)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> app_test_helper.accepting_update(model, input)
         }
       },
     )
@@ -696,7 +708,10 @@ pub fn shutdown_sends_one_terminal_request_per_socket_test() -> Nil {
             process.receive_forever(release)
             socket.Next(id, [])
           }
-          _ -> socket.Next(id, [])
+          socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> socket.Next(id, [])
         }
       },
     )
@@ -800,7 +815,10 @@ pub fn discarded_ignored_and_broadcast_refs_reclaim_socket_capacity_test() -> Ni
             ])
           socket.Message(_, _, _, option.Some(ref)) ->
             socket.Next(model, [socket.DiscardReply(ref)])
-          _ -> socket.Next(model, [])
+          socket.Message(_, _, _, option.None)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> socket.Next(model, [])
         }
       },
     )
@@ -857,7 +875,10 @@ pub fn repeated_disconnects_coalesce_while_callback_is_blocked_test() -> Nil {
             process.receive_forever(release)
             socket.Next(model, [])
           }
-          _ -> app_test_helper.accepting_update(model, input)
+          socket.Join(..)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..) -> app_test_helper.accepting_update(model, input)
         }
       },
     )
@@ -920,7 +941,9 @@ pub fn disconnect_drains_socket_and_router_input_before_closed_test() -> Nil {
             process.send(events, "closed:" <> topic)
             socket.Next(model, [])
           }
-          _ -> socket.Next(model, [])
+          socket.Message(_, _, _, option.None)
+          | socket.Binary(..)
+          | socket.Info(..) -> socket.Next(model, [])
         }
       },
     )

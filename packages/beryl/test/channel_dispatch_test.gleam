@@ -59,7 +59,7 @@ fn labelled_handler(pattern: String, label: String) -> channel.Handler {
   })
 }
 
-fn params_handler(pattern: String) -> channel.Handler {
+fn parameters_handler(pattern: String) -> channel.Handler {
   channel.handler(pattern, fn(context) {
     channel.accept(Nil)
     |> channel.with_reply(
@@ -252,8 +252,8 @@ pub fn a_multi_segment_pattern_only_matches_its_own_shape_test() -> Nil {
 pub fn join_context_contains_wildcard_captures_in_pattern_order_test() -> Nil {
   let channels =
     start([
-      params_handler("room:lobby"),
-      params_handler("document:*:*"),
+      parameters_handler("room:lobby"),
+      parameters_handler("document:*:*"),
     ])
   let frames = helper.connect(channels, "s1")
 

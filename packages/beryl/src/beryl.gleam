@@ -712,6 +712,7 @@ pub fn warn_if_unprotected(config: Config) -> Nil {
     && config.message_rate <= 0
     && config.join_rate <= 0
     && config.channel_rate <= 0
+    && !list.any(config.topic_rates, fn(entry) { option.is_some(entry.1) })
   use <- bool.guard(when: !unprotected, return: Nil)
   internal.configured_logger("beryl", internal_logging_config(config.logging))
   |> log.warn("No abuse controls configured", [
@@ -805,6 +806,7 @@ pub type StatsError {
   StatsRuntimeUnavailable
   StatsRequestTimedOut
   StatsAdmissionRejected(overload.AdmissionError)
+  StatsInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// The wire codec configured for this system.
@@ -882,6 +884,9 @@ pub type ConnectionLimit {
 }
 
 /// Errors when stopping a beryl system with [`stop`](#stop).
+///
+/// Exhaustive matches must include `StopInvalidTimeout`, although `stop`
+/// uses a fixed valid timeout.
 pub type StopError {
   /// The handle referred to a system that was not running: it was never
   /// started (for example, a `supervised` handle whose supervisor was never
@@ -891,6 +896,8 @@ pub type StopError {
   /// The runtime did not acknowledge the stop request within the shutdown
   /// window. The system may still be terminating.
   StopTimeout
+  /// The internal stop request timeout was invalid; no request was admitted.
+  StopInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// Validate a [`Config`](#config) without starting processes or allocating
@@ -926,7 +933,7 @@ pub fn validate_config(config: Config) -> Result(Nil, ConfigError) {
     )),
   )
   use _ <- result.try(
-    runtime.protocol_config(to_runtime_config(config))
+    runtime.protocol_config(config_to_runtime_config(config))
     |> result.map_error(InvalidProtocolConfig),
   )
   use _ <- result.try(validate_rate_limit(
@@ -1226,7 +1233,7 @@ fn child_spec_supervisor(
   // factory restarts under the same name to accept new connections.
   let factory_child =
     runtime.socket_factory_child(
-      config: to_runtime_config(config),
+      config: config_to_runtime_config(config),
       init: init,
       update: update,
       open_worker: open_worker,
@@ -1238,7 +1245,7 @@ fn child_spec_supervisor(
   let runtime_child =
     supervision.worker(fn() {
       runtime.start_named(
-        to_runtime_config(config),
+        config_to_runtime_config(config),
         name: runtime_name,
         pubsub: config.pubsub,
         init: init,
@@ -1318,6 +1325,8 @@ fn finish_socket_admission(
         overload.AdmissionRejected(reason) -> overload.describe(reason)
         overload.OwnerUnavailable -> "runtime owner exited"
         overload.RequestTimedOut -> "request timed out"
+        overload.RequestInvalidTimeout(timeout) ->
+          "invalid request timeout: " <> int.to_string(timeout) <> " ms"
       }
       logger
       |> log.warn("Socket admission failed", [#("reason", reason)])
@@ -1452,6 +1461,8 @@ fn app_handle(
               Error(StatsAdmissionRejected(error))
             Error(overload.RequestTimedOut) -> Error(StatsRequestTimedOut)
             Error(overload.OwnerUnavailable) -> Error(StatsRuntimeUnavailable)
+            Error(overload.RequestInvalidTimeout(timeout)) ->
+              Error(StatsInvalidTimeout(timeout))
           }
       }
     },
@@ -1497,6 +1508,8 @@ fn request_runtime_stop(
     Error(overload.AdmissionRejected(_)) | Error(overload.OwnerUnavailable) ->
       internal.result_error(NotRunning)
     Error(overload.RequestTimedOut) -> internal.result_error(StopTimeout)
+    Error(overload.RequestInvalidTimeout(timeout)) ->
+      internal.result_error(StopInvalidTimeout(timeout))
     Ok(#(app_supervisor.StopAccepted, owner)) -> {
       let monitor = process.monitor(owner)
       let selector = process.new_selector() |> process.select(finished)
@@ -1516,9 +1529,9 @@ fn stop_runtime(
   subject: Subject(runtime.Message(message)),
   finished: Subject(app_supervisor.StopCompletion),
 ) -> Result(process.Monitor, Nil) {
-  case process.subject_owner(subject) {
+  case internal.pin_subject(subject) {
     Error(Nil) -> Error(Nil)
-    Ok(pid) -> {
+    Ok(#(subject, pid)) -> {
       let monitor = process.monitor(pid)
       process.send(subject, runtime.Stop(finished))
       Ok(monitor)
@@ -1563,7 +1576,7 @@ pub fn app_socket_factory_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   sockets.app.socket_factory_owner()
 }
 
-fn to_runtime_config(config: Config) -> runtime.Config {
+fn config_to_runtime_config(config: Config) -> runtime.Config {
   runtime.Config(
     codec: config.codec,
     heartbeat_timeout_ms: config.heartbeat_timeout_ms,

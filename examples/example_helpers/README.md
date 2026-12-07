@@ -22,6 +22,8 @@ the payload, color, and static-response functions.
   capped-room admission and monitors session owners.
 - `src/example_session_presence_ffi.erl:new_store` creates an ETS set keyed
   by topic/session pairs.
+- Counts and snapshots scan keys across all topics. Snapshots filter and
+  project inside ETS, which avoids copying unrelated topics' payloads.
 - `src/example_helper/static.gleam:match_prefix` compares whole path segments.
 
 ## Side effects

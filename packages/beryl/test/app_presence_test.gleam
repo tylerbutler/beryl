@@ -37,6 +37,16 @@ fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
 /// snapshot; "untrack" untracks and re-broadcasts; "who" pushes a snapshot
 /// to the requesting socket only.
 fn start_system(presence_handle: presence.Presence) -> beryl.Sockets {
+  start_system_with_metadata(
+    presence_handle,
+    json.object([#("status", json.string("online"))]),
+  )
+}
+
+fn start_system_with_metadata(
+  presence_handle: presence.Presence,
+  metadata: json.Json,
+) -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start_app(
       beryl.config(wire.phoenix_codec())
@@ -47,11 +57,7 @@ fn start_system(presence_handle: presence.Presence) -> beryl.Sockets {
           Join(topic, _payload, ref) ->
             Next(model, [
               AcceptJoin(ref, None),
-              PresenceTrack(
-                topic,
-                "user:1",
-                json.object([#("status", json.string("online"))]),
-              ),
+              PresenceTrack(topic, "user:1", metadata),
               BroadcastPresence(topic, "presence_list", encode_users),
             ])
           Message(topic, "untrack", _payload, _ref) ->
@@ -69,6 +75,106 @@ fn start_system(presence_handle: presence.Presence) -> beryl.Sockets {
       },
     )
   channels
+}
+
+pub fn deep_presence_metadata_keeps_sessions_distinct_and_rejects_overflow_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let assert Ok(tracker) =
+    presence.start(presence.default_config("deep-runtime-metadata"))
+  let nested =
+    list.fold(list.repeat(Nil, 64), json.string("leaf"), fn(value, _) {
+      json.object([#("nested", value)])
+    })
+  let metadata =
+    json.object([
+      #("phx_ref", json.string("client-ref")),
+      #("value", nested),
+    ])
+  let channels = start_system_with_metadata(tracker, metadata)
+  let first = app_test_helper.connect(channels, "s1")
+  app_test_helper.join(channels, "s1", "room:a", "jr-1", "r-1")
+  let _reply = app_test_helper.recv(first)
+  let first_join = app_test_helper.recv(first)
+  let _snapshot = app_test_helper.recv(first)
+  let second = app_test_helper.connect(channels, "s2")
+  app_test_helper.join(channels, "s2", "room:a", "jr-2", "r-2")
+  let _reply = app_test_helper.recv(second)
+  let _diff = app_test_helper.recv(second)
+  let _snapshot = app_test_helper.recv(second)
+  let second_join = app_test_helper.recv(first)
+  let _snapshot = app_test_helper.recv(first)
+  let first_refs = diff_refs(first_join, "joins")
+  let second_refs = diff_refs(second_join, "joins")
+  let assert [first_ref] = first_refs
+  let assert [second_ref] = second_refs
+  { first_ref != second_ref } |> should.be_true
+  first_ref |> should.not_equal("client-ref")
+  second_ref |> should.not_equal("client-ref")
+
+  let invalid =
+    start_system_with_metadata(
+      tracker,
+      json.object([
+        #("phx_ref", json.string("client-ref")),
+        #("value", json.object([#("nested", nested)])),
+      ]),
+    )
+  let rejected = app_test_helper.connect(invalid, "rejected")
+  app_test_helper.join(invalid, "rejected", "room:a", "jr-bad", "r-bad")
+  let _reply = app_test_helper.recv(rejected)
+  let snapshot = app_test_helper.recv(rejected)
+  snapshot |> string.contains("presence_list") |> should.be_true
+  presence_entries(tracker, "room:a") |> list.length |> should.equal(2)
+  app_test_helper.recv_none(first)
+  app_test_helper.recv_none(second)
+  app_test_helper.recv_none(rejected)
+
+  app_test_helper.route(
+    channels,
+    "s1",
+    "[\"jr-1\",\"r-leave\",\"room:a\",\"phx_leave\",{}]",
+  )
+  let leave = app_test_helper.recv(second)
+  diff_refs(leave, "leaves") |> should.equal(first_refs)
+  diff_refs(leave, "joins") |> should.equal([])
+  let assert [remaining] = presence_entries(tracker, "room:a")
+  json.parse(
+    json.to_string(remaining.metadata),
+    decode.field("phx_ref", decode.string, decode.success),
+  )
+  |> should.equal(Ok(second_ref))
+  beryl.stop(invalid) |> should.equal(Ok(Nil))
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  test_helper.wait_until(
+    fn() { presence_entries(tracker, "room:a") == [] },
+    1000,
+    5,
+  )
+  test_helper.kill_presence(tracker)
+}
+
+fn diff_refs(frame: String, side: String) -> List(String) {
+  let assert Ok(refs) =
+    json.parse(frame, {
+      use refs <- decode.field(4, {
+        use refs <- decode.field(side, {
+          use refs <- decode.optional_field(
+            "user:1",
+            [],
+            decode.field(
+              "metas",
+              decode.list(decode.field("phx_ref", decode.string, decode.success)),
+              decode.success,
+            ),
+          )
+          decode.success(refs)
+        })
+        decode.success(refs)
+      })
+      decode.success(refs)
+    })
+  refs
 }
 
 pub fn presence_track_updates_actor_and_broadcasts_diff_test() -> Nil {

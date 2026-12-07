@@ -36,12 +36,12 @@ pub fn connect(
   let socket = phoenix.new_socket(url)
   let channel = phoenix.channel(socket, topic, json.object([]))
   let subscriptions = [
-    phoenix.on_close(socket, fn(_) { on_event(Reconnecting) }),
-    phoenix.on_error(socket, fn(_) { on_event(Reconnecting) }),
-    phoenix.on_channel_close(channel, fn(_) {
+    phoenix.on_close(socket, fn() { on_event(Reconnecting) }),
+    phoenix.on_error(socket, fn() { on_event(Reconnecting) }),
+    phoenix.on_channel_close(channel, fn() {
       on_event(Disconnected("The channel closed."))
     }),
-    phoenix.on_channel_error(channel, fn(_) { on_event(Reconnecting) }),
+    phoenix.on_channel_error(channel, fn() { on_event(Reconnecting) }),
     phoenix.on_message(channel, "presence_state", fn(payload) {
       case presence.decode_state(payload) {
         Ok(event) -> on_event(Presence(event))

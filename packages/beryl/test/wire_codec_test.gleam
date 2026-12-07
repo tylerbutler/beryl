@@ -102,6 +102,36 @@ pub fn phoenix_codec_uses_native_when_env_is_unknown_test() -> Nil {
   })
 }
 
+pub fn phoenix_decode_errors_preserve_field_paths_and_order_test() -> Nil {
+  [
+    #("{}", "Expected List, found Dict"),
+    #(
+      "[null,null,\"t\",\"e\"]",
+      "Expected array of 5 elements [join_ref, ref, topic, event, payload], found List",
+    ),
+    #(
+      "[null,null,\"t\",\"e\",null,0]",
+      "Expected array of 5 elements [join_ref, ref, topic, event, payload], found List",
+    ),
+    #(
+      "[1,false,{},[],null]",
+      "Expected String at index 0, found Int; Expected String at index 1, found Bool; Expected String at index 2, found Dict; Expected String at index 3, found List",
+    ),
+    #(
+      "[null,1,2,false,{}]",
+      "Expected String at index 1, found Int; Expected String at index 2, found Int; Expected String at index 3, found Bool",
+    ),
+    #(
+      "[null,null,null,null,{}]",
+      "Expected String at index 2, found Nil; Expected String at index 3, found Nil",
+    ),
+  ]
+  |> list.each(fn(input) {
+    wire.decode_message(input.0)
+    |> should.equal(Error(codec.InvalidFormat(input.1)))
+  })
+}
+
 pub fn phoenix_codec_preserves_missing_ref_reply_shape_test() -> Nil {
   let phoenix = wire.phoenix_codec()
 
@@ -390,6 +420,18 @@ pub fn dynamic_to_json_decodes_nested_json_values_test() -> Nil {
   json.to_string(json_value) |> should.equal(encoded)
 }
 
+pub fn dynamic_to_json_preserves_scalar_types_test() -> Nil {
+  ["\"text\"", "1", "1.0", "-0.0", "true", "false", "null"]
+  |> list.each(fn(encoded) {
+    let assert Ok(payload) = json.parse(encoded, decode.dynamic)
+    let assert Ok(converted) = wire.dynamic_to_json(payload)
+    json.to_string(converted) |> should.equal(encoded)
+    let message = codec.inbound(None, None, "t", codec.Event("e"), payload)
+    wire.encode(message)
+    |> should.equal(Ok("[null,null,\"t\",\"e\"," <> encoded <> "]"))
+  })
+}
+
 pub fn dynamic_to_json_preserves_unicode_escaping_and_empty_containers_test() -> Nil {
   let text = "\"\\\n\r\t\u{0000}\u{00e9}\u{1f600}"
   let payload =
@@ -472,7 +514,16 @@ pub fn dynamic_to_json_and_inbound_decoding_enforce_exact_depth_limit_test() -> 
     #("{\"sibling\":0,\"child\":", "}"),
   ]
   |> list.each(fn(wrapping) {
-    [#("null", 64), #("[]", 63), #("{}", 63)]
+    [
+      #("null", 64),
+      #("\"leaf\"", 64),
+      #("0", 64),
+      #("1.0", 64),
+      #("true", 64),
+      #("false", 64),
+      #("[]", 63),
+      #("{}", 63),
+    ]
     |> list.each(fn(leaf) {
       let encoded =
         string.repeat(wrapping.0, leaf.1)

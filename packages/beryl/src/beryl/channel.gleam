@@ -90,7 +90,6 @@ import beryl/presence/wire as presence_wire
 import beryl/socket
 import beryl/topic
 import gleam/dynamic
-import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option
@@ -98,6 +97,8 @@ import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
 import gleam/set
+import palabres
+import rasa/table
 
 // ---------------------------------------------------------------------------
 // Supervised channel system
@@ -900,21 +901,22 @@ pub fn handler(
   join: fn(JoinContext(info)) -> JoinResult(state, info),
 ) -> Handler {
   Handler(pattern: pattern, open: fn(context: socket.WorkerContext, parameters) {
-    // This subject transfers typed messages for one join. It stays in this
-    // closure, where `info` remains in scope. Thus, server-side messages keep
-    // their type without erasure.
-    //
-    // A `Sender` does not write to this subject. It puts the typed value in a
-    // function and gives the function to the runtime. The runtime sends the
-    // function to the worker for this join. `on_info` runs the function and
-    // reads the value at its original type in the same turn. No process
-    // mailbox holds the typed value between turns. After the join ends, its
-    // worker no longer exists.
-    let handoff = process.new_subject()
+    // Private to this join's worker; empty between turns and deleted on death.
+    let handoff = table.new() |> table.with_access(table.Private) |> table.build
     let sender =
       Sender(
         send: fn(message) {
-          context.deliver(fn() { process.send(handoff, message) })
+          context.deliver(fn() {
+            case table.delete_first(handoff) {
+              Ok(#(_, Awaiting)) ->
+                table.insert(handoff, Nil, Delivered(message))
+                |> handoff_result(context.topic)
+              // Another join has not armed this handoff, so cannot open mail.
+              Error(Nil) -> Nil
+              Ok(#(_, Delivered(_))) ->
+                handoff_result(Error(Nil), context.topic)
+            }
+          })
         },
         snapshot: context.queue_snapshot,
       )
@@ -929,7 +931,10 @@ pub fn handler(
       )
 
     case join(join_context) {
-      JoinRejected(reason) -> socket.WorkerRejected(reason: reason)
+      JoinRejected(reason) -> {
+        table.drop(handoff) |> handoff_result(context.topic)
+        socket.WorkerRejected(reason: reason)
+      }
       JoinAccepted(state, callbacks, reply, actions) ->
         socket.WorkerAccepted(
           reply: reply,
@@ -950,12 +955,11 @@ pub fn handler(
 
 /// Seal an accepted channel into the runtime's worker contract.
 ///
-/// The worker process owns `handoff`. A handler runs `open` during worker
-/// initialization. `on_info` reads each `Mail` at its original type in the
-/// same turn. Another join cannot read it.
+/// Arm only the current join's handoff, then consume its typed value before
+/// invoking the current callback. A callback failure leaves no stored payload.
 fn live(
   channel: SealedChannel(info),
-  handoff: process.Subject(info),
+  handoff: table.Table(Nil, Handoff(info)),
   topic: String,
 ) -> socket.Worker {
   socket.Worker(
@@ -964,32 +968,51 @@ fn live(
       |> channel.on_message
       |> step(handoff, topic)
     },
-    on_info: fn(mail) {
-      // Open and consume the value in the same turn. No other code can read
-      // the typed value.
+    on_info: fn(mail) { dispatch_info(channel, handoff, topic, mail) },
+    on_presence: option.map(channel.on_presence, fn(handle) {
+      fn(event) { step(handle(event), handoff, topic) }
+    }),
+    on_terminate: fn(reason) {
+      table.drop(handoff) |> handoff_result(topic)
+      effects(topic, channel.on_terminate(reason))
+    },
+  )
+}
+
+fn dispatch_info(
+  channel: SealedChannel(info),
+  handoff: table.Table(Nil, Handoff(info)),
+  topic: String,
+  mail: socket.Mail,
+) -> socket.WorkerStep {
+  case table.insert(handoff, Nil, Awaiting) {
+    Error(Nil) -> {
+      handoff_result(Error(Nil), topic)
+      socket.WorkerClose(effects: [])
+    }
+    Ok(Nil) -> {
       mail()
-      case process.receive(handoff, 0) {
-        Ok(message) -> step(channel.on_info(message), handoff, topic)
-        // `deliver` targets this worker and puts one message on `handoff`.
-        // Thus, this branch is not reachable. Keep the worker unchanged if
-        // the invariant fails.
-        Error(Nil) ->
+      case table.delete_first(handoff) {
+        Ok(#(_, Delivered(message))) ->
+          step(channel.on_info(message), handoff, topic)
+        // Mail for a different join cannot fill the armed handoff.
+        Ok(#(_, Awaiting)) ->
           socket.WorkerContinue(
             next: live(channel, handoff, topic),
             effects: [],
           )
+        Error(Nil) -> {
+          handoff_result(Error(Nil), topic)
+          socket.WorkerClose(effects: [])
+        }
       }
-    },
-    on_presence: option.map(channel.on_presence, fn(handle) {
-      fn(event) { step(handle(event), handoff, topic) }
-    }),
-    on_terminate: fn(reason) { effects(topic, channel.on_terminate(reason)) },
-  )
+    }
+  }
 }
 
 fn step(
   continuation: Continuation(info),
-  handoff: process.Subject(info),
+  handoff: table.Table(Nil, Handoff(info)),
   topic: String,
 ) -> socket.WorkerStep {
   case continuation {
@@ -999,6 +1022,21 @@ fn step(
         effects: effects(topic, actions),
       )
     CloseWith(actions) -> socket.WorkerClose(effects: effects(topic, actions))
+  }
+}
+
+type Handoff(info) {
+  Awaiting
+  Delivered(info)
+}
+
+fn handoff_result(result: Result(Nil, Nil), topic: String) -> Nil {
+  case result {
+    Ok(Nil) -> Nil
+    Error(Nil) ->
+      palabres.error("Channel info handoff unavailable")
+      |> palabres.string("topic", topic)
+      |> palabres.log
   }
 }
 

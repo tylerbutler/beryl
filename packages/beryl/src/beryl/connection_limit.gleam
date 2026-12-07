@@ -19,6 +19,12 @@
 //// capacity without resetting the IP's rate bucket. Idle rate buckets expire
 //// once their allowance has fully refilled.
 ////
+//// Cancellation entries live in a manager-owned ordered ETS table. A release
+//// publishes its entry before revoking the token, so interruption cannot lose
+//// cleanup. Recovery visits only these entries, not unrelated live holders.
+//// Rejected and no-op turns leave the checkpoint alone unless a rate bucket
+//// or reservation changed.
+////
 //// A supervised manager creates the private table and gives ownership to the
 //// limiter. It inherits the table when the limiter exits and gives it to the
 //// replacement. A manager failure restarts the limiter with empty state.
@@ -91,6 +97,7 @@ pub opaque type Permit {
     limiter: ConnectionLimiter,
     reservation: reference.Reference,
     token: ReservationToken,
+    cancellations: CancellationTable,
   )
 }
 
@@ -104,6 +111,34 @@ type Reservation {
 
 type CheckpointTable =
   heirloom.Table(String, State)
+
+type CancellationTable =
+  heirloom.Table(CancellationKey, ReservationToken)
+
+type CancellationKey {
+  Cancelled(reference.Reference)
+}
+
+@external(erlang, "beryl_connection_limit_ffi", "cancel")
+fn index_cancellation(
+  table: CancellationTable,
+  reservation: reference.Reference,
+  token: ReservationToken,
+) -> Result(Bool, heirloom.TableError)
+
+@external(erlang, "beryl_connection_limit_ffi", "first_cancelled")
+fn first_cancelled(
+  table: CancellationTable,
+) -> Result(
+  Option(#(reference.Reference, ReservationToken)),
+  heirloom.TableError,
+)
+
+@external(erlang, "beryl_connection_limit_ffi", "remove_cancelled")
+fn remove_cancelled(
+  table: CancellationTable,
+  reservation: reference.Reference,
+) -> Result(Nil, heirloom.TableError)
 
 type CheckpointOrigin {
   FreshCheckpoint
@@ -124,6 +159,7 @@ type CheckpointError {
 @internal
 pub opaque type CheckpointMessage {
   ClaimCheckpoint(Pid)
+  GetCancellations(Subject(CancellationTable))
   CheckpointTransferred(
     Result(heirloom.Transfer(String, State, Bool), heirloom.TransferDecodeError),
   )
@@ -131,11 +167,16 @@ pub opaque type CheckpointMessage {
 }
 
 type CheckpointState {
-  CheckpointAvailable(table: CheckpointTable, origin: CheckpointOrigin)
+  CheckpointAvailable(
+    table: CheckpointTable,
+    origin: CheckpointOrigin,
+    cancellations: CancellationTable,
+  )
   CheckpointHeld(
     table: CheckpointTable,
     holder: Pid,
     pending: Option(PendingClaim),
+    cancellations: CancellationTable,
   )
 }
 
@@ -166,6 +207,7 @@ type State {
     /// idempotent when their messages race.
     reservations: Dict(reference.Reference, Reservation),
     monitors: Dict(Monitor, reference.Reference),
+    cancellations: CancellationTable,
   )
 }
 
@@ -198,8 +240,19 @@ fn persist(state: State) -> Result(State, CheckpointError) {
   |> result.map_error(CheckpointWriteFailed)
 }
 
-fn continue_persisted(state: State) -> actor.Next(State, Message) {
-  case persist(state) {
+fn persist_if_changed(
+  state: State,
+  changed: Bool,
+) -> Result(State, CheckpointError) {
+  use <- bool.guard(when: !changed, return: Ok(state))
+  persist(state)
+}
+
+fn continue_released(
+  previous: State,
+  state: State,
+) -> actor.Next(State, Message) {
+  case persist_if_changed(state, previous.total != state.total) {
     Ok(state) -> actor.continue(state)
     Error(error) -> actor.stop_abnormal(checkpoint_error_message(error))
   }
@@ -264,11 +317,13 @@ fn give_checkpoint(
   table: CheckpointTable,
   origin: CheckpointOrigin,
   claimant: Pid,
+  cancellations: CancellationTable,
 ) -> actor.Next(CheckpointState, CheckpointMessage) {
   case heirloom.give_away(table, claimant, origin == EstablishedCheckpoint) {
-    Ok(Nil) -> actor.continue(CheckpointHeld(table, claimant, None))
+    Ok(Nil) ->
+      actor.continue(CheckpointHeld(table, claimant, None, cancellations))
     Error(heirloom.RecipientNotAlive) ->
-      actor.continue(CheckpointAvailable(table, origin))
+      actor.continue(CheckpointAvailable(table, origin, cancellations))
     Error(error) -> actor.stop_abnormal(ownership_error_message(error))
   }
 }
@@ -278,10 +333,11 @@ fn retain_checkpoint_claim(
   holder: Pid,
   pending: Option(PendingClaim),
   claimant: Pid,
+  cancellations: CancellationTable,
 ) -> actor.Next(CheckpointState, CheckpointMessage) {
   case pending {
     Some(PendingClaim(pid, _)) if pid == claimant ->
-      actor.continue(CheckpointHeld(table, holder, pending))
+      actor.continue(CheckpointHeld(table, holder, pending, cancellations))
     Some(PendingClaim(pid, monitor)) ->
       case process.is_alive(pid) {
         True -> {
@@ -290,11 +346,11 @@ fn retain_checkpoint_claim(
             "Duplicate checkpoint claim ignored",
             [],
           )
-          actor.continue(CheckpointHeld(table, holder, pending))
+          actor.continue(CheckpointHeld(table, holder, pending, cancellations))
         }
         False -> {
           process.demonitor_process(monitor)
-          retain_checkpoint_claim(table, holder, None, claimant)
+          retain_checkpoint_claim(table, holder, None, claimant, cancellations)
         }
       }
     None ->
@@ -304,8 +360,10 @@ fn retain_checkpoint_claim(
             table,
             holder,
             Some(PendingClaim(claimant, process.monitor(claimant))),
+            cancellations,
           ))
-        False -> actor.continue(CheckpointHeld(table, holder, None))
+        False ->
+          actor.continue(CheckpointHeld(table, holder, None, cancellations))
       }
   }
 }
@@ -315,21 +373,32 @@ fn handle_checkpoint_message(
   message: CheckpointMessage,
 ) -> actor.Next(CheckpointState, CheckpointMessage) {
   case message, state {
-    ClaimCheckpoint(claimant), CheckpointAvailable(table, origin) ->
-      give_checkpoint(table, origin, claimant)
-    ClaimCheckpoint(claimant), CheckpointHeld(table, holder, pending) ->
-      retain_checkpoint_claim(table, holder, pending, claimant)
+    GetCancellations(reply), CheckpointAvailable(_, _, cancellations)
+    | GetCancellations(reply), CheckpointHeld(_, _, _, cancellations)
+    -> {
+      process.send(reply, cancellations)
+      actor.continue(state)
+    }
+    ClaimCheckpoint(claimant), CheckpointAvailable(table, origin, cancellations)
+    -> give_checkpoint(table, origin, claimant, cancellations)
+    ClaimCheckpoint(claimant),
+      CheckpointHeld(table, holder, pending, cancellations)
+    -> retain_checkpoint_claim(table, holder, pending, claimant, cancellations)
     CheckpointTransferred(Ok(heirloom.Transfer(table, previous_owner, data))),
-      CheckpointHeld(expected, holder, pending)
+      CheckpointHeld(expected, holder, pending, cancellations)
       if table == expected && previous_owner == holder
     ->
       case heirloom.owner(table) == Ok(process.self()), pending {
         True, Some(PendingClaim(pid, monitor)) -> {
           process.demonitor_process(monitor)
-          give_checkpoint(table, checkpoint_origin(data), pid)
+          give_checkpoint(table, checkpoint_origin(data), pid, cancellations)
         }
         True, None ->
-          actor.continue(CheckpointAvailable(table, checkpoint_origin(data)))
+          actor.continue(CheckpointAvailable(
+            table,
+            checkpoint_origin(data),
+            cancellations,
+          ))
         False, _ -> actor.continue(state)
       }
     CheckpointTransferred(_), _ -> {
@@ -341,9 +410,14 @@ fn handle_checkpoint_message(
       actor.continue(state)
     }
     CheckpointClaimantDown(process.ProcessDown(monitor, _, _)),
-      CheckpointHeld(table, holder, Some(PendingClaim(_, expected)))
+      CheckpointHeld(
+        table,
+        holder,
+        Some(PendingClaim(_, expected)),
+        cancellations,
+      )
       if monitor == expected
-    -> actor.continue(CheckpointHeld(table, holder, None))
+    -> actor.continue(CheckpointHeld(table, holder, None, cancellations))
     CheckpointClaimantDown(_), _ -> actor.continue(state)
   }
 }
@@ -371,12 +445,27 @@ pub fn start_checkpoint_manager(
         }
       }),
     )
+    use cancellations <- result.try(
+      heirloom.new("beryl_connection_cancellations", heirloom.OrderedSet)
+      |> heirloom.with_access(heirloom.Public)
+      |> heirloom.create
+      |> result.map_error(fn(error) {
+        case error {
+          heirloom.TableAlreadyExists ->
+            "Connection limiter cancellation table already exists"
+          heirloom.InvalidName -> "Invalid connection limiter cancellation name"
+          heirloom.InvalidHeir -> "Invalid connection limiter cancellation heir"
+          heirloom.InvalidOptions ->
+            "Invalid connection limiter cancellation options"
+        }
+      }),
+    )
     let selector =
       process.new_selector()
       |> process.select(subject)
       |> process.select_monitors(CheckpointClaimantDown)
       |> heirloom.select_transfers(decode.bool, CheckpointTransferred)
-    actor.initialised(CheckpointAvailable(table, FreshCheckpoint))
+    actor.initialised(CheckpointAvailable(table, FreshCheckpoint, cancellations))
     |> actor.selecting(selector)
     |> actor.returning(subject)
     |> Ok
@@ -397,10 +486,15 @@ pub fn claim_checkpoint(
 
 fn receive_checkpoint(
   manager: Subject(CheckpointMessage),
-) -> Result(#(CheckpointTable, CheckpointOrigin, Pid), CheckpointError) {
+) -> Result(
+  #(CheckpointTable, CheckpointOrigin, Pid, CancellationTable),
+  CheckpointError,
+) {
+  let started_ms = monotonic.time(monotonic.Millisecond)
   use #(manager, owner) <- result.try(
     pin_subject(manager) |> result.replace_error(CheckpointManagerUnavailable),
   )
+  use cancellations <- result.try(receive_cancellations(manager, owner))
   let monitor = process.monitor(owner)
   let selector =
     process.new_selector()
@@ -411,8 +505,13 @@ fn receive_checkpoint(
       result.map_error(transfer, CheckpointTransferFailed)
     })
   claim_checkpoint(manager, process.self())
-  let received =
-    process.selector_receive(selector, checkpoint_handoff_timeout_ms)
+  let remaining_ms =
+    int.max(
+      checkpoint_handoff_timeout_ms
+        - { monotonic.time(monotonic.Millisecond) - started_ms },
+      0,
+    )
+  let received = process.selector_receive(selector, remaining_ms)
   process.demonitor_process(monitor)
   use received <- result.try(result.replace_error(
     received,
@@ -422,11 +521,33 @@ fn receive_checkpoint(
   case transfer {
     heirloom.Transfer(table, previous_owner, data) if previous_owner == owner ->
       case heirloom.owner(table) == Ok(process.self()) {
-        True -> Ok(#(table, checkpoint_origin(data), owner))
+        True -> Ok(#(table, checkpoint_origin(data), owner, cancellations))
         False -> Error(UnexpectedCheckpointTransfer)
       }
     heirloom.Transfer(..) -> Error(UnexpectedCheckpointTransfer)
   }
+}
+
+fn receive_cancellations(
+  manager: Subject(CheckpointMessage),
+  owner: Pid,
+) -> Result(CancellationTable, CheckpointError) {
+  let reply = process.new_subject()
+  let monitor = process.monitor(owner)
+  let selector =
+    process.new_selector()
+    |> process.select_map(reply, Ok)
+    |> process.select_specific_monitor(monitor, fn(_) {
+      Error(CheckpointManagerUnavailable)
+    })
+  process.send(manager, GetCancellations(reply))
+  let received =
+    process.selector_receive(selector, checkpoint_handoff_timeout_ms)
+  process.demonitor_process(monitor)
+  use received <- result.try(
+    received |> result.replace_error(CheckpointHandoffTimedOut),
+  )
+  received
 }
 
 /// Construct the manager and limiter's shared restart boundary.
@@ -506,10 +627,20 @@ fn handle_message(
         }
       }
     Acquire(reservation, ip, limiter, owner, token, reply) -> {
-      let #(state, outcome) =
-        acquire_slot(state, reservation, ip, limiter, owner, token)
-      case persist(state) {
-        Ok(state) -> {
+      let acquired = {
+        use #(state, changed, outcome) <- result.try(acquire_slot(
+          state,
+          reservation,
+          ip,
+          limiter,
+          owner,
+          token,
+        ))
+        use state <- result.try(persist_if_changed(state, changed))
+        Ok(#(state, outcome))
+      }
+      case acquired {
+        Ok(#(state, outcome)) -> {
           reply_to_acquire(state.inbox, reservation, outcome, reply)
           actor.continue(state)
         }
@@ -517,9 +648,17 @@ fn handle_message(
       }
     }
     Bind(reservation, owner, reply) -> {
-      let #(state, outcome) = bind_holder(state, reservation, owner)
-      case persist(state) {
-        Ok(state) -> {
+      let bound = {
+        use #(state, changed, outcome) <- result.try(bind_holder(
+          state,
+          reservation,
+          owner,
+        ))
+        use state <- result.try(persist_if_changed(state, changed))
+        Ok(#(state, outcome))
+      }
+      case bound {
+        Ok(#(state, outcome)) -> {
           reply(outcome)
           actor.continue(state)
         }
@@ -529,16 +668,17 @@ fn handle_message(
     Complete(reservation, token) ->
       case reservation_token_active(token) {
         True -> actor.continue(state)
-        False -> continue_persisted(release_reservation(state, reservation))
+        False ->
+          continue_released(state, release_reservation(state, reservation))
       }
     Release(reservation) ->
-      continue_persisted(release_reservation(state, reservation))
+      continue_released(state, release_reservation(state, reservation))
     HolderDown(down) ->
       case down {
         process.ProcessDown(monitor, _pid, _reason) ->
           case dict.get(state.monitors, monitor) {
             Ok(reservation) ->
-              continue_persisted(release_reservation(state, reservation))
+              continue_released(state, release_reservation(state, reservation))
             // Already explicitly released (or an unrelated monitor).
             Error(Nil) -> actor.continue(state)
           }
@@ -546,7 +686,16 @@ fn handle_message(
       }
     Sweep(subject) -> {
       schedule_sweep(subject, state.connection_rate)
-      continue_persisted(sweep_idle_buckets(state))
+      let swept = sweep_idle_buckets(state)
+      case
+        persist_if_changed(
+          swept,
+          dict.size(swept.rate_buckets) != dict.size(state.rate_buckets),
+        )
+      {
+        Ok(state) -> actor.continue(state)
+        Error(error) -> actor.stop_abnormal(checkpoint_error_message(error))
+      }
     }
     Stop(reply) -> {
       process.send(reply, Nil)
@@ -562,32 +711,38 @@ fn acquire_slot(
   limiter: ConnectionLimiter,
   owner: Pid,
   reservation_token: ReservationToken,
-) -> #(State, Result(Permit, Nil)) {
+) -> Result(#(State, Bool, Result(Permit, Nil)), CheckpointError) {
   use <- bool.guard(
     when: !process.is_alive(owner)
       || !reservation_token_active(reservation_token),
-    return: #(state, Error(Nil)),
+    return: Ok(#(state, False, Error(Nil))),
   )
-  let state = case at_capacity(state, ip) {
+  let previous_total = state.total
+  use state <- result.try(case at_capacity(state, ip) {
     // A queued drain can overtake Release, but its token is already cancelled.
     True -> reclaim_cancelled_holders(state)
-    False -> state
-  }
-  use <- bool.guard(when: at_capacity(state, ip), return: #(state, Error(Nil)))
+    False -> Ok(state)
+  })
+  let reclaimed = previous_total != state.total
+  use <- bool.guard(
+    when: at_capacity(state, ip),
+    return: Ok(#(state, reclaimed, Error(Nil))),
+  )
   let current =
     dict.get(state.counts, ip)
     |> result.unwrap(0)
 
   let #(state, connection_token) = take_connection_token(state, ip)
+  let changed = reclaimed || option.is_some(state.connection_rate)
   case connection_token {
-    Error(Nil) -> #(state, Error(Nil))
+    Error(Nil) -> Ok(#(state, changed, Error(Nil)))
     Ok(Nil) -> {
       use <- bool.guard(
         when: !reservation_token_active(reservation_token),
-        return: #(state, Error(Nil)),
+        return: Ok(#(state, changed, Error(Nil))),
       )
       let monitor = process.monitor(owner)
-      #(
+      Ok(#(
         State(
           ..state,
           total: state.total + 1,
@@ -599,12 +754,14 @@ fn acquire_slot(
           ),
           monitors: dict.insert(state.monitors, monitor, reservation),
         ),
+        True,
         Ok(Permit(
           limiter: limiter,
           reservation: reservation,
           token: reservation_token,
+          cancellations: state.cancellations,
         )),
-      )
+      ))
     }
   }
 }
@@ -669,17 +826,25 @@ fn bind_holder(
   state: State,
   reservation: reference.Reference,
   owner: Pid,
-) -> #(State, Result(Nil, Nil)) {
+) -> Result(#(State, Bool, Result(Nil, Nil)), CheckpointError) {
   case dict.get(state.reservations, reservation) {
-    Error(Nil) -> #(state, Error(Nil))
-    Ok(Reservation(ip, current_owner, current_monitor, token)) ->
-      case reservation_token_active(token), current_owner == owner {
-        False, _ -> #(release_reservation(state, reservation), Error(Nil))
-        True, True -> #(state, Ok(Nil))
+    Error(Nil) -> Ok(#(state, False, Error(Nil)))
+    Ok(Reservation(ip, current_owner, current_monitor, token)) -> {
+      use cancellation <- result.try(
+        heirloom.lookup(state.cancellations, Cancelled(reservation))
+        |> result.map_error(CheckpointLookupFailed),
+      )
+      case
+        reservation_token_active(token) && option.is_none(cancellation),
+        current_owner == owner
+      {
+        False, _ ->
+          Ok(#(release_reservation(state, reservation), True, Error(Nil)))
+        True, True -> Ok(#(state, False, Ok(Nil)))
         True, False -> {
           let monitor = process.monitor(owner)
           process.demonitor_process(current_monitor)
-          #(
+          Ok(#(
             State(
               ..state,
               reservations: dict.insert(
@@ -691,10 +856,12 @@ fn bind_holder(
                 |> dict.delete(current_monitor)
                 |> dict.insert(monitor, reservation),
             ),
+            True,
             Ok(Nil),
-          )
+          ))
         }
       }
+    }
   }
 }
 
@@ -704,7 +871,8 @@ fn release_reservation(
 ) -> State {
   case dict.get(state.reservations, reservation) {
     Error(Nil) -> state
-    Ok(Reservation(ip, _owner, monitor, _token)) -> {
+    Ok(Reservation(ip, _owner, monitor, token)) -> {
+      let _cancelled = cancel_reservation_token(token)
       complete_request(state.inbox, reservation)
       process.demonitor_process(monitor)
       State(
@@ -716,22 +884,29 @@ fn release_reservation(
   }
 }
 
-fn reclaim_cancelled_holders(state: State) -> State {
-  // A releasing caller can die after cancelling, before sending Release.
-  dict.fold(state.reservations, state, fn(state, reservation, holder) {
-    case reservation_token_active(holder.token) {
-      True -> state
-      False -> release_reservation(state, reservation)
+fn reclaim_cancelled_holders(state: State) -> Result(State, CheckpointError) {
+  use cancelled <- result.try(
+    first_cancelled(state.cancellations)
+    |> result.map_error(CheckpointLookupFailed),
+  )
+  case cancelled {
+    None -> Ok(state)
+    Some(#(reservation, token)) -> {
+      // Revoke before removing the durable index so restart recovery sees it.
+      let _cancelled = cancel_reservation_token(token)
+      let state = release_reservation(state, reservation)
+      use _ <- result.try(
+        remove_cancelled(state.cancellations, reservation)
+        |> result.map_error(CheckpointWriteFailed),
+      )
+      reclaim_cancelled_holders(state)
     }
-  })
+  }
 }
 
 fn persist_cancelled_holders(state: State) -> Result(State, CheckpointError) {
-  let recovered = reclaim_cancelled_holders(state)
-  case recovered.total == state.total {
-    True -> Ok(recovered)
-    False -> persist(recovered)
-  }
+  use recovered <- result.try(reclaim_cancelled_holders(state))
+  persist_if_changed(recovered, recovered.total != state.total)
 }
 
 /// Reclaim a slot in both dimensions: decrement the per-system total and the
@@ -864,12 +1039,20 @@ fn build(
     burst -> burst
   }
   actor.new_with_initialiser(1000, fn(subject) {
+    use #(timer_subject, _) <- result.try(
+      pin_subject(subject)
+      |> result.map_error(fn(error) {
+        case error {
+          Nil -> "Connection limiter timer owner unavailable"
+        }
+      }),
+    )
     let inbox =
       work_queue.new(queue_limits, overload.ConnectionQueue, False, fn() {
         process.send(subject, Drain(subject))
       })
     work_queue.name(inbox, name)
-    use #(table, origin, manager_owner) <- result.try(
+    use #(table, origin, manager_owner, cancellations) <- result.try(
       receive_checkpoint(manager) |> result.map_error(checkpoint_error_message),
     )
     let state =
@@ -889,6 +1072,7 @@ fn build(
         rate_buckets: dict.new(),
         reservations: dict.new(),
         monitors: dict.new(),
+        cancellations: cancellations,
       )
     use state <- result.try(
       open_state(state, origin) |> result.map_error(checkpoint_error_message),
@@ -896,7 +1080,8 @@ fn build(
     use state <- result.try(
       State(..state, inbox: inbox, draining: False)
       |> recover_holders
-      |> persist
+      |> reclaim_cancelled_holders
+      |> result.try(persist)
       |> result.map_error(checkpoint_error_message),
     )
     use _ <- result.try(
@@ -905,8 +1090,8 @@ fn build(
         checkpoint_error_message(CheckpointHeirFailed(error))
       }),
     )
-    schedule_sweep(subject, rate_config)
-    schedule_queue_recovery(subject)
+    schedule_sweep(timer_subject, rate_config)
+    schedule_queue_recovery(timer_subject)
     let selector =
       process.new_selector()
       |> process.select(subject)
@@ -1039,7 +1224,27 @@ pub fn release_with_cancel_hook(
   permit: Permit,
   after_cancel: fn() -> Nil,
 ) -> Nil {
-  use <- bool.guard(when: !cancel_reservation_token(permit.token), return: Nil)
+  use <- bool.guard(when: !reservation_token_active(permit.token), return: Nil)
+  // Publish first: a caller killed before the token exchange still leaves work.
+  let indexed =
+    index_cancellation(permit.cancellations, permit.reservation, permit.token)
+  let _cancelled = cancel_reservation_token(permit.token)
+  case indexed {
+    Ok(False) -> Nil
+    Ok(True) -> notify_release(permit, after_cancel)
+    Error(heirloom.TableDoesNotExist) -> Nil
+    Error(error) -> {
+      log.warn(
+        log.new("beryl.connection_limit"),
+        "Connection cancellation publication failed",
+        [#("reason", checkpoint_error_message(CheckpointWriteFailed(error)))],
+      )
+      notify_release(permit, after_cancel)
+    }
+  }
+}
+
+fn notify_release(permit: Permit, after_cancel: fn() -> Nil) -> Nil {
   after_cancel()
   // Cancel before resolving the owner so live and restart recovery can reclaim it.
   case pin_subject(permit.limiter.subject) {

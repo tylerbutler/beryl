@@ -3,6 +3,9 @@
 //// A small tracker process serializes mutations and monitors each session's
 //// owner. Counts read ETS directly. Roster publication uses normal beryl
 //// broadcasts and can be deferred until a join has committed.
+////
+//// Counts and snapshots scan keys across all topics. Snapshots filter and
+//// project inside ETS, so only the requested topic's payloads are copied.
 
 import beryl
 import beryl/overload
@@ -67,13 +70,14 @@ type StartEvent {
 type Event {
   Message(Command)
   OwnerDown
-  SessionOwnerDown(monitor: Monitor, topic: String, session_id: String)
+  SessionOwnerDown(monitor: Monitor)
 }
 
 type State {
   State(
     sockets: Option(beryl.Sockets),
     owners: Dict(#(String, String), Monitor),
+    sessions: Dict(Monitor, #(String, String)),
   )
 }
 
@@ -125,11 +129,17 @@ pub fn start_with_initialiser(
       let selector =
         process.new_selector()
         |> process.select_map(subject, Message)
+        |> process.select_monitors(fn(down) { SessionOwnerDown(down.monitor) })
+        // Specific monitor handlers take priority over the generic DOWN handler.
         |> process.select_specific_monitor(owner_monitor, fn(_) { OwnerDown })
       let tracker = Tracker(process.self(), subject, table)
       initialise(tracker)
       process.send(ready, tracker)
-      loop(selector, table, State(sockets: None, owners: dict.new()))
+      loop(
+        selector,
+        table,
+        State(sockets: None, owners: dict.new(), sessions: dict.new()),
+      )
     })
   let monitor = process.monitor(pid)
   let selector =
@@ -244,6 +254,9 @@ pub fn track_without_publish(
 
 /// Atomically track a session when the topic is below `maximum`.
 ///
+/// An existing session can be updated or assigned to a new owner even when
+/// the topic is at or above `maximum`.
+///
 /// The tracker actor serializes the count and insert so concurrent socket
 /// joins cannot oversubscribe a room with a size limit. It also monitors the calling
 /// process and removes the session if that owner exits.
@@ -288,13 +301,15 @@ fn loop(selector: Selector(Event), table: Store, state: State) -> Nil {
     }
     Message(Track(owner, topic, session_id, meta, reply)) -> {
       let monitor = process.monitor(owner)
-      let #(selector, state) =
-        track_session(selector, table, state, monitor, topic, session_id, meta)
+      let state = track_session(table, state, monitor, topic, session_id, meta)
       process.send(reply, Nil)
       loop(selector, table, state)
     }
     Message(TrackIfBelow(owner, topic, session_id, meta, maximum, reply)) -> {
-      case store_count(table, topic) < maximum {
+      case
+        dict.has_key(state.owners, #(topic, session_id))
+        || store_count(table, topic) < maximum
+      {
         False -> {
           process.send(reply, Error(AtCapacity))
           loop(selector, table, state)
@@ -308,16 +323,8 @@ fn loop(selector: Selector(Event), table: Store, state: State) -> Nil {
               loop(selector, table, state)
             }
             True -> {
-              let #(selector, state) =
-                track_session(
-                  selector,
-                  table,
-                  state,
-                  monitor,
-                  topic,
-                  session_id,
-                  meta,
-                )
+              let state =
+                track_session(table, state, monitor, topic, session_id, meta)
               process.send(reply, Ok(Nil))
               loop(selector, table, state)
             }
@@ -326,7 +333,7 @@ fn loop(selector: Selector(Event), table: Store, state: State) -> Nil {
       }
     }
     Message(Untrack(topic, session_id, reply)) -> {
-      let #(selector, state) = forget_owner(selector, state, topic, session_id)
+      let state = forget_owner(state, topic, session_id)
       store_untrack(table, topic, session_id)
       broadcast_snapshot(state.sockets, topic, store_snapshot(table, topic))
       process.send(reply, Nil)
@@ -340,61 +347,60 @@ fn loop(selector: Selector(Event), table: Store, state: State) -> Nil {
     OwnerDown -> {
       Nil
     }
-    SessionOwnerDown(monitor, topic, session_id) -> {
-      let selector = process.deselect_specific_monitor(selector, monitor)
-      case dict.get(state.owners, #(topic, session_id)) {
-        Ok(current_monitor) if current_monitor == monitor -> {
-          store_untrack(table, topic, session_id)
-          broadcast_snapshot(state.sockets, topic, store_snapshot(table, topic))
-          loop(
-            selector,
-            table,
-            State(
-              ..state,
-              owners: dict.delete(state.owners, #(topic, session_id)),
-            ),
-          )
+    SessionOwnerDown(monitor) -> {
+      case dict.get(state.sessions, monitor) {
+        Ok(#(topic, session_id) as key) -> {
+          let state =
+            State(..state, sessions: dict.delete(state.sessions, monitor))
+          case dict.get(state.owners, key) {
+            Ok(current_monitor) if current_monitor == monitor -> {
+              store_untrack(table, topic, session_id)
+              broadcast_snapshot(
+                state.sockets,
+                topic,
+                store_snapshot(table, topic),
+              )
+              loop(
+                selector,
+                table,
+                State(..state, owners: dict.delete(state.owners, key)),
+              )
+            }
+            Ok(_) | Error(Nil) -> loop(selector, table, state)
+          }
         }
-        Ok(_) | Error(Nil) -> loop(selector, table, state)
+        Error(Nil) -> loop(selector, table, state)
       }
     }
   }
 }
 
 fn track_session(
-  selector: Selector(Event),
   table: Store,
   state: State,
   monitor: Monitor,
   topic: String,
   session_id: String,
   meta: json.Json,
-) -> #(Selector(Event), State) {
-  let #(selector, state) = forget_owner(selector, state, topic, session_id)
+) -> State {
+  let state = forget_owner(state, topic, session_id)
   store_track(table, topic, session_id, meta)
-  let selector =
-    process.select_specific_monitor(selector, monitor, fn(_) {
-      SessionOwnerDown(monitor, topic, session_id)
-    })
   let owners = dict.insert(state.owners, #(topic, session_id), monitor)
-  #(selector, State(..state, owners: owners))
+  let sessions = dict.insert(state.sessions, monitor, #(topic, session_id))
+  State(..state, owners: owners, sessions: sessions)
 }
 
-fn forget_owner(
-  selector: Selector(Event),
-  state: State,
-  topic: String,
-  session_id: String,
-) -> #(Selector(Event), State) {
+fn forget_owner(state: State, topic: String, session_id: String) -> State {
   case dict.get(state.owners, #(topic, session_id)) {
     Ok(monitor) -> {
       process.demonitor_process(monitor)
-      #(
-        process.deselect_specific_monitor(selector, monitor),
-        State(..state, owners: dict.delete(state.owners, #(topic, session_id))),
+      State(
+        ..state,
+        owners: dict.delete(state.owners, #(topic, session_id)),
+        sessions: dict.delete(state.sessions, monitor),
       )
     }
-    Error(Nil) -> #(selector, state)
+    Error(Nil) -> state
   }
 }
 

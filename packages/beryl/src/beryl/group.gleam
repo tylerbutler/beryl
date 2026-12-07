@@ -63,7 +63,7 @@ pub type GroupError {
   GroupAlreadyExists(name: String)
   /// The group was not found.
   GroupNotFound(name: String)
-  /// The actor was unavailable, exited, or did not reply in time.
+  /// The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
   GroupCallFailed(error.CallError)
 }
 
@@ -115,7 +115,14 @@ pub fn default_config() -> Config {
 /// `list_groups`. These functions return `GroupCallFailed` if no reply arrives
 /// in time. The caller retains no monitor and receives no late reply.
 /// A timed-out mutation may still be applied.
-pub fn with_call_timeout(_config: Config, timeout_milliseconds: Int) -> Config {
+///
+/// The supported range is 1..4_294_967_295 ms. Other values are retained in
+/// the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
+/// before constructing or sending a request.
+pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
+  // Exhaustive destructuring makes new fields a compile-time obligation;
+  // record update warns when Config has only one field.
+  let Config(call_timeout_ms: _) = config
   Config(call_timeout_ms: timeout_milliseconds)
 }
 

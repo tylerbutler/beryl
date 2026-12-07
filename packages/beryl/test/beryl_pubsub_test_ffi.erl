@@ -15,7 +15,11 @@
          intent_update_during_pg_drain/1,
          prepublished_intent_update/1, delete_intent_table/2,
          intent_read_concurrency/1, otp28_available/0,
-         native_intent_race/2, native_intent_race_on_peer/2]).
+         native_intent_race/2, native_intent_race_on_peer/2,
+         subject_owner_rejection/1, local_subject_owners/0,
+         registry_subject/1, ready_request/1, ready_after_registry_exit/2,
+         with_exact_call_state/1, with_unpublished_endpoint/3,
+         expired_registry/1]).
 
 otp28_available() ->
     list_to_integer(erlang:system_info(otp_release)) >= 28.
@@ -238,7 +242,7 @@ steady_intent_operation_counts(Scope) ->
                     _Wake = beryl_pubsub_ffi:set_membership_intent(
                         Intent, integer_to_binary(Index), true)
                 end, lists:seq(1, Size)),
-                sync_fixture_intent(RegistryPid, Intent),
+                sync_fixture_intent(Registry, Intent),
                 %% Do not inspect Owner here: this counting helper also runs
                 %% against the pre-integration full-take actor for a baseline.
                 count_steady_updates(Registry, RegistryPid, Intent)
@@ -309,6 +313,7 @@ collect_intent_counts(Pid, Delivered, Desired, Delta,
 
 coalesced_intent_updates(Scope) ->
     with_pending_fixture(Scope, fun(Registry, RegistryPid, _FakePg) ->
+        {subject, RegistryPid, Tag} = registry_subject(Registry),
         Intent = 'beryl@pubsub_membership':new_intent(),
         try
             {ok, nil} = 'beryl@pubsub_membership':set_membership(
@@ -321,9 +326,9 @@ coalesced_intent_updates(Scope) ->
                         Registry, Intent, <<"room:coalesced">>, Joined)
                 end, [true, false, true]),
                 {messages, Messages} = process_info(RegistryPid, messages),
-                1 = length([ok || {pubsub_memberships,
+                1 = length([ok || {MessageTag,
                     {sync_owner, Owner, Handle}} <- Messages,
-                    Owner =:= self(), Handle =:= Intent]),
+                    MessageTag =:= Tag, Owner =:= self(), Handle =:= Intent]),
                 {_, _, {Notify, Delta}} = Intent,
                 1 = atomics:get(Notify, 1),
                 [{<<"room:coalesced">>, Version, true}] = ets:tab2list(Delta),
@@ -342,7 +347,7 @@ coalesced_intent_updates(Scope) ->
 %% Draining Delta must not be mistaken for a full snapshot by a new consumer.
 %% Cover first sync, switching handles on the same owner, and a fresh registry.
 intent_snapshot_retention(Scope) ->
-    with_pending_fixture(Scope, fun(_Registry, RegistryPid, _FakePg) ->
+    with_pending_fixture(Scope, fun(Registry, RegistryPid, _FakePg) ->
         First = 'beryl@pubsub_membership':new_intent(),
         Replacement = 'beryl@pubsub_membership':new_intent(),
         Topics = [<<"room:old:a">>, <<"room:old:b">>, <<"room:old:c">>],
@@ -355,10 +360,10 @@ intent_snapshot_retention(Scope) ->
                 {ok, Changes} = beryl_pubsub_ffi:drain_membership_intent(Intent),
                 3 = length(Changes)
             end, [First, Replacement]),
-            sync_fixture_intent(RegistryPid, First),
+            sync_fixture_intent(Registry, First),
             assert_fixture_topics(RegistryPid, self(), Topics),
             assert_fixture_handle(RegistryPid, First),
-            sync_fixture_intent(RegistryPid, Replacement),
+            sync_fixture_intent(Registry, Replacement),
             assert_fixture_topics(RegistryPid, self(), Topics),
             assert_fixture_handle(RegistryPid, Replacement),
             stop_fixture_process(RegistryPid),
@@ -368,7 +373,7 @@ intent_snapshot_retention(Scope) ->
                 {ok, nil} = 'beryl@pubsub_membership':ready(NewRegistry),
                 await_fixture_initial_recovery(NewPid,
                     erlang:monotonic_time(millisecond) + 1000),
-                sync_fixture_intent(NewPid, Replacement),
+                sync_fixture_intent(NewRegistry, Replacement),
                 assert_fixture_topics(NewPid, self(), Topics),
                 assert_fixture_handle(NewPid, Replacement),
                 nil
@@ -478,9 +483,9 @@ delete_fixture_intent({Desired, _, {_, Delta}}) ->
         end
     end, [Desired, Delta]).
 
-sync_fixture_intent(Pid, Intent) ->
-    Pid ! {pubsub_memberships, {sync_owner, self(), Intent}},
-    fixture_state_barrier(Pid).
+sync_fixture_intent(Registry, Intent) ->
+    registry_send(Registry, {sync_owner, self(), Intent}),
+    fixture_state_barrier('beryl@pubsub_membership':pid(Registry)).
 
 fixture_state_barrier(Pid) ->
     Snapshot = queue_fixture_state(Pid),
@@ -501,6 +506,153 @@ assert_fixture_handle(Pid, Intent) ->
     Owner = self(),
     {ok, {owner, Owner, _, _, {some, Intent}}} = 'gleam@dict':get(Owners, Owner),
     ok.
+%% Match the concrete Ready constructor and Result reply declared in Gleam.
+ready_request(Reply) ->
+    {ready, Reply}.
+
+ready_after_registry_exit(Registry, Reply) ->
+    stop_fixture_process('beryl@pubsub_membership':pid(Registry)),
+    ready_request(Reply).
+
+%% Keep an unrelated live monitor and an unrelated DOWN queued across the
+%% call. Equality checks identity and contents, not merely mailbox lengths.
+with_exact_call_state(Action) ->
+    Owner = spawn_link(fun owner_loop/0),
+    Monitor = monitor(process, Owner),
+    Unrelated = {'DOWN', make_ref(), process, Owner, unrelated},
+    self() ! Unrelated,
+    try
+        Before = exact_call_state(),
+        Action(),
+        Before = exact_call_state(),
+        nil
+    after
+        receive Unrelated -> ok after 0 -> ok end,
+        erlang:demonitor(Monitor, [flush]),
+        stop_fixture_process(Owner)
+    end.
+
+exact_call_state() ->
+    {monitors, Monitors} = process_info(self(), monitors),
+    {messages, Messages} = process_info(self(), messages),
+    {lists:sort(Monitors), Messages}.
+
+endpoint_table(Supervisor) ->
+    {ok, #{start := {beryl_pubsub_ffi, start_memberships, [_, Table]}}} =
+        supervisor:get_childspec(Supervisor, memberships),
+    Supervisor = ets:info(Table, owner),
+    protected = ets:info(Table, protection),
+    Table.
+
+with_unpublished_endpoint(Scope, Mode, Action) ->
+    Registry = start_ready(Scope),
+    {dictionary, Dictionary} = process_info(whereis(Scope), dictionary),
+    [Supervisor | _] = proplists:get_value('$ancestors', Dictionary),
+    Table = endpoint_table(Supervisor),
+    [Published] = ets:lookup(Table, endpoint),
+    %% sys executes this callback in the protected table's owning supervisor.
+    _ = sys:replace_state(Supervisor, fun(State) ->
+        case Mode of
+            <<"absent">> -> ets:delete(Table, endpoint);
+            <<"stale">> ->
+                ets:insert(Table, {endpoint, self(), Registry})
+        end,
+        State
+    end),
+    try Action()
+    after
+        _ = sys:replace_state(Supervisor, fun(State) ->
+            true = ets:insert(Table, Published),
+            State
+        end)
+    end.
+
+expired_registry(Scope) ->
+    {ok, Supervisor} = beryl_pubsub_supervisor:start_link(Scope),
+    try
+        Table = endpoint_table(Supervisor),
+        [{endpoint, Pid, Registry}] = ets:lookup(Table, endpoint),
+        Pid = 'beryl@pubsub_membership':pid(Registry),
+        {subject, Pid, Tag} = registry_subject(Registry),
+        true = is_reference(Tag),
+        {ok, nil} = 'beryl@pubsub_membership':ready(Registry),
+        unlink(Supervisor),
+        ok = gen_server:stop(Supervisor, normal, 1000),
+        undefined = ets:info(Table),
+        false = is_process_alive(Pid),
+        Registry
+    after
+        case is_process_alive(Supervisor) of
+            true -> stop_fixture_process(Supervisor);
+            false -> ok
+        end
+    end.
+
+%% Invalid native owners never cross a typed Gleam Subject boundary.
+%% Run in with_isolated_caller so exact mailbox and monitor checks are private.
+subject_owner_rejection(<<"remote">>) ->
+    %% NEW_PID_EXT: a foreign handle without a peer or distribution connection.
+    Node = atom_to_binary('beryl_subject_owner_fixture@remote', utf8),
+    Owner = binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary,
+        1:32, 0:32, 1:32>>),
+    true = is_pid(Owner),
+    false = node(Owner) =:= node(),
+    rejected_subject({subject, Owner, make_ref()});
+subject_owner_rejection(<<"non_pid">>) ->
+    Alias = erlang:alias(),
+    try
+        lists:foreach(fun(Owner) ->
+            rejected_subject({subject, Owner, make_ref()})
+        end, [undefined, 42, <<"owner">>, {}, [], make_ref(), Alias]),
+        nil
+    after erlang:unalias(Alias)
+    end;
+subject_owner_rejection(<<"dead">>) ->
+    Owner = spawn_link(fun owner_loop/0),
+    stop_fixture_process(Owner),
+    rejected_subject({subject, Owner, make_ref()}).
+
+rejected_subject(Subject) ->
+    Before = subject_caller_state(),
+    {error, call_unavailable} = beryl_ffi:actor_call(Subject, 1000,
+        fun(_) -> error(rejected_request_constructed) end),
+    Before = subject_caller_state(),
+    nil.
+
+subject_caller_state() ->
+    {process_info(self(), monitors), process_info(self(), messages)}.
+
+%% The Gleam test uses the serial lane for this fixed registered name.
+%% This fixture owns the name only after register/2 succeeds.
+local_subject_owners() ->
+    Name = beryl_subject_owner_fixture,
+    undefined = whereis(Name),
+    rejected_subject({named_subject, Name}),
+    Tag = make_ref(),
+    Owner = spawn_link(fun() -> subject_owner_loop(Tag, Name) end),
+    try
+        true = register(Name, Owner),
+        accepted_subject({subject, Owner, Tag}),
+        accepted_subject({named_subject, Name})
+    after stop_fixture_process(Owner)
+    end,
+    undefined = whereis(Name),
+    rejected_subject({named_subject, Name}).
+
+accepted_subject(Subject) ->
+    Before = subject_caller_state(),
+    {ok, nil} = beryl_ffi:actor_call(Subject, 1000,
+        fun(Reply) -> {call, Reply} end),
+    Before = subject_caller_state(),
+    nil.
+
+subject_owner_loop(DirectTag, Name) ->
+    receive
+        {Tag, {call, {subject, Alias, ReplyTag}}}
+                when Tag =:= DirectTag; Tag =:= Name ->
+            Alias ! {ReplyTag, nil},
+            subject_owner_loop(DirectTag, Name)
+    end.
 
 %% Run from an isolated caller, with a fresh scope atom. These fixtures own
 %% their standalone registry and fake scope; no supervised scope is replaced.
@@ -513,8 +665,7 @@ owner_down_prunes_pending_leaves(Scope) ->
             {ok, {owner, Owner, OwnerRef, _, _}} = 'gleam@dict':get(Owners, Owner),
             Token = make_ref(),
             configure_fixture_pg(FakePg, {hold_leave, self(), Token}),
-            RegistryPid ! {pubsub_memberships,
-                {leave, <<"room:pending">>, Owner, none}},
+            registry_send(Registry, {leave, <<"room:pending">>, Owner, none}),
             %% pg is now blocked inside this Leave, after checking generation
             %% and liveness but before scheduling any recovery from its failure.
             receive {Token, FakePg, leave_blocked} -> ok
@@ -543,7 +694,6 @@ pending_leaves_survive_empty_sync(Scope) ->
         Other = spawn_link(fun owner_loop/0),
         Detached = spawn_link(fun owner_loop/0),
         Intent = 'beryl@pubsub_membership':new_intent(),
-        {IntentTable, _, _} = Intent,
         try
             lists:foreach(fun(Owner) -> join_fixture_topics(Registry, Owner) end,
                 [First, Other, Detached]),
@@ -566,19 +716,19 @@ pending_leaves_survive_empty_sync(Scope) ->
                 %% All operations and snapshots precede every recovery timer
                 %% they can create, regardless of scheduler delays.
                 lists:foreach(fun(Owner) ->
-                    RegistryPid ! {pubsub_memberships,
-                        {leave, <<"room:pending">>, Owner, none}}
+                    registry_send(Registry,
+                        {leave, <<"room:pending">>, Owner, none})
                 end, [First, Other, Detached]),
                 Before = queue_fixture_state(RegistryPid),
                 RegistryPid ! {'DOWN', StaleRef, process, First, normal},
                 RegistryPid ! {'DOWN', FirstRef, process, Other, normal},
                 Stale = queue_fixture_state(RegistryPid),
-                RegistryPid ! {pubsub_memberships, {sync_owner, Detached, Intent}},
+                registry_send(Registry, {sync_owner, Detached, Intent}),
                 Empty = queue_fixture_state(RegistryPid),
                 %% A demonitor'ed owner is not an existing matching owner.
                 RegistryPid ! {'DOWN', DetachedRef, process, Detached, normal},
                 %% Nor may another empty sync recreate an untracked owner.
-                RegistryPid ! {pubsub_memberships, {sync_owner, Detached, Intent}},
+                registry_send(Registry, {sync_owner, Detached, Intent}),
                 Untracked = queue_fixture_state(RegistryPid),
                 RegistryPid ! {'DOWN', FirstRef, process, First, normal},
                 Matching = queue_fixture_state(RegistryPid),
@@ -620,7 +770,7 @@ pending_leaves_survive_empty_sync(Scope) ->
                 lists:foreach(fun erlang:unalias/1, Snapshots)
             end
         after
-            ets:delete(IntentTable),
+            delete_fixture_intent(Intent),
             lists:foreach(fun stop_fixture_process/1, [First, Other, Detached])
         end
     end).
@@ -635,8 +785,7 @@ pending_fixture_caller_exit_cleans_up(Scope) ->
             try
                 join_fixture_topics(Registry, Owner),
                 configure_fixture_pg(FakePg, {hold_leave, self(), Parent}),
-                RegistryPid ! {pubsub_memberships,
-                    {leave, <<"room:pending">>, Owner, none}},
+                registry_send(Registry, {leave, <<"room:pending">>, Owner, none}),
                 receive {Parent, FakePg, leave_blocked} -> ok
                 after 1000 -> error(leave_did_not_reach_pg)
                 end,
@@ -676,6 +825,13 @@ join_fixture_topics(Registry, Owner) ->
     lists:foreach(fun(Topic) ->
         {ok, nil} = 'beryl@pubsub_membership':join(Registry, Topic, Owner)
     end, [<<"room:pending">>, <<"room:keep">>]).
+
+registry_send(Registry, Message) ->
+    'gleam@erlang@process':send(registry_subject(Registry), Message).
+
+%% Return only a captured actor subject, never a reconstructed pid/tag pair.
+registry_subject({registry, _Owner, Subject, _Readiness}) ->
+    Subject.
 
 fixture_memberships({state, _Scope, _Registry, Owners, Pending, _Pg, _Retry}) ->
     {Owners, Pending}.

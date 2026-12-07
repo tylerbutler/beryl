@@ -28,6 +28,9 @@ pub opaque type Snapshot {
 }
 
 /// Errors from a runtime snapshot request.
+///
+/// Exhaustive matches must include `InvalidTimeout`, although `get` uses
+/// a fixed valid timeout.
 pub type SnapshotError {
   /// The local socket runtime is not running.
   RuntimeUnavailable
@@ -35,6 +38,8 @@ pub type SnapshotError {
   RequestTimedOut
   /// The request did not enter the runtime queue.
   AdmissionRejected(overload.AdmissionError)
+  /// The internal request timeout was invalid; no request was admitted.
+  InvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// Request a snapshot from the local runtime.
@@ -52,6 +57,7 @@ pub fn get(sockets: beryl.Sockets) -> Result(Snapshot, SnapshotError) {
   case beryl.app_dispatch(sockets).stats() {
     Error(beryl.StatsRuntimeUnavailable) -> Error(RuntimeUnavailable)
     Error(beryl.StatsRequestTimedOut) -> Error(RequestTimedOut)
+    Error(beryl.StatsInvalidTimeout(timeout)) -> Error(InvalidTimeout(timeout))
     Error(beryl.StatsAdmissionRejected(overload.Unavailable)) ->
       Error(RuntimeUnavailable)
     Error(beryl.StatsAdmissionRejected(error)) ->

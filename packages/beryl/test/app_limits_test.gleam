@@ -10,6 +10,7 @@ import beryl
 import beryl/socket.{Join, Message}
 import beryl/wire
 import gleam/erlang/process
+import gleam/list
 import gleam/string
 import gleeunit/should
 
@@ -19,17 +20,16 @@ pub fn join_with_control_character_topic_gets_error_reply_test() -> Nil {
     app_test_helper.start_observed(beryl.config(wire.phoenix_codec()), events)
   let frames = app_test_helper.connect(channels, "s1")
 
-  // The topic contains a newline (JSON escape `\n`) — rejected before it
-  // can reach the app's update.
-  app_test_helper.route(
-    channels,
-    "s1",
-    "[null,\"r-1\",\"room:\\nlobby\",\"phx_join\",{}]",
-  )
-
-  let reply = app_test_helper.recv(frames)
-  reply |> string.contains("\"status\":\"error\"") |> should.be_true
-  reply |> string.contains("invalid_topic") |> should.be_true
+  list.each(["\\n", "\\u0080", "\\u009f"], fn(control) {
+    app_test_helper.route(
+      channels,
+      "s1",
+      "[null,\"r-1\",\"room:" <> control <> "lobby\",\"phx_join\",{}]",
+    )
+    let reply = app_test_helper.recv(frames)
+    reply |> string.contains("\"status\":\"error\"") |> should.be_true
+    reply |> string.contains("invalid_topic") |> should.be_true
+  })
   process.receive(events, 100) |> should.be_error
 }
 

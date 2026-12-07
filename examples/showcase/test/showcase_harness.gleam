@@ -218,20 +218,20 @@ fn frame(
 }
 
 /// Receive the next frame, failing after 500ms.
-pub fn recv(frames: Frames) -> String {
+pub fn receive(frames: Frames) -> String {
   let assert Ok(sent) = process.receive(frames, 500) as "a frame was sent"
   sent
 }
 
 /// Receive frames until one contains every fragment, returning the frames
 /// consumed on the way (the match last).
-pub fn recv_until(frames: Frames, fragments: List(String)) -> List(String) {
+pub fn receive_until(frames: Frames, fragments: List(String)) -> List(String) {
   drain(frames, fragments, [])
 }
 
 /// Receive frames until one contains every fragment, returning that frame.
 pub fn expect(frames: Frames, fragments: List(String)) -> String {
-  let assert Ok(matched) = list.last(recv_until(frames, fragments))
+  let assert Ok(matched) = list.last(receive_until(frames, fragments))
     as "a matching frame was sent"
   matched
 }
@@ -265,7 +265,7 @@ fn drain(
   fragments: List(String),
   seen: List(String),
 ) -> List(String) {
-  let next = recv(frames)
+  let next = receive(frames)
   let seen = list.append(seen, [next])
   case contains(next, fragments) {
     True -> seen

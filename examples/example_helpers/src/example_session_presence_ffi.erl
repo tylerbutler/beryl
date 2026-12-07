@@ -21,11 +21,7 @@ count(Table, Topic) ->
     ets:select_count(Table, [{{{Topic, '_'}, '_'}, [], [true]}]).
 
 snapshot(Table, Topic) ->
-    [
-        {SessionId, Meta}
-     || {{StoredTopic, SessionId}, Meta} <- ets:tab2list(Table),
-        StoredTopic =:= Topic
-    ].
+    ets:select(Table, [{{{Topic, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}]).
 
 exists(Table) ->
     ets:info(Table) =/= undefined.

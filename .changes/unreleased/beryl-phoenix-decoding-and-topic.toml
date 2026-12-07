@@ -1,0 +1,6 @@
+package = "beryl"
+kind = "Performance"
+body = """
+#### Phoenix decoding and topic matching use less work.
+
+beryl avoids repeated field lookup and failed scalar decoders when processing Phoenix messages. Depth validation stops at the configured limit, and segment wildcard matching walks both lists without an intermediate list. Wire formats, decode errors, and matching behavior are unchanged."""

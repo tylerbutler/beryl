@@ -231,6 +231,8 @@ A running Presence instance.
  - `RequestTimedOut` when the actor does not reply within the configured
    timeout. Pending work is cancelled, but a running mutation may complete.
  - `OwnerUnavailable` when the queue owner exits while the caller waits.
+ - `RequestInvalidTimeout(value)` when the configured timeout is outside
+   1..4_294_967_295 ms. No request is constructed or admitted.
 
  An actor that is already unavailable can cause
  `AdmissionRejected(Unavailable)` during queue lookup.
@@ -276,6 +278,7 @@ A presence entry returned from queries and diff accessors.
 pub type PresenceTrackError {
   TrackRequestFailed(overload.CallError)
   TrackInvalidCrdtState
+  TrackInvalidMetadata
 }
 ```
 
@@ -289,7 +292,7 @@ Errors from tracking a presence.
 TrackRequestFailed(overload.CallError)
 ```
 
-Admission failed, the actor exited, or the request timed out.
+The timeout was invalid, admission failed, the actor exited, or the request timed out.
 
 ##### `TrackInvalidCrdtState`
 
@@ -298,6 +301,14 @@ TrackInvalidCrdtState
 ```
 
 The CRDT did not expose its local clock after joining. Nothing changed.
+
+##### `TrackInvalidMetadata`
+
+```gleam
+TrackInvalidMetadata
+```
+
+Metadata is invalid JSON or an object field exceeds 64 nested containers. Nothing changed.
 
 <div class="api-entry-anchor" id="api-type-presenceupdateerror" aria-hidden="true"></div>
 
@@ -308,6 +319,7 @@ pub type PresenceUpdateError {
   UnknownReference(reference: String)
   RequestFailed(overload.CallError)
   UpdateInvalidCrdtState
+  UpdateInvalidMetadata
 }
 ```
 
@@ -329,7 +341,7 @@ The reference is unknown, already removed, or was not returned by `track`.
 RequestFailed(overload.CallError)
 ```
 
-Queue lookup or admission failed, the actor exited, or the request timed out.
+The timeout was invalid, queue lookup or admission failed, the actor exited, or the request timed out.
 
 ##### `UpdateInvalidCrdtState`
 
@@ -338,6 +350,14 @@ UpdateInvalidCrdtState
 ```
 
 The CRDT did not expose its local clock after joining. The old reference remains valid.
+
+##### `UpdateInvalidMetadata`
+
+```gleam
+UpdateInvalidMetadata
+```
+
+Metadata is invalid JSON or an object field exceeds 64 nested containers. The old reference remains valid.
 
 ## Functions
 
@@ -552,13 +572,15 @@ Track a presence in a topic.
  to that actor. The reference is also merged into object metas as `phx_ref` for
  Phoenix client compatibility.
 
- Returns `TrackRequestFailed` with `AdmissionRejected`, `OwnerUnavailable`,
- or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
+ Returns `TrackRequestFailed` with `RequestInvalidTimeout`, `AdmissionRejected`,
+ `OwnerUnavailable`, or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
  The timeout is 5 seconds by default. A timeout cancels pending work, but a
  running mutation may still complete.
 
  `TrackInvalidCrdtState` means the CRDT local-clock lookup failed; no entry,
  diff, or read-model change was made.
+ `TrackInvalidMetadata` means an object field exceeds 64 nested containers.
+ The mutation is rejected before publishing any entry or diff.
 
 <div class="api-entry-anchor" id="api-function-untrack" aria-hidden="true"></div>
 
@@ -577,7 +599,7 @@ Untrack a specific presence using the reference returned by `track`.
  An unknown, already-removed, or runtime-owned reference is a no-op that returns
  `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 
- Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+ Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
  directly. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
 
@@ -598,7 +620,7 @@ Untrack all presences locally tracked for a session, such as when a socket
  Replicated entries owned by another presence actor are not removed, even
  when they use the same session ID.
 
- Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+ Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
  directly. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
 
@@ -624,11 +646,13 @@ Replace the metadata of a presence created by `track`.
  or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
  unknown, already removed, or belongs to the internal runtime.
 
- `RequestFailed` wraps `AdmissionRejected`, `OwnerUnavailable`, or
+ `RequestFailed` wraps `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or
  `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
  `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
  entry and reference remain unchanged, and no diff is emitted.
+ `UpdateInvalidMetadata` means an object field exceeds 64 nested containers.
+ The old entry and reference remain unchanged, and no diff is emitted.
 
 <div class="api-entry-anchor" id="api-function-with_broadcast_interval" aria-hidden="true"></div>
 
@@ -669,6 +693,11 @@ Set the timeout for synchronous presence mutations, in milliseconds.
  `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
  Pending work is cancelled, but running mutations may still complete.
  The default is 5000 ms.
+
+ The supported range is 1..4_294_967_295 ms. Other values are retained in
+ the configuration. Mutations return `RequestInvalidTimeout(value)` before
+ queue lookup, request construction, or admission. `track` wraps this error
+ in `TrackRequestFailed`, and `update` in `RequestFailed`.
 
 <div class="api-entry-anchor" id="api-function-with_on_diff" aria-hidden="true"></div>
 

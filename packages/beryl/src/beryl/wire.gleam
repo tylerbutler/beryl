@@ -84,41 +84,77 @@ pub fn decode_message(json_string: String) -> Result(Inbound, DecodeError) {
 }
 
 fn decode_inbound_value(value: Dynamic) -> Result(Inbound, DecodeError) {
-  case decode.run(value, inbound_decoder()) {
+  case inbound_decoder(value) {
     Ok(message) -> validate_inbound_depth(message)
     Error(errors) -> Error(InvalidFormat(format_decode_errors(errors)))
   }
 }
 
-fn inbound_decoder() -> decode.Decoder(Inbound) {
-  decode.list(decode.dynamic)
-  |> decode.then(fn(items) {
-    case items {
-      [_, _, _, _, _] -> inbound_fields_decoder()
-      _ ->
+fn inbound_decoder(
+  value: Dynamic,
+) -> Result(Inbound, List(decode.DecodeError)) {
+  use items <- result.try(decode.run(value, decode.list(decode.dynamic)))
+  case items {
+    [join_reference, reference, topic, event, payload] ->
+      inbound_fields_decoder(join_reference, reference, topic, event, payload)
+    _ ->
+      decode.run(
+        value,
         decode.failure(
           codec.inbound(None, None, "", Event(""), dynamic.nil()),
           expected: expected_array_message,
-        )
-    }
-  })
+        ),
+      )
+  }
 }
 
-fn inbound_fields_decoder() -> decode.Decoder(Inbound) {
-  {
-    use join_reference <- decode.subfield([0], decode.optional(decode.string))
-    use reference <- decode.subfield([1], decode.optional(decode.string))
-    use topic <- decode.subfield([2], decode.string)
-    use event <- decode.subfield([3], decode.string)
-    use payload <- decode.subfield([4], decode.dynamic)
-    decode.success(codec.inbound(
-      join_reference: join_reference,
-      reference: reference,
-      topic: topic,
-      kind: classify_phoenix_event(topic, event),
-      payload: payload,
-    ))
+fn inbound_fields_decoder(
+  join_reference: Dynamic,
+  reference: Dynamic,
+  topic: Dynamic,
+  event: Dynamic,
+  payload: Dynamic,
+) -> Result(Inbound, List(decode.DecodeError)) {
+  let join_reference =
+    decode_inbound_field(join_reference, decode.optional(decode.string), "0")
+  let reference =
+    decode_inbound_field(reference, decode.optional(decode.string), "1")
+  let topic = decode_inbound_field(topic, decode.string, "2")
+  let event = decode_inbound_field(event, decode.string, "3")
+  case join_reference, reference, topic, event {
+    Ok(join_reference), Ok(reference), Ok(topic), Ok(event) ->
+      Ok(codec.inbound(
+        join_reference: join_reference,
+        reference: reference,
+        topic: topic,
+        kind: classify_phoenix_event(topic, event),
+        payload: payload,
+      ))
+    _, _, _, _ ->
+      Error(
+        list.flatten([
+          result.unwrap_error(join_reference, []),
+          result.unwrap_error(reference, []),
+          result.unwrap_error(topic, []),
+          result.unwrap_error(event, []),
+        ]),
+      )
   }
+}
+
+fn decode_inbound_field(
+  value: Dynamic,
+  decoder: decode.Decoder(field),
+  index: String,
+) -> Result(field, List(decode.DecodeError)) {
+  decode.run(
+    value,
+    decode.map_errors(decoder, fn(errors) {
+      list.map(errors, fn(error) {
+        decode.DecodeError(..error, path: [index, ..error.path])
+      })
+    }),
+  )
 }
 
 fn format_decode_errors(errors: List(decode.DecodeError)) -> String {
@@ -214,26 +250,31 @@ fn dynamic_to_json_limited(
   value: Dynamic,
   remaining_depth: Int,
 ) -> Result(json.Json, Nil) {
-  decode.run(value, decode.string)
-  |> result.map(json.string)
-  |> result.lazy_or(fn() {
-    decode.run(value, decode.int)
-    |> result.map(json.int)
-  })
-  |> result.lazy_or(fn() {
-    decode.run(value, decode.float)
-    |> result.map(json.float)
-  })
-  |> result.lazy_or(fn() {
-    decode.run(value, decode.bool)
-    |> result.map(json.bool)
-  })
-  |> result.lazy_or(fn() {
-    decode.run(value, decode.optional(decode.failure(Nil, expected: "Nil")))
-    |> result.map(fn(_) { json.null() })
-  })
-  |> result.replace_error(Nil)
-  |> result.lazy_or(fn() { dynamic_container_to_json(value, remaining_depth) })
+  case dynamic.classify(value) {
+    "Dict" -> {
+      use <- bool.guard(when: remaining_depth <= 0, return: Error(Nil))
+      dynamic_object_to_json(value, remaining_depth - 1)
+    }
+    "List" | "Array" -> dynamic_container_to_json(value, remaining_depth)
+    "String" ->
+      decode.run(value, decode.string)
+      |> result.map(json.string)
+      |> result.replace_error(Nil)
+    "Int" ->
+      decode.run(value, decode.int)
+      |> result.map(json.int)
+      |> result.replace_error(Nil)
+    "Float" ->
+      decode.run(value, decode.float)
+      |> result.map(json.float)
+      |> result.replace_error(Nil)
+    "Bool" ->
+      decode.run(value, decode.bool)
+      |> result.map(json.bool)
+      |> result.replace_error(Nil)
+    "Nil" -> Ok(json.null())
+    _ -> Error(Nil)
+  }
 }
 
 fn dynamic_container_to_json(
@@ -242,18 +283,15 @@ fn dynamic_container_to_json(
 ) -> Result(json.Json, Nil) {
   use <- bool.guard(when: remaining_depth <= 0, return: Error(Nil))
 
-  case
-    decode.run(value, decode.list(decode.dynamic))
-    |> result.replace_error(Nil)
-  {
-    Ok(items) ->
-      items
-      |> list.try_map(fn(item) {
-        dynamic_to_json_limited(item, remaining_depth - 1)
-      })
-      |> result.map(json.preprocessed_array)
-    Error(Nil) -> dynamic_object_to_json(value, remaining_depth - 1)
-  }
+  decode.run(value, decode.list(decode.dynamic))
+  |> result.replace_error(Nil)
+  |> result.try(fn(items) {
+    items
+    |> list.try_map(fn(item) {
+      dynamic_to_json_limited(item, remaining_depth - 1)
+    })
+    |> result.map(json.preprocessed_array)
+  })
 }
 
 fn dynamic_object_to_json(
@@ -277,32 +315,44 @@ fn dynamic_object_to_json(
 }
 
 fn within_json_depth(value: Dynamic, remaining_depth: Int) -> Bool {
-  case
-    decode.run(value, decode.list(decode.dynamic))
-    |> result.replace_error(Nil)
-  {
-    Ok(items) ->
+  case dynamic.classify(value) {
+    "List" | "Array" ->
       remaining_depth > 0
-      && list.all(items, fn(item) {
-        within_json_depth(item, remaining_depth - 1)
-      })
-    Error(Nil) -> within_object_depth(value, remaining_depth)
+      && {
+        case
+          decode.run(value, decode.list(decode.dynamic))
+          |> result.replace_error(Nil)
+        {
+          Ok(items) ->
+            list.all(items, fn(item) {
+              within_json_depth(item, remaining_depth - 1)
+            })
+          Error(Nil) -> False
+        }
+      }
+    "Dict" ->
+      remaining_depth > 0 && within_object_depth(value, remaining_depth - 1)
+    _ -> True
   }
 }
+
+// Reuse the checked library decoder without rebuilding the map.
+@external(erlang, "gleam_stdlib", "dict")
+fn dynamic_dict(value: Dynamic) -> Result(dict.Dict(Dynamic, Dynamic), Nil)
 
 fn within_object_depth(value: Dynamic, remaining_depth: Int) -> Bool {
-  let dict_decoder = decode.dict(decode.string, decode.dynamic)
-  case decode.run(value, dict_decoder) |> result.replace_error(Nil) {
+  case dynamic_dict(value) {
     Ok(fields) ->
-      remaining_depth > 0
-      && dict.fold(fields, True, fn(within_depth, _key, nested) {
-        within_depth && within_json_depth(nested, remaining_depth - 1)
-      })
-    Error(Nil) -> True
+      fields
+      |> dict.values
+      |> list.all(fn(nested) { within_json_depth(nested, remaining_depth) })
+    Error(Nil) -> False
   }
 }
 
-/// Create a Phoenix `phx_reply` JSON string.
+/// Create a Phoenix `phx_reply` as a `codec.Frame`.
+///
+/// Returns `codec.TextFrame` containing the encoded JSON array.
 pub fn reply_json(
   join_reference: Option(String),
   reference: Option(String),

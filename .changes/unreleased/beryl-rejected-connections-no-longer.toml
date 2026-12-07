@@ -1,0 +1,8 @@
+package = "beryl"
+kind = "Performance"
+body = """
+#### Rejected connections no longer scan unrelated holders.
+
+Connection-limit rejections and idle recovery avoid unchanged checkpoints and
+full reservation scans. Other IPs can continue to acquire slots under rejection
+load. Cancellation cleanup still survives caller interruption and limiter restarts."""

@@ -274,7 +274,8 @@ pub fn resumed_work_allows_worker_monitor_test() -> Nil {
             _ -> Nil
           }
         }
-        _ -> process.send(frames, frame)
+        codec.Join | codec.Leave | codec.Heartbeat | codec.Event(_) ->
+          process.send(frames, frame)
       }
       Ok(Nil)
     },
@@ -719,6 +720,20 @@ fn app_update(
         PresenceTrack(topic, "user:" <> model, meta("away")),
         BroadcastPresence(topic, "presence_list", encode_users),
       ])
+    Message(topic, "invalid", _payload, _ref) -> {
+      let nested =
+        list.fold(list.repeat(Nil, 65), json.null(), fn(value, _) {
+          json.object([#("nested", value)])
+        })
+      Next(model, [
+        PresenceTrack(
+          topic,
+          "user:" <> model,
+          json.object([#("value", nested)]),
+        ),
+        BroadcastPresence(topic, "presence_list", encode_users),
+      ])
+    }
     Message(topic, "untrack", _payload, _ref) ->
       Next(model, [
         PresenceUntrack(topic, "user:" <> model),
@@ -830,6 +845,119 @@ pub fn rejected_track_resumes_the_socket_without_waiting_for_timeout_test() -> N
   test_helper.kill_presence(handle)
 }
 
+pub fn late_invalid_replacement_does_not_leak_or_sweep_other_presences_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let entered = process.new_subject()
+  let gate = start_gate(entered)
+  let diffs = process.new_subject()
+  let handle = start_recording_gated_presence(gate, diffs)
+  let events = process.new_subject()
+  let channels =
+    start_system(handle, events, beryl.with_presence_op_timeout(_, 1000))
+  let frames = app_test_helper.connect(channels, "s1")
+  app_test_helper.join(channels, "s1", "room:a", "jr-1", "r-1")
+  app_test_helper.recv(frames)
+  |> string.contains("\"status\":\"ok\"")
+  |> should.be_true
+  let runtime_ref = phx_ref_of(app_test_helper.recv(frames), "joins")
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  next_diff(diffs) |> should.equal(#([runtime_ref], []))
+
+  // An in-time rejection keeps the old reference usable.
+  app_test_helper.push(channels, "s1", "room:a", "invalid", "r-invalid")
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  stored_phx_ref(handle, "room:a") |> should.equal(runtime_ref)
+  process.receive(diffs, 0) |> should.equal(Error(Nil))
+
+  app_test_helper.join(channels, "s1", "room:b", "jr-2", "r-2")
+  let _reply = app_test_helper.recv(frames)
+  let _join = app_test_helper.recv(frames)
+  let _snapshot = app_test_helper.recv(frames)
+  next_diff(diffs) |> should.equal(#([], []))
+  let other_topic = presence_entries(handle, "room:b")
+  let assert Ok(public_ref) =
+    presence.track(handle, "room:a", "user:s1", "s1", meta("public"))
+  next_diff(diffs) |> should.equal(#([public_ref], []))
+  let assert Ok(baseline) = presence.queue_snapshot(handle)
+
+  // Hold another mutation so the invalid replacement is queued at timeout.
+  arm(gate)
+  let blocker_done = process.new_subject()
+  let _blocker =
+    process.spawn_unlinked(fn() {
+      process.send(
+        blocker_done,
+        presence.track(
+          handle,
+          "room:blocker",
+          "blocker",
+          "blocker",
+          meta("held"),
+        ),
+      )
+    })
+  await_entered(entered)
+  next_diff(diffs) |> should.equal(#([], []))
+  app_test_helper.push(channels, "s1", "room:a", "invalid", "r-late")
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(queue) = presence.queue_snapshot(handle)
+      queue.items == baseline.items + 2
+    },
+    1000,
+    5,
+  )
+  let assert Ok(leave) = process.receive(frames, 2000)
+  phx_ref_of(leave, "leaves") |> should.equal(runtime_ref)
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  release(gate)
+  let assert Ok(Ok(blocker_ref)) = process.receive(blocker_done, 2000)
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(queue) = presence.queue_snapshot(handle)
+      queue.items == baseline.items
+    },
+    1000,
+    5,
+  )
+
+  // The rejection acknowledgement has been sent before these cleanup requests.
+  app_test_helper.push(channels, "s1", "room:a", "untrack", "r-untrack")
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  app_test_helper.route(
+    channels,
+    "s1",
+    "[\"jr-1\",\"r-close\",\"room:a\",\"phx_leave\",{}]",
+  )
+  process.receive(events, 1000) |> should.equal(Ok("closed:room:a"))
+  let _reply = app_test_helper.recv(frames)
+  let assert Ok(_) = presence.untrack(handle, "no-such-ref")
+  entry_refs(presence_entries(handle, "room:a")) |> should.equal([public_ref])
+  presence_entries(handle, "room:b") |> should.equal(other_topic)
+  next_diff(diffs) |> should.equal(#([], [runtime_ref]))
+
+  presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
+  next_diff(diffs) |> should.equal(#([], [public_ref]))
+  presence.untrack(handle, blocker_ref) |> should.equal(Ok(Nil))
+  next_diff(diffs) |> should.equal(#([], []))
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  next_diff(diffs) |> should.equal(#([], []))
+  presence_entries(handle, "room:a") |> should.equal([])
+  presence_entries(handle, "room:b") |> should.equal([])
+  test_helper.kill_presence(handle)
+  let assert Ok(gate_pid) = process.subject_owner(gate)
+  process.kill(gate_pid)
+}
+
 pub fn forced_stop_releases_rejected_tracks_cleanup_capacity_test() -> Nil {
   use <- unitest.tag("serial")
   assert_rejected_track_cleanup(False)
@@ -935,7 +1063,7 @@ fn assert_rejected_track_cleanup(parent_shutdown: Bool) -> Nil {
   |> should.equal(Ok(Nil))
   process.receive(reply, 1000)
   |> should.equal(
-    Ok(presence.MutationAck("after-stop", 1, presence.TrackFailed)),
+    Ok(presence.MutationAck("after-stop", 1, presence.TrackFailed(None))),
   )
   presence.untrack_runtime_owner_async(handle, process.self())
   test_helper.wait_until(

@@ -10,6 +10,7 @@ import beryl/socket.{AcceptJoin, Join, Next}
 import beryl/wire
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/list
 import gleam/option.{None}
 import gleam/string
 import gleeunit/should
@@ -27,7 +28,7 @@ pub fn start_warns_when_no_abuse_controls_configured_test() -> Nil {
     app_test_helper.start_app(
       beryl.config(wire.phoenix_codec()),
       init: fn(_info) { #(Nil, []) },
-      update: fn(model: Nil, _ev: socket.Input(Nil)) { Next(model, []) },
+      update: fn(model: Nil, _event: socket.Input(Nil)) { Next(model, []) },
     )
 
   test_helper.receive_log(selector, "No abuse controls configured", 10)
@@ -46,7 +47,7 @@ pub fn start_does_not_warn_when_a_limit_is_configured_test() -> Nil {
       beryl.config(wire.phoenix_codec())
         |> beryl.with_message_rate(per_second: 100, burst: 200),
       init: fn(_info) { #(Nil, []) },
-      update: fn(model: Nil, _ev: socket.Input(Nil)) { Next(model, []) },
+      update: fn(model: Nil, _event: socket.Input(Nil)) { Next(model, []) },
     )
 
   test_helper.receive_log(selector, "No abuse controls configured", 2)
@@ -54,6 +55,58 @@ pub fn start_does_not_warn_when_a_limit_is_configured_test() -> Nil {
 
   let _ = beryl.stop(channels)
   test_helper.stop_capture()
+}
+
+pub fn start_does_not_warn_when_a_topic_rate_is_configured_test() -> Nil {
+  use <- unitest.tag("serial")
+  let config =
+    beryl.config(wire.phoenix_codec())
+    |> beryl.with_topic_rate(pattern: "room:*", per_second: 1, burst: 0)
+  let mixed_config =
+    beryl.config(wire.phoenix_codec())
+    |> beryl.with_topic_rate(pattern: "unlimited:*", per_second: 0, burst: 0)
+    |> beryl.with_topic_rate(pattern: "room:*", per_second: 1, burst: 0)
+
+  use config <- list.each([config, mixed_config])
+  use selector <- test_helper.with_capture()
+  test_helper.with_isolated_caller(2000, fn() {
+    let assert Ok(channels) =
+      app_test_helper.start_app(
+        config,
+        init: app_test_helper.accepting_init,
+        update: app_test_helper.accepting_update,
+      )
+    beryl.stop(channels) |> should.equal(Ok(Nil))
+    Nil
+  })
+
+  test_helper.receive_log(selector, "No abuse controls configured", 2)
+  |> should.be_error
+}
+
+pub fn start_warns_when_topic_rates_are_disabled_test() -> Nil {
+  use <- unitest.tag("serial")
+  use rate <- list.each([0, -1])
+  use selector <- test_helper.with_capture()
+  test_helper.with_isolated_caller(2000, fn() {
+    let assert Ok(channels) =
+      app_test_helper.start_app(
+        beryl.config(wire.phoenix_codec())
+          |> beryl.with_topic_rate(
+            pattern: "room:*",
+            per_second: rate,
+            burst: -1,
+          ),
+        init: app_test_helper.accepting_init,
+        update: app_test_helper.accepting_update,
+      )
+    beryl.stop(channels) |> should.equal(Ok(Nil))
+    Nil
+  })
+
+  test_helper.receive_log(selector, "No abuse controls configured", 10)
+  |> should.be_ok
+  Nil
 }
 
 pub fn inbound_routing_log_omits_payload_by_default_test() -> Nil {

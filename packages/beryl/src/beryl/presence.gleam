@@ -113,6 +113,8 @@ fn monotonic_time_ms() -> Int {
 /// - `RequestTimedOut` when the actor does not reply within the configured
 ///   timeout. Pending work is cancelled, but a running mutation may complete.
 /// - `OwnerUnavailable` when the queue owner exits while the caller waits.
+/// - `RequestInvalidTimeout(value)` when the configured timeout is outside
+///   1..4_294_967_295 ms. No request is constructed or admitted.
 ///
 /// An actor that is already unavailable can cause
 /// `AdmissionRejected(Unavailable)` during queue lookup.
@@ -330,7 +332,7 @@ pub fn diff_scope(diff: Diff) -> DiffScope {
 /// List topics touched by this diff.
 pub fn diff_topics(diff: Diff) -> List(String) {
   list.append(dict.keys(diff.joins), dict.keys(diff.leaves))
-  |> unique_strings(set.new(), [])
+  |> list.unique
 }
 
 /// Return presence joins for a topic in this diff.
@@ -343,22 +345,6 @@ pub fn diff_joins(diff: Diff, topic: String) -> List(PresenceEntry) {
 pub fn diff_leaves(diff: Diff, topic: String) -> List(PresenceEntry) {
   dict.get(diff.leaves, topic)
   |> result.unwrap([])
-}
-
-fn unique_strings(
-  values: List(String),
-  seen: Set(String),
-  unique: List(String),
-) -> List(String) {
-  case values {
-    [] -> list.reverse(unique)
-    [value, ..rest] ->
-      case set.contains(seen, value) {
-        True -> unique_strings(rest, seen, unique)
-        False ->
-          unique_strings(rest, set.insert(seen, value), [value, ..unique])
-      }
-  }
 }
 
 type VisibleEntry =
@@ -458,20 +444,24 @@ pub opaque type Config {
 
 /// Errors from tracking a presence.
 pub type PresenceTrackError {
-  /// Admission failed, the actor exited, or the request timed out.
+  /// The timeout was invalid, admission failed, the actor exited, or the request timed out.
   TrackRequestFailed(overload.CallError)
   /// The CRDT did not expose its local clock after joining. Nothing changed.
   TrackInvalidCrdtState
+  /// Metadata is invalid JSON or an object field exceeds 64 nested containers. Nothing changed.
+  TrackInvalidMetadata
 }
 
 /// Errors from an update to a tracked presence.
 pub type PresenceUpdateError {
   /// The reference is unknown, already removed, or was not returned by `track`.
   UnknownReference(reference: String)
-  /// Queue lookup or admission failed, the actor exited, or the request timed out.
+  /// The timeout was invalid, queue lookup or admission failed, the actor exited, or the request timed out.
   RequestFailed(overload.CallError)
   /// The CRDT did not expose its local clock after joining. The old reference remains valid.
   UpdateInvalidCrdtState
+  /// Metadata is invalid JSON or an object field exceeds 64 nested containers. The old reference remains valid.
+  UpdateInvalidMetadata
 }
 
 /// Messages that the presence actor handles.
@@ -563,8 +553,9 @@ pub type MutationOutcome {
   Tracked(reference: String, metadata: json.Json)
   /// An untrack batch completed.
   Untracked
-  /// The CRDT local-clock lookup failed. No entry or replacement was committed.
-  TrackFailed
+  /// The track was rejected. No entry or replacement was committed.
+  /// A retained replacement reference lets the caller clean up a late rejection.
+  TrackFailed(replaced: Option(String))
 }
 
 type RuntimeOwnerWatch {
@@ -767,7 +758,7 @@ type ActorState {
     crdt: State,
     config: Config,
     pubsub: Option(Pubsub(SyncPayload)),
-    /// The actor's own subject, used by timers and owner monitors.
+    /// The actor's named subject, used by queue wakeups and owner monitors.
     self_subject: Option(Subject(Message)),
     sync: Option(SyncState),
     /// Maps each server-generated tracking reference to the presence it created, so
@@ -788,6 +779,7 @@ type ActorState {
     observers: Dict(Reference, Observer),
     observer_topics: Dict(String, Set(Reference)),
     observer_monitors: Dict(process.Monitor, Reference),
+    timer_subject: Subject(Message),
   )
 }
 
@@ -891,6 +883,11 @@ pub fn with_broadcast_interval(
 /// `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
 /// Pending work is cancelled, but running mutations may still complete.
 /// The default is 5000 ms.
+///
+/// The supported range is 1..4_294_967_295 ms. Other values are retained in
+/// the configuration. Mutations return `RequestInvalidTimeout(value)` before
+/// queue lookup, request construction, or admission. `track` wraps this error
+/// in `TrackRequestFailed`, and `update` in `RequestFailed`.
 pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   Config(..config, call_timeout_ms: timeout_milliseconds)
 }
@@ -1015,6 +1012,14 @@ fn build_presence(
   let crdt = state.new_incarnation(config.replica)
 
   actor.new_with_initialiser(5000, fn(subject) {
+    use #(timer_subject, _) <- result.try(
+      pin_subject(subject)
+      |> result.map_error(fn(error) {
+        case error {
+          Nil -> "Presence timer owner unavailable"
+        }
+      }),
+    )
     // Created here, in the actor process itself, so the read model's
     // lifetime is tied to the actor: it is destroyed automatically if this
     // process stops or crashes, matching the "actor unavailable" failure
@@ -1028,13 +1033,14 @@ fn build_presence(
         fn() { process.send(subject, WorkAvailable) },
       )
     work_queue.name(inbox, read_name)
-    schedule_work_recovery(subject)
+    schedule_work_recovery(timer_subject)
     let initial =
       ActorState(
         crdt: crdt,
         config: config,
         pubsub: None,
         self_subject: Some(subject),
+        timer_subject: timer_subject,
         sync: None,
         references: dict.new(),
         owner_refs: dict.new(),
@@ -1087,8 +1093,8 @@ fn build_presence(
           |> process.select_monitors(RemoteReplicaDown)
           |> pubsub.selecting(subscriber, RemoteSync)
 
-        process.send(subject, BroadcastTick)
-        schedule_retirement_tick(subject)
+        process.send(timer_subject, BroadcastTick)
+        schedule_retirement_tick(timer_subject)
 
         actor.initialised(initial)
         |> actor.selecting(selector)
@@ -1439,15 +1445,18 @@ fn restore_owner_values(crdt: State, snapshot: State) -> State
 /// single leave would remove every metadata stored under the same key. Any
 /// client-supplied `phx_ref` is replaced. Non-object metas are stored
 /// unchanged (Phoenix requires object metas for its Presence helpers).
-fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
+fn meta_with_phx_ref(
+  metadata: json.Json,
+  reference: String,
+) -> Result(json.Json, Nil) {
   case
     json.parse(
       from: json.to_string(metadata),
       using: decode.dict(decode.string, decode.dynamic),
     )
   {
-    // nolint: thrown_away_error -- a non-object metadata is stored unchanged by design (see doc comment); the parse error carries no other information
-    Error(_) -> metadata
+    Error(json.UnableToDecode(_)) -> Ok(metadata)
+    Error(_) -> Error(Nil)
     Ok(fields) ->
       fields
       |> dict.delete("phx_ref")
@@ -1461,7 +1470,6 @@ fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
         |> list.append([#("phx_ref", json.string(reference))])
         |> json.object
       })
-      |> result.unwrap(metadata)
   }
 }
 
@@ -1476,13 +1484,15 @@ fn meta_with_phx_ref(metadata: json.Json, reference: String) -> json.Json {
 /// to that actor. The reference is also merged into object metas as `phx_ref` for
 /// Phoenix client compatibility.
 ///
-/// Returns `TrackRequestFailed` with `AdmissionRejected`, `OwnerUnavailable`,
-/// or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
+/// Returns `TrackRequestFailed` with `RequestInvalidTimeout`, `AdmissionRejected`,
+/// `OwnerUnavailable`, or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
 /// The timeout is 5 seconds by default. A timeout cancels pending work, but a
 /// running mutation may still complete.
 ///
 /// `TrackInvalidCrdtState` means the CRDT local-clock lookup failed; no entry,
 /// diff, or read-model change was made.
+/// `TrackInvalidMetadata` means an object field exceeds 64 nested containers.
+/// The mutation is rejected before publishing any entry or diff.
 pub fn track(
   presence: Presence,
   topic: String,
@@ -1505,11 +1515,13 @@ pub fn track(
 /// or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
 /// unknown, already removed, or belongs to the internal runtime.
 ///
-/// `RequestFailed` wraps `AdmissionRejected`, `OwnerUnavailable`, or
+/// `RequestFailed` wraps `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or
 /// `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 /// `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
 /// entry and reference remain unchanged, and no diff is emitted.
+/// `UpdateInvalidMetadata` means an object field exceeds 64 nested containers.
+/// The old entry and reference remain unchanged, and no diff is emitted.
 pub fn update(
   presence: Presence,
   reference: String,
@@ -1526,7 +1538,7 @@ pub fn update(
 /// An unknown, already-removed, or runtime-owned reference is a no-op that returns
 /// `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 ///
-/// Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+/// Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
 /// directly. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack(
@@ -1542,7 +1554,7 @@ pub fn untrack(
 /// Replicated entries owned by another presence actor are not removed, even
 /// when they use the same session ID.
 ///
-/// Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+/// Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
 /// directly. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack_all(
@@ -1752,6 +1764,13 @@ fn call(
   presence: Presence,
   request: fn(fn(reply) -> Nil) -> Message,
 ) -> Result(reply, overload.CallError) {
+  use <- bool.guard(
+    when: presence.call_timeout_ms <= 0
+      || presence.call_timeout_ms > 4_294_967_295,
+    return: internal.result_error(overload.RequestInvalidTimeout(
+      presence.call_timeout_ms,
+    )),
+  )
   use queue <- result.try(
     lookup_queue(presence)
     |> result.map_error(overload.AdmissionRejected),
@@ -1794,10 +1813,7 @@ fn handle_message(
   case message {
     WorkAvailable -> handle_available_work(actor_state)
     WorkRecoveryTick -> {
-      case actor_state.self_subject {
-        Some(subject) -> schedule_work_recovery(subject)
-        None -> Nil
-      }
+      schedule_work_recovery(actor_state.timer_subject)
       handle_available_work(actor_state)
     }
     Observe(id, owner, worker, topic, events, failures, failure) -> {
@@ -1832,7 +1848,14 @@ fn handle_message(
           metadata,
           SupersedeNothing,
         ),
-        fn() { reply(Error(TrackInvalidCrdtState)) },
+        fn(reason) {
+          reply(
+            Error(case reason {
+              InvalidMetadata(_) -> TrackInvalidMetadata
+              InvalidCrdtState(_) -> TrackInvalidCrdtState
+            }),
+          )
+        },
       )
       log_tracked(logger, topic, key, session_id, reference)
       // The read model was published inside `do_track`, before this reply,
@@ -1879,8 +1902,11 @@ fn handle_message(
               metadata,
               SupersedeSameKey(explicit: replace, owner: owner),
             ),
-            fn() {
-              process.send(reply, MutationAck(tag, operation_id, TrackFailed))
+            fn(_reason) {
+              process.send(
+                reply,
+                MutationAck(tag, operation_id, TrackFailed(replace)),
+              )
             },
           )
           log_tracked(logger, topic, key, session_id, reference)
@@ -1939,17 +1965,16 @@ fn handle_message(
       }
 
     BroadcastTick -> {
-      case actor_state.pubsub, actor_state.self_subject {
-        Some(pubsub_instance), Some(subject) -> {
+      case actor_state.pubsub {
+        Some(pubsub_instance) -> {
           let new_state = request_snapshots(actor_state, pubsub_instance)
           schedule_broadcast_tick(
-            subject,
+            actor_state.timer_subject,
             actor_state.config.broadcast_interval_ms,
           )
           continue_pubsub(new_state, actor_state, defer_snapshot_round)
         }
-        Some(_), None | None, Some(_) | None, None ->
-          actor.continue(actor_state)
+        None -> actor.continue(actor_state)
       }
     }
 
@@ -1976,10 +2001,7 @@ fn handle_message(
       }
     }
     RetirementTick -> {
-      case actor_state.self_subject {
-        Some(subject) -> schedule_retirement_tick(subject)
-        None -> Nil
-      }
+      schedule_retirement_tick(actor_state.timer_subject)
       continue_pubsub(retire_unavailable(actor_state), actor_state, fn(state) {
         state
         |> reconcile_membership(set.new())
@@ -2008,7 +2030,14 @@ fn handle_update(
           metadata,
           SupersedePublicRef(reference),
         ),
-        fn() { reply(Error(UpdateInvalidCrdtState)) },
+        fn(reason) {
+          reply(
+            Error(case reason {
+              InvalidMetadata(_) -> UpdateInvalidMetadata
+              InvalidCrdtState(_) -> UpdateInvalidCrdtState
+            }),
+          )
+        },
       )
       log_tracked(logger, topic, key, session_id, new_ref)
       reply(Ok(new_ref))
@@ -2049,21 +2078,26 @@ fn handle_dead_track_owner(
   }
 }
 
-type TrackMutationError {
+type TrackRejection {
+  InvalidMetadata(Nil)
   InvalidCrdtState(Nil)
+}
+
+type TrackMutationError {
+  Rejected(TrackRejection)
   PublicationFailed(ReadTableWriteError)
 }
 
 fn continue_with_track(
   actor_state: ActorState,
   tracked: Result(value, TrackMutationError),
-  failed: fn() -> Nil,
+  failed: fn(TrackRejection) -> Nil,
   next: fn(value) -> actor.Next(ActorState, Message),
 ) -> actor.Next(ActorState, Message) {
   case tracked {
     Ok(value) -> next(value)
-    Error(InvalidCrdtState(_)) -> {
-      failed()
+    Error(Rejected(reason)) -> {
+      failed(reason)
       actor.continue(actor_state)
     }
     Error(PublicationFailed(_)) -> actor.stop()
@@ -2352,7 +2386,10 @@ fn do_track(
   supersede: Supersede,
 ) -> Result(#(ActorState, String, json.Json), TrackMutationError) {
   let reference = generate_ref()
-  let stored_metadata = meta_with_phx_ref(metadata, reference)
+  use stored_metadata <- result.try(
+    meta_with_phx_ref(metadata, reference)
+    |> result.map_error(fn(error) { Rejected(InvalidMetadata(error)) }),
+  )
   // Superseding removes the old entries and adds the new one before
   // anything is published, so the topic's snapshot moves straight from the
   // old metadata to the new one — never through an intermediate state without
@@ -2384,7 +2421,7 @@ fn do_track(
       log.error(internal.logger("beryl.presence"), "Local CRDT clock missing", [
         #("replica", replica),
       ])
-      InvalidCrdtState(error)
+      Rejected(InvalidCrdtState(error))
     }),
   )
   let change =
@@ -2419,7 +2456,7 @@ fn do_track(
     publish_topics(
       actor_state.read_table,
       new_crdt,
-      unique_strings([topic, ..removed.topics], set.new(), []),
+      list.unique([topic, ..removed.topics]),
     )
     |> publication_result
     |> result.map_error(fn(error) { PublicationFailed(error) }),
@@ -2447,7 +2484,7 @@ fn do_untrack_refs(
     publish_topics(
       actor_state.read_table,
       removed.actor_state.crdt,
-      unique_strings(removed.topics, set.new(), []),
+      list.unique(removed.topics),
     )
     |> publication_result,
   )

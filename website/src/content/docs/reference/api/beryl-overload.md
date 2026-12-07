@@ -63,6 +63,40 @@ pub type AdmissionError {
 
 Work was not admitted, or a callback's complete result was rejected.
 
+#### Constructors
+
+##### `Unavailable`
+
+```gleam
+Unavailable
+```
+
+The admission owner is unavailable.
+
+##### `Closed`
+
+```gleam
+Closed
+```
+
+The target no longer accepts work.
+
+##### `Overloaded`
+
+```gleam
+Overloaded(boundary: Boundary)
+```
+
+Admitting this work would exceed the boundary's capacity.
+
+##### `ItemTooLarge`
+
+```gleam
+ItemTooLarge(boundary: Boundary)
+```
+
+This work item exceeds the boundary's individual size limit.
+
 <div class="api-entry-anchor" id="api-type-boundary" aria-hidden="true"></div>
 
 ### `Boundary`
@@ -80,6 +114,56 @@ pub type Boundary {
 
 A local admission boundary. These values are also telemetry labels.
 
+#### Constructors
+
+##### `RouterQueue`
+
+```gleam
+RouterQueue
+```
+
+Work awaiting or executing runtime routing.
+
+##### `SocketQueue`
+
+```gleam
+SocketQueue
+```
+
+Work retained for one socket, including suspended work and reports.
+
+##### `WorkerQueue`
+
+```gleam
+WorkerQueue
+```
+
+Input retained for a topic worker.
+
+##### `PresenceQueue`
+
+```gleam
+PresenceQueue
+```
+
+Presence mutations awaiting or executing application.
+
+##### `ConnectionQueue`
+
+```gleam
+ConnectionQueue
+```
+
+Connection admission work, including reserved cancellation work.
+
+##### `CallbackBatch`
+
+```gleam
+CallbackBatch
+```
+
+The complete set of effects returned by one application callback.
+
 <div class="api-entry-anchor" id="api-type-callerror" aria-hidden="true"></div>
 
 ### `CallError`
@@ -89,12 +173,24 @@ pub type CallError {
   AdmissionRejected(AdmissionError)
   RequestTimedOut
   OwnerUnavailable
+  RequestInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 A time-limited request failed before admission or while awaiting completion.
 
+ Exhaustive matches must include `RequestInvalidTimeout`. Internal callers
+ with fixed valid timeouts must still preserve this error when forwarding it.
+
 #### Constructors
+
+##### `AdmissionRejected`
+
+```gleam
+AdmissionRejected(AdmissionError)
+```
+
+Admission rejected the request before execution.
 
 ##### `RequestTimedOut`
 
@@ -103,6 +199,22 @@ RequestTimedOut
 ```
 
 A timeout does not prove that the operation was not applied.
+
+##### `OwnerUnavailable`
+
+```gleam
+OwnerUnavailable
+```
+
+The owner became unavailable while the request awaited completion.
+
+##### `RequestInvalidTimeout`
+
+```gleam
+RequestInvalidTimeout(timeout_milliseconds: Int)
+```
+
+A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
 
 <div class="api-entry-anchor" id="api-type-limiterror" aria-hidden="true"></div>
 
@@ -116,6 +228,24 @@ pub type LimitError {
 ```
 
 A queue limit must be positive.
+
+#### Constructors
+
+##### `InvalidItemLimit`
+
+```gleam
+InvalidItemLimit
+```
+
+The item limit is zero or negative.
+
+##### `InvalidByteLimit`
+
+```gleam
+InvalidByteLimit
+```
+
+The byte limit is zero or negative.
 
 <div class="api-entry-anchor" id="api-type-limits" aria-hidden="true"></div>
 
@@ -151,6 +281,27 @@ pub type Occupancy {
 Owner-independent accounting. Bytes exclude opaque function environments.
  `cancelled` counts removed pending work and reclaimed abandoned reservations.
  Age is in milliseconds.
+
+#### Constructors
+
+##### `Occupancy`
+
+```gleam
+Occupancy(
+  boundary: Boundary,
+  items: Int,
+  bytes: Int,
+  max_items: Int,
+  max_bytes: Int,
+  high_items: Int,
+  high_bytes: Int,
+  rejected: Int,
+  cancelled: Int,
+  oldest_age_milliseconds: Int
+)
+```
+
+A snapshot of current counts and cumulative queue statistics.
 
 ## Functions
 
