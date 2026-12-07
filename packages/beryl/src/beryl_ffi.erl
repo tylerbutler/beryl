@@ -167,11 +167,14 @@ connection_limit_send(Subject, Message) ->
             true
     end.
 
-connection_limit_subject_owner({subject, Owner, _Tag}) ->
+connection_limit_subject_owner({subject, Owner, _Tag})
+        when is_pid(Owner), node(Owner) =:= node() ->
     case is_process_alive(Owner) of
         true -> Owner;
         false -> undefined
     end;
+connection_limit_subject_owner({subject, _Owner, _Tag}) ->
+    undefined;
 connection_limit_subject_owner({named_subject, Name}) ->
     whereis(Name).
 
