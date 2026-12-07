@@ -28,6 +28,9 @@ pub opaque type Snapshot {
 }
 
 /// Errors from a runtime snapshot request.
+///
+/// Exhaustive matches must include `InvalidTimeout`, although `get` uses
+/// a fixed valid timeout.
 pub type SnapshotError {
   /// The local socket runtime is not running.
   RuntimeUnavailable

@@ -71,6 +71,9 @@ pub type SnapshotError {
 
 Errors from a runtime snapshot request.
 
+ Exhaustive matches must include `InvalidTimeout`, although `get` uses
+ a fixed valid timeout.
+
 #### Constructors
 
 ##### `RuntimeUnavailable`

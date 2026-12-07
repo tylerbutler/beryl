@@ -883,6 +883,9 @@ pub type ConnectionLimit {
 }
 
 /// Errors when stopping a beryl system with [`stop`](#stop).
+///
+/// Exhaustive matches must include `StopInvalidTimeout`, although `stop`
+/// uses a fixed valid timeout.
 pub type StopError {
   /// The handle referred to a system that was not running: it was never
   /// started (for example, a `supervised` handle whose supervisor was never

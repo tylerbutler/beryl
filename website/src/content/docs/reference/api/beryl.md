@@ -367,6 +367,9 @@ pub type StopError {
 
 Errors when stopping a beryl system with [`stop`](#stop).
 
+ Exhaustive matches must include `StopInvalidTimeout`, although `stop`
+ uses a fixed valid timeout.
+
 #### Constructors
 
 ##### `NotRunning`

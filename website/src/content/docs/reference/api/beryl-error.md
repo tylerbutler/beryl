@@ -53,6 +53,9 @@ pub type CallError {
 
 A synchronous actor call could not obtain a reply.
 
+ Exhaustive matches must include `CallInvalidTimeout`, even when the
+ configured timeout is known to be valid.
+
 #### Constructors
 
 ##### `CallInvalidTimeout`

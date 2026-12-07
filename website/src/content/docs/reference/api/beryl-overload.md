@@ -95,6 +95,9 @@ pub type CallError {
 
 A time-limited request failed before admission or while awaiting completion.
 
+ Exhaustive matches must include `RequestInvalidTimeout`. Internal callers
+ with fixed valid timeouts must still preserve this error when forwarding it.
+
 #### Constructors
 
 ##### `RequestTimedOut`

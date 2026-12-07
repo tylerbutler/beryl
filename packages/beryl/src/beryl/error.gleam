@@ -5,6 +5,9 @@ import gleam/int
 import gleam/otp/actor
 
 /// A synchronous actor call could not obtain a reply.
+///
+/// Exhaustive matches must include `CallInvalidTimeout`, even when the
+/// configured timeout is known to be valid.
 pub type CallError {
   CallUnavailable
   CallDown(reason: process.ExitReason)
