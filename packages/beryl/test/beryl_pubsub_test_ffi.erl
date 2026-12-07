@@ -258,6 +258,10 @@ count_steady_updates(Registry, RegistryPid,
               {'gleam@set', difference, 2}, {'gleam@set', fold, 3}]),
         1 = trace:process(Session, RegistryPid, true, [call]),
         lists:foreach(fun(Joined) ->
+            {ok, nil} = 'beryl@pubsub_membership':join(
+                Registry, <<"1">>, self()),
+            {ok, nil} = 'beryl@pubsub_membership':leave(
+                Registry, <<"room:absent">>, self()),
             {ok, nil} = 'beryl@pubsub_membership':set_membership(
                 Registry, Intent, <<"room:measured">>, Joined),
             fixture_state_barrier(RegistryPid)
