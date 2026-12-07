@@ -350,7 +350,9 @@ fn within_object_depth(value: Dynamic, remaining_depth: Int) -> Bool {
   }
 }
 
-/// Create a Phoenix `phx_reply` JSON string.
+/// Create a Phoenix `phx_reply` as a `codec.Frame`.
+///
+/// Returns `codec.TextFrame` containing the encoded JSON array.
 pub fn reply_json(
   join_reference: Option(String),
   reference: Option(String),

@@ -13,28 +13,50 @@ pub type Table(key, value)
 
 /// The ETS table type.
 pub type TableType {
+  /// Keep one key/value pair per key, using exact key equality.
   Set
+  /// Keep one key/value pair per key in term order; numerically equal keys match.
   OrderedSet
+  /// Keep distinct key/value pairs for each key, without identical duplicates.
   Bag
+  /// Keep multiple key/value pairs for each key, including identical duplicates.
   DuplicateBag
 }
 
 /// The ETS table access level.
 pub type Access {
+  /// Only the owner can read or write table contents.
   Private
+  /// Any local process can read contents; only the owner can write.
   Protected
+  /// Any local process can read or write contents; only the owner can delete the table.
   Public
 }
 
 /// The process that inherits a table when its owner exits.
 pub type Heir(data) {
+  /// Delete the table when its owner exits.
   NoHeir
-  Heir(process: process.Pid, data: data)
+  /// Transfer ownership to a live local process when the owner exits.
+  Heir(
+    /// The process to receive ownership.
+    process: process.Pid,
+    /// The gift delivered with the ownership-transfer message.
+    data: data,
+  )
 }
 
 /// An ETS ownership transfer.
 pub type Transfer(key, value, data) {
-  Transfer(table: Table(key, value), previous_owner: process.Pid, data: data)
+  /// A validated transfer to the receiving process.
+  Transfer(
+    /// The exact table instance now owned by the receiving process.
+    table: Table(key, value),
+    /// The process that owned the table before the transfer.
+    previous_owner: process.Pid,
+    /// The decoded heir data or explicit `give_away` gift.
+    data: data,
+  )
 }
 
 /// Options used to create a table.
@@ -52,33 +74,49 @@ pub opaque type Builder(heir_data) {
 
 /// An error returned while creating a table.
 pub type CreateError {
+  /// Another table already uses the requested registered name.
   TableAlreadyExists
+  /// The name is invalid UTF-8 or exceeds 255 Unicode code points.
   InvalidName
+  /// The configured heir is not a live local process or ETS rejected it.
   InvalidHeir
+  /// ETS rejected the creation options.
   InvalidOptions
 }
 
 /// An error returned while accessing a table.
 pub type TableError {
+  /// The table instance no longer exists.
   TableDoesNotExist
+  /// The caller lacks the access or ownership required by this operation.
   AccessDenied
 }
 
 /// An error returned while changing table ownership.
 pub type OwnershipError {
+  /// The table instance no longer exists.
   OwnershipTableDoesNotExist
+  /// The caller does not own the table.
   NotOwner
+  /// The requested heir is not a live local process or ETS rejected it.
   InvalidOwnershipHeir
+  /// The recipient is not alive, including an exit before the transfer completes.
   RecipientNotAlive
+  /// The recipient belongs to another BEAM node.
   RecipientNotLocal
+  /// The recipient already owns the table.
   RecipientIsOwner
 }
 
 /// An error returned while decoding an `ETS-TRANSFER` message.
 pub type TransferDecodeError {
+  /// The message does not have the native `ETS-TRANSFER` shape.
   InvalidTransferMessage
+  /// The message cannot identify a live table instance owned by the receiver.
   InvalidTable
+  /// The previous-owner field is not a process identifier.
   InvalidPreviousOwner
+  /// The supplied decoder rejected the transfer gift; retains its field errors.
   InvalidHeirData(List(decode.DecodeError))
 }
 

@@ -326,4 +326,6 @@ pub fn reply_json(
 ) -> codec.Frame
 ```
 
-Create a Phoenix `phx_reply` JSON string.
+Create a Phoenix `phx_reply` as a `codec.Frame`.
+
+ Returns `codec.TextFrame` containing the encoded JSON array.
