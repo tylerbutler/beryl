@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Shutdown dispatches accepted teardown broadcasts before it completes.
+
+`beryl.stop` now waits for accepted broadcasts from `Closed` callbacks to leave
+the runtime queue, including when the last socket closes while the router is
+busy. Broadcasts keep their queue order. The existing shutdown timeout remains
+in place, and shutdown does not wait for subscriber acknowledgements.
+'''

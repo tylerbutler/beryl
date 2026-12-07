@@ -10,11 +10,15 @@
 import app_heartbeat_test
 import app_test_helper
 import beryl
+import beryl/app_supervisor
 import beryl/internal
+import beryl/pubsub
+import beryl/runtime
 import beryl/snapshot
 import beryl/socket.{AcceptJoin, Broadcast, Join, Next}
 import beryl/transport
 import beryl/wire
+import beryl/work_queue
 import beryl_heirloom as heirloom
 import gleam/erlang/process
 import gleam/json
@@ -61,6 +65,18 @@ fn with_suspended_subtree(
   factory: process.Pid,
   action: fn(process.Pid, process.Pid) -> value,
 ) -> value
+
+@external(erlang, "beryl_test_process_ffi", "with_suspended")
+fn with_suspended(pid: process.Pid, action: fn() -> value) -> value
+
+@external(erlang, "beryl_runtime_cleanup_test_ffi", "router_queue")
+fn router_queue(router: process.Pid) -> work_queue.Queue(runtime.Message(Nil))
+
+type StopDispatch {
+  TeardownBroadcast(topic: String, event: String, payload: String)
+  StopReply(app_supervisor.StopCompletion)
+  PublicStopReply(Result(Nil, beryl.StopError))
+}
 
 // ── A trivial named sibling worker used to prove parent/sibling survival ────
 
@@ -1638,6 +1654,143 @@ pub fn stop_drains_socket_actors_before_stopping_the_factory_test() -> Nil {
   test_helper.wait_until(fn() { !process.is_alive(factory) }, 2000, 10)
   process.is_alive(factory) |> should.be_false
   beryl.app_socket_factory_pid(sockets) |> should.be_error
+}
+
+/// Regression #759: the last actor's terminal signal must not overtake its
+/// accepted teardown outputs, even when all three wait in the router queue.
+pub fn stop_drains_last_socket_broadcasts_before_completion_test() -> Nil {
+  use <- unitest.tag("serial")
+  list.each([False, True], check_last_socket_broadcast_drain)
+}
+
+fn check_last_socket_broadcast_drain(public_stop: Bool) -> Nil {
+  use <- test_helper.with_isolated_caller(10_000)
+  let gate = new_gate()
+  let entered = process.new_subject()
+  let actor_started = process.new_subject()
+  let transport_closed = process.new_subject()
+  let topic = "room:last-socket-teardown"
+  let assert Ok(instance) =
+    pubsub.start(pubsub.config_with_scope("last_socket_teardown_regression_759"))
+  let subscriber = pubsub.subscriber(instance)
+  pubsub.join(subscriber, topic) |> should.equal(Ok(Nil))
+  let assert Ok(#(sockets, specification)) =
+    beryl.supervised(
+      beryl.config(wire.phoenix_codec()) |> beryl.with_pubsub(instance),
+      init: fn(_info: socket.ConnectInfo(Nil)) {
+        process.send(actor_started, process.self())
+        #(Nil, [])
+      },
+      update: fn(model, input) {
+        case input {
+          Join(_, _, ref) -> Next(model, [AcceptJoin(ref, None)])
+          socket.Closed(closed_topic, reason) -> {
+            process.send(entered, #(closed_topic, reason))
+            wait_for_gate(gate)
+            Next(model, [
+              Broadcast(topic, "first", json.string("one")),
+              Broadcast(topic, "second", json.string("two")),
+              Broadcast(topic, "third", json.string("three")),
+            ])
+          }
+          socket.Message(..) | socket.Binary(..) | socket.Info(..) ->
+            Next(model, [])
+        }
+      },
+    )
+  // Direct Stop bypasses the lifecycle owner's intentional-stop bookkeeping.
+  // Do not restart this fixture when that owner observes subtree shutdown.
+  let assert Ok(root) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(supervision.restart(
+      specification,
+      supervision.Temporary,
+    ))
+    |> static_supervisor.start()
+  let frames =
+    app_test_helper.connect_with_close(sockets, "last", fn() {
+      process.send(transport_closed, Nil)
+    })
+  let assert Ok(socket_actor) = process.receive(actor_started, 1000)
+  let actor_monitor = process.monitor(socket_actor)
+  app_test_helper.join_ok(sockets, frames, "last", topic, "jr-last", "r-last")
+  let router = app_test_helper.runtime_pid(sockets)
+  let router_monitor = process.monitor(router)
+  let factory = socket_factory_pid(sockets)
+  let factory_monitor = process.monitor(factory)
+  let queue = router_queue(router)
+  let reply = process.new_subject()
+  let public_reply = process.new_subject()
+  let selector =
+    process.new_selector()
+    |> pubsub.selecting(subscriber, fn(message) {
+      TeardownBroadcast(
+        message.topic,
+        message.event,
+        json.to_string(message.payload),
+      )
+    })
+    |> process.select_map(reply, StopReply)
+    |> process.select_map(public_reply, PublicStopReply)
+
+  case public_stop {
+    True -> {
+      let _stopper =
+        process.spawn(fn() { process.send(public_reply, beryl.stop(sockets)) })
+      Nil
+    }
+    False ->
+      work_queue.send(queue, runtime.Stop(reply)) |> should.equal(Ok(Nil))
+  }
+  process.receive(entered, 1000)
+  |> should.equal(Ok(#(topic, socket.Shutdown)))
+  with_suspended(router, fn() {
+    let assert Ok(baseline) = work_queue.snapshot(queue)
+    // The already-dequeued Stop may still hold its credit until the next turn.
+    list.contains([0, 1], baseline.items) |> should.be_true
+    release_gate(gate)
+    let assert Ok(process.ProcessDown(monitor, pid, _)) =
+      process.new_selector()
+      |> process.select_specific_monitor(actor_monitor, fn(down) { down })
+      |> process.selector_receive(1000)
+    monitor |> should.equal(actor_monitor)
+    pid |> should.equal(socket_actor)
+    process.demonitor_process(actor_monitor)
+    let assert Ok(queued) = work_queue.snapshot(queue)
+    queued.items |> should.equal(baseline.items + 3)
+    queued.rejected |> should.equal(baseline.rejected)
+    process.selector_receive(selector, 0) |> should.be_error
+  })
+
+  // One selector preserves the router's send order across raw PubSub messages
+  // and the completion subject; separate receives could skip an early reply.
+  list.each(
+    [#("first", "\"one\""), #("second", "\"two\""), #("third", "\"three\"")],
+    fn(expected) {
+      process.selector_receive(selector, 1000)
+      |> should.equal(Ok(TeardownBroadcast(topic, expected.0, expected.1)))
+    },
+  )
+  let expected_completion = case public_stop {
+    True -> PublicStopReply(Ok(Nil))
+    False -> StopReply(app_supervisor.StopCompleted)
+  }
+  process.selector_receive(selector, 1000)
+  |> should.equal(Ok(expected_completion))
+  process.selector_receive(selector, 0) |> should.be_error
+  process.receive(transport_closed, 1000) |> should.equal(Ok(Nil))
+  list.each([router_monitor, factory_monitor], fn(monitor) {
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+    |> should.be_ok
+    process.demonitor_process(monitor)
+  })
+  // Public completion cannot be requested after this direct internal stop:
+  // its runtime is gone. Explicitly clean up the non-restarting fixture root.
+  beryl.stop(sockets) |> should.equal(Error(beryl.NotRunning))
+  pubsub.leave(subscriber, topic) |> should.equal(Ok(Nil))
+  kill_connection(root.pid)
 }
 
 // ── transport close during `Booting` discards init effects (ADR 0005) ──────
