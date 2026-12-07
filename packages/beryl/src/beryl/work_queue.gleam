@@ -7,7 +7,7 @@
 import beryl/overload.{
   type AdmissionError, type Boundary, type Limits, type Occupancy,
 }
-import gleam/erlang/process.{type Name}
+import gleam/erlang/process.{type Name, type Timer}
 import gleam/option
 import gleam/result
 
@@ -45,6 +45,38 @@ pub fn new(
     boundary,
     telemetry,
     wake,
+  )
+}
+
+@external(erlang, "beryl_work_queue_ffi", "new_with_recovery")
+fn new_queue_with_recovery(
+  items: Int,
+  bytes: Int,
+  boundary: Boundary,
+  telemetry: Bool,
+  wake: fn() -> Nil,
+  recover_after: fn() -> Timer,
+) -> Queue(message)
+
+/// Create an owner-scoped queue with active-only recovery.
+/// `recover_after` must schedule a future owner turn and return its timer.
+/// Pin it to the original owner, not a registered name. It can run in a producer.
+/// Each recovery turn must call `recover_active`, then drain eligible work.
+/// Failed publication attempts can leave extra ticks; process every tick.
+pub fn new_with_recovery(
+  limits: Limits,
+  boundary: Boundary,
+  telemetry: Bool,
+  wake: fn() -> Nil,
+  recover_after: fn() -> Timer,
+) -> Queue(message) {
+  new_queue_with_recovery(
+    overload.max_items(limits),
+    overload.max_bytes(limits),
+    boundary,
+    telemetry,
+    wake,
+    recover_after,
   )
 }
 
@@ -184,6 +216,13 @@ pub fn attach_cleanup(
 @external(erlang, "beryl_work_queue_ffi", "recover")
 pub fn recover(queue: Queue(message)) -> Nil
 
+/// Reclaim dead producers and fence every delivered recovery tick.
+/// Rearm before committing only while pending work or foreign retained leases
+/// remain. Running and owner-retained work does not keep recovery active.
+/// Call only from the queue owner, including for extra ticks from failed CAS.
+@external(erlang, "beryl_work_queue_ffi", "recover_active")
+pub fn recover_active(queue: Queue(message)) -> Nil
+
 /// Change an existing reservation's charge before publishing a callback result.
 @external(erlang, "beryl_work_queue_ffi", "resize")
 pub fn resize(
@@ -231,6 +270,18 @@ pub fn take(queue: Queue(message)) -> Result(#(Reservation, message), TakeError)
 @external(erlang, "beryl_work_queue_ffi", "take_matching")
 pub fn take_matching(
   queue: Queue(message),
+  eligible: fn(message) -> Bool,
+) -> Result(#(Reservation, message), Nil)
+
+/// Take eligible work using a stable eligibility key.
+/// For the same key, existing messages must keep the same eligibility. This
+/// avoids inspecting skipped messages again when producers append new work.
+/// Change the key whenever eligibility changes. Normal takes and pending
+/// removals reset the cursor. Target close controls remain for normal `take`.
+@external(erlang, "beryl_work_queue_ffi", "take_matching_for")
+pub fn take_matching_for(
+  queue: Queue(message),
+  key: key,
   eligible: fn(message) -> Bool,
 ) -> Result(#(Reservation, message), Nil)
 

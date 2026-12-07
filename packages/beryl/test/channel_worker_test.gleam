@@ -29,6 +29,16 @@ import rasa/monotonic
 import test_helper
 import unitest
 
+@external(erlang, "beryl_timer_test_ffi", "with_timer_trace")
+fn with_timer_trace(pid: process.Pid, action: fn() -> value) -> value
+
+@external(erlang, "beryl_timer_test_ffi", "next_timer")
+fn next_timer(
+  pid: process.Pid,
+  message: message,
+  timeout: Int,
+) -> Result(#(process.Subject(message), process.Timer, Int), Nil)
+
 type BacklogInfo {
   Add(Int)
   Drain
@@ -37,6 +47,10 @@ type BacklogInfo {
 
 pub type Poke {
   Poke
+}
+
+type QueueRecoveryTick {
+  WorkerRecoveryTick
 }
 
 type Gate
@@ -160,6 +174,43 @@ fn quick(
 fn config() -> beryl.Config {
   beryl.config(wire.phoenix_codec())
   |> beryl.with_heartbeat(timeout_milliseconds: 60_000)
+}
+
+pub fn idle_router_socket_and_worker_stop_recovery_timers_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(8000)
+  let reports = process.new_subject()
+  let senders = process.new_subject()
+  let channels = helper.start(config(), [quick("room:*", reports, senders)])
+  let frames = helper.connect(channels, "idle")
+  helper.join(channels, "idle", "room:idle", "j", "join")
+  let _reply = helper.recv(frames)
+  let worker = ran_pid(reports, "join")
+  let assert Ok(_) = process.receive(senders, 1000)
+  let assert Ok(router) = transport.runtime_pid(channels)
+  let actor = socket_actor(router, "idle")
+
+  // Cross trailing admission timers before observing the socket and worker.
+  with_timer_trace(router, fn() {
+    next_timer(router, runtime.WorkRecoveryTick, 400)
+    |> should.equal(Error(Nil))
+  })
+  with_timer_trace(actor, fn() {
+    next_timer(actor, runtime.WorkRecoveryTick, 350)
+    |> should.equal(Error(Nil))
+  })
+  with_timer_trace(worker, fn() {
+    next_timer(worker, WorkerRecoveryTick, 350)
+    |> should.equal(Error(Nil))
+  })
+
+  helper.push(channels, "idle", "room:idle", "echo", "echo")
+  ran_pid(reports, "on_message") |> should.equal(worker)
+  helper.recv(frames) |> string.contains("\"pong\"") |> should.be_true()
+  helper.recv(frames) |> string.contains("\"echo\"") |> should.be_true()
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  terminated(reports, "room:idle", "shutdown")
+  helper.recv(frames) |> string.contains("\"phx_close\"") |> should.be_true()
 }
 
 fn next_report(reports: process.Subject(Report)) -> Report {
