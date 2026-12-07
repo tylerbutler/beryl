@@ -9,6 +9,7 @@ internal_modules = [
   "beryl/app_supervisor",
   "beryl/atomic_token",
   "beryl/connection_limit",
+  "beryl/endpoint",
   "beryl/internal",
   "beryl/log",
   "beryl/outbound_budget",
