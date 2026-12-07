@@ -6188,10 +6188,10 @@ fn finish_presence_operation(
     | TrackOperation(topic_name, key, replaced, _), Ok(presence.Untracked)
     -> failed_track(state, socket_id, topic_name, key, replaced)
     TrackOperation(topic_name, key, replaced, previous_ref),
-      Ok(presence.TrackFailed)
+      Ok(presence.TrackFailed(_))
     -> {
       state.logger
-      |> log.error("PresenceTrack rejected: invalid CRDT state", [
+      |> log.error("PresenceTrack rejected", [
         #("socket_id", socket_id),
         #("topic", topic_name),
         #("key", key),
@@ -6211,7 +6211,7 @@ fn finish_presence_operation(
     }
     UntrackOperation(topic_name, leaves, _), Ok(presence.Untracked)
     | UntrackOperation(topic_name, leaves, _), Ok(presence.Tracked(..))
-    | UntrackOperation(topic_name, leaves, _), Ok(presence.TrackFailed)
+    | UntrackOperation(topic_name, leaves, _), Ok(presence.TrackFailed(_))
     -> {
       broadcast_presence_diff(state, topic_name, [], leaves)
     }
@@ -6419,18 +6419,21 @@ fn handle_presence_acknowledgement(
 /// supersede only runtime-owned refs, while public synchronous refs remain
 /// independently addressable, so compensation cannot delete a newer public
 /// track even when session, topic, and key are identical.
+///
+/// A rejected replacement retains its old entry. After timeout its leave has
+/// already been broadcast, so the retained reference needs the same cleanup.
 fn compensate_stale_acknowledgement(
   state: State(model, message),
   acknowledgement: presence.MutationAck,
 ) -> State(model, message) {
   case acknowledgement.outcome {
     presence.Untracked -> state
-    presence.TrackFailed ->
+    presence.TrackFailed(None) ->
       clear_unacknowledged_track(state, acknowledgement.tag)
     // The acknowledgement this socket was still owed has now arrived, so
     // shutdown no longer has to sweep its session — whether or not a
     // presence actor is still around to act on the ref it carries.
-    presence.Tracked(ref, _meta) ->
+    presence.TrackFailed(Some(ref)) | presence.Tracked(ref, _) ->
       untrack_stale_ref(
         clear_unacknowledged_track(state, acknowledgement.tag),
         acknowledgement.tag,

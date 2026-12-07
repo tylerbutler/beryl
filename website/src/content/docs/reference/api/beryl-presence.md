@@ -276,6 +276,7 @@ A presence entry returned from queries and diff accessors.
 pub type PresenceTrackError {
   TrackRequestFailed(overload.CallError)
   TrackInvalidCrdtState
+  TrackInvalidMetadata
 }
 ```
 
@@ -299,6 +300,14 @@ TrackInvalidCrdtState
 
 The CRDT did not expose its local clock after joining. Nothing changed.
 
+##### `TrackInvalidMetadata`
+
+```gleam
+TrackInvalidMetadata
+```
+
+Metadata is invalid JSON or an object field exceeds 64 nested containers. Nothing changed.
+
 <div class="api-entry-anchor" id="api-type-presenceupdateerror" aria-hidden="true"></div>
 
 ### `PresenceUpdateError`
@@ -308,6 +317,7 @@ pub type PresenceUpdateError {
   UnknownReference(reference: String)
   RequestFailed(overload.CallError)
   UpdateInvalidCrdtState
+  UpdateInvalidMetadata
 }
 ```
 
@@ -338,6 +348,14 @@ UpdateInvalidCrdtState
 ```
 
 The CRDT did not expose its local clock after joining. The old reference remains valid.
+
+##### `UpdateInvalidMetadata`
+
+```gleam
+UpdateInvalidMetadata
+```
+
+Metadata is invalid JSON or an object field exceeds 64 nested containers. The old reference remains valid.
 
 ## Functions
 
@@ -559,6 +577,8 @@ Track a presence in a topic.
 
  `TrackInvalidCrdtState` means the CRDT local-clock lookup failed; no entry,
  diff, or read-model change was made.
+ `TrackInvalidMetadata` means an object field exceeds 64 nested containers.
+ The mutation is rejected before publishing any entry or diff.
 
 <div class="api-entry-anchor" id="api-function-untrack" aria-hidden="true"></div>
 
@@ -629,6 +649,8 @@ Replace the metadata of a presence created by `track`.
  A timeout cancels pending work, but a running mutation may still complete.
  `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
  entry and reference remain unchanged, and no diff is emitted.
+ `UpdateInvalidMetadata` means an object field exceeds 64 nested containers.
+ The old entry and reference remain unchanged, and no diff is emitted.
 
 <div class="api-entry-anchor" id="api-function-with_broadcast_interval" aria-hidden="true"></div>
 
