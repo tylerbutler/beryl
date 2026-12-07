@@ -62,13 +62,11 @@ import beryl/overload
 import beryl/pubsub.{type Pubsub}
 import beryl/pubsub_native
 import beryl/telemetry
-import beryl/wire
 import beryl/work_queue
 import gleam/bit_array
 import gleam/bool
 import gleam/crypto
 import gleam/dict.{type Dict}
-import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/erlang/reference.{type Reference}
 import gleam/int
@@ -363,42 +361,93 @@ fn unique_strings(
   }
 }
 
-type VisibleEntry =
-  #(String, String, String, json.Json)
+type Projection =
+  Dict(String, Dict(PresenceEntry, Int))
 
-fn visible_counts(crdt: State) -> Dict(VisibleEntry, Int) {
+fn project_visible(crdt: State) -> Projection {
   state.online_list(crdt)
-  |> list.fold(dict.new(), fn(counts, entry) {
-    let count = dict.get(counts, entry) |> result.unwrap(0)
-    dict.insert(counts, entry, count + 1)
+  |> list.fold(dict.new(), fn(projection, entry) {
+    let #(session_id, topic, key, metadata) = entry
+    change_projected_entry(
+      projection,
+      topic,
+      PresenceEntry(session_id, key, metadata),
+      1,
+    )
+  })
+}
+
+fn change_projected_entry(
+  projection: Projection,
+  topic: String,
+  entry: PresenceEntry,
+  amount: Int,
+) -> Projection {
+  let entries = dict.get(projection, topic) |> result.unwrap(dict.new())
+  let count = dict.get(entries, entry) |> result.unwrap(0)
+  let entries = case count + amount {
+    0 -> dict.delete(entries, entry)
+    remaining -> dict.insert(entries, entry, remaining)
+  }
+  case dict.is_empty(entries) {
+    True -> dict.delete(projection, topic)
+    False -> dict.insert(projection, topic, entries)
+  }
+}
+
+fn apply_projected_entries(
+  projection: Projection,
+  changes: Dict(String, List(PresenceEntry)),
+  amount: Int,
+) -> Projection {
+  dict.fold(changes, projection, fn(projection, topic, entries) {
+    list.fold(entries, projection, fn(projection, entry) {
+      change_projected_entry(projection, topic, entry, amount)
+    })
+  })
+}
+
+fn apply_projection(projection: Projection, diff: Diff) -> Projection {
+  projection
+  |> apply_projected_entries(diff.leaves, -1)
+  |> apply_projected_entries(diff.joins, 1)
+}
+
+fn projected_entries(
+  projection: Projection,
+  topic: String,
+) -> List(PresenceEntry) {
+  dict.get(projection, topic)
+  |> result.unwrap(dict.new())
+  |> dict.fold([], fn(entries, entry, count) {
+    list.append(list.repeat(entry, count), entries)
   })
 }
 
 fn added_entries(
-  after: Dict(VisibleEntry, Int),
-  before: Dict(VisibleEntry, Int),
+  after: Projection,
+  before: Projection,
 ) -> Dict(String, List(PresenceEntry)) {
-  dict.fold(after, dict.new(), fn(grouped, entry, count) {
-    let added = count - { dict.get(before, entry) |> result.unwrap(0) }
-    use <- bool.guard(when: added <= 0, return: grouped)
-    let #(session_id, topic, key, metadata) = entry
-    let existing = dict.get(grouped, topic) |> result.unwrap([])
-    dict.insert(
-      grouped,
-      topic,
-      list.append(
-        list.repeat(PresenceEntry(session_id, key, metadata), added),
-        existing,
-      ),
-    )
+  dict.fold(after, dict.new(), fn(grouped, topic, entries) {
+    let previous = dict.get(before, topic) |> result.unwrap(dict.new())
+    let added =
+      dict.fold(entries, [], fn(added, entry, count) {
+        let increase = count - { dict.get(previous, entry) |> result.unwrap(0) }
+        case increase > 0 {
+          True -> list.append(list.repeat(entry, increase), added)
+          False -> added
+        }
+      })
+    case added {
+      [] -> grouped
+      _ -> dict.insert(grouped, topic, added)
+    }
   })
 }
 
 /// The CRDT's merge diff includes hidden entries. Compare final visible
 /// multisets instead, preserving duplicate non-object metas without phx_ref.
-fn visible_diff(before: State, after: State) -> Diff {
-  let before = visible_counts(before)
-  let after = visible_counts(after)
+fn visible_diff(before: Projection, after: Projection) -> Diff {
   Diff(
     joins: added_entries(after, before),
     leaves: added_entries(before, after),
@@ -654,36 +703,31 @@ fn ffi_get_topic(name: process.Name(Message), topic: String) -> TopicLookup
 @external(erlang, "beryl_presence_read_ffi", "get_count")
 fn ffi_get_count(name: process.Name(Message), topic: String) -> CountLookup
 
-/// Materialize a topic's current entries (and their count) from `crdt` into
+/// Materialize a topic's current entries (and their count) from its projection into
 /// the read model, or remove its snapshot entirely once it has no entries
 /// left, so a missing topic is only ever "no snapshot recorded", never a
 /// stale empty leftover.
 fn publish_topic(
   table: ReadTable,
-  crdt: State,
+  projection: Projection,
   topic: String,
 ) -> Result(Nil, ReadTableWriteError) {
-  let entries =
-    state.get_by_topic(crdt, topic)
-    |> list.map(fn(entry) {
-      let #(session_id, key, metadata) = entry
-      PresenceEntry(session_id: session_id, key: key, metadata: metadata)
-    })
+  let entries = projected_entries(projection, topic)
   case entries {
     [] -> ffi_delete_topic(table, topic)
     _ -> ffi_put_topic(table, topic, list.length(entries), entries)
   }
 }
 
-/// Republish every topic named in `topics` from `crdt`. Used after
+/// Republish every topic named in `topics` from the projection. Used after
 /// operations (remote merges, replica pruning) that can touch several
 /// topics at once.
 fn publish_topics(
   table: ReadTable,
-  crdt: State,
+  projection: Projection,
   topics: List(String),
 ) -> Result(Nil, ReadTableWriteError) {
-  list.try_each(topics, fn(topic) { publish_topic(table, crdt, topic) })
+  list.try_each(topics, fn(topic) { publish_topic(table, projection, topic) })
 }
 
 fn publication_result(
@@ -796,6 +840,8 @@ type ActorState {
     observer_topics: Dict(String, Set(Reference)),
     observer_monitors: Dict(process.Monitor, Reference),
     timer_subject: Subject(Message),
+    /// Visible multisets, indexed by topic. Local mutations touch only their topics.
+    projection: Projection,
   )
 }
 
@@ -1068,6 +1114,7 @@ fn build_presence(
         observers: dict.new(),
         observer_topics: dict.new(),
         observer_monitors: dict.new(),
+        projection: dict.new(),
       )
 
     case config.pubsub {
@@ -1465,29 +1512,25 @@ fn meta_with_phx_ref(
   metadata: json.Json,
   reference: String,
 ) -> Result(json.Json, Nil) {
-  case
-    json.parse(
-      from: json.to_string(metadata),
-      using: decode.dict(decode.string, decode.dynamic),
-    )
-  {
-    Error(json.UnableToDecode(_)) -> Ok(metadata)
-    Error(_) -> Error(Nil)
-    Ok(fields) ->
-      fields
-      |> dict.delete("phx_ref")
-      |> dict.to_list
-      |> list.try_map(fn(field) {
-        wire.dynamic_to_json(field.1)
-        |> result.map(fn(value) { #(field.0, value) })
-      })
-      |> result.map(fn(converted) {
-        converted
-        |> list.append([#("phx_ref", json.string(reference))])
-        |> json.object
-      })
+  use normalized <- result.try(normalize_metadata(
+    json.to_string(metadata),
+    reference,
+  ))
+  case normalized {
+    None -> Ok(metadata)
+    Some(object) -> Ok(object)
   }
 }
+
+// Json is encoded iodata on BEAM, not a decoded map. Parsing and canonical
+// re-encoding are necessary; the native helper avoids rebuilding a Gleam Dict
+// and dynamically decoding every field again. None preserves the exact original
+// non-object Json, without imposing the object-field depth limit on it.
+@external(erlang, "beryl_presence_metadata_ffi", "normalize")
+fn normalize_metadata(
+  encoded: String,
+  reference: String,
+) -> Result(Option(json.Json), Nil)
 
 /// Track a presence in a topic.
 ///
@@ -2191,8 +2234,7 @@ fn log_tracked(
 // reply/acknowledge.
 //
 // Ref selection visits only the indexed owner, session, or logical key's
-// members. This does not bound the complete mutation: CRDT operations and
-// `publish_topic` retain their dependency-owned costs.
+// members. Read-model publication visits only the affected topic projection.
 
 /// The result of removing a batch of references from the CRDT.
 type RemovedRefs {
@@ -2210,45 +2252,52 @@ type RemovedRefs {
 fn remove_tag(crdt: State, tag: state.Tag) -> #(State, Bool)
 
 fn remove_refs(actor_state: ActorState, removing: List(String)) -> RemovedRefs {
-  list.fold(
-    removing,
-    RemovedRefs(actor_state: actor_state, leaves: dict.new(), topics: []),
-    fn(removed_refs, reference) {
-      case dict.get(removed_refs.actor_state.references, reference) {
-        Error(Nil) -> removed_refs
-        Ok(TrackedPresence(topic, key, session_id, metadata, tag, _) as tracked) -> {
-          let #(crdt, removed) = remove_tag(removed_refs.actor_state.crdt, tag)
-          let existing =
-            dict.get(removed_refs.leaves, topic)
-            |> result.unwrap([])
-          RemovedRefs(
-            actor_state: ActorState(
-              ..delete_ref(removed_refs.actor_state, reference, tracked),
-              crdt: crdt,
-            ),
-            leaves: case removed {
-              False -> removed_refs.leaves
-              True ->
-                dict.insert(
-                  removed_refs.leaves,
-                  topic,
-                  list.append(existing, [
+  let removed =
+    list.fold(
+      removing,
+      RemovedRefs(actor_state: actor_state, leaves: dict.new(), topics: []),
+      fn(removed_refs, reference) {
+        case dict.get(removed_refs.actor_state.references, reference) {
+          Error(Nil) -> removed_refs
+          Ok(
+            TrackedPresence(topic, key, session_id, metadata, tag, _) as tracked,
+          ) -> {
+            let #(crdt, removed) =
+              remove_tag(removed_refs.actor_state.crdt, tag)
+            let existing =
+              dict.get(removed_refs.leaves, topic)
+              |> result.unwrap([])
+            RemovedRefs(
+              actor_state: ActorState(
+                ..delete_ref(removed_refs.actor_state, reference, tracked),
+                crdt: crdt,
+              ),
+              leaves: case removed {
+                False -> removed_refs.leaves
+                True ->
+                  dict.insert(removed_refs.leaves, topic, [
                     PresenceEntry(
                       session_id: session_id,
                       key: key,
                       metadata: metadata,
                     ),
-                  ]),
-                )
-            },
-            topics: case removed {
-              True -> [topic, ..removed_refs.topics]
-              False -> removed_refs.topics
-            },
-          )
+                    ..existing
+                  ])
+              },
+              topics: case removed {
+                True -> [topic, ..removed_refs.topics]
+                False -> removed_refs.topics
+              },
+            )
+          }
         }
-      }
-    },
+      },
+    )
+  RemovedRefs(
+    ..removed,
+    leaves: dict.map_values(removed.leaves, fn(_topic, entries) {
+      list.reverse(entries)
+    }),
   )
 }
 
@@ -2455,9 +2504,10 @@ fn do_track(
       scope: Cluster,
     )
   maybe_invoke_on_diff(actor_state.config, change)
+  let projection = apply_projection(actor_state.projection, change)
   let new_state =
     insert_ref(
-      ActorState(..removed.actor_state, crdt: new_crdt),
+      ActorState(..removed.actor_state, crdt: new_crdt, projection: projection),
       reference,
       TrackedPresence(
         topic: topic,
@@ -2471,7 +2521,7 @@ fn do_track(
   use _ <- result.try(
     publish_topics(
       actor_state.read_table,
-      new_crdt,
+      projection,
       unique_strings([topic, ..removed.topics], set.new(), []),
     )
     |> publication_result
@@ -2490,6 +2540,11 @@ fn do_untrack_refs(
   let removed = remove_refs(actor_state, references)
   use <- bool.guard(when: removed.topics == [], return: Ok(removed.actor_state))
   let change = Diff(joins: dict.new(), leaves: removed.leaves, scope: Cluster)
+  let new_state =
+    ActorState(
+      ..removed.actor_state,
+      projection: apply_projection(actor_state.projection, change),
+    )
   maybe_invoke_on_diff(actor_state.config, change)
   internal.logger("beryl.presence")
   |> log.debug("Presence untracked", [
@@ -2499,12 +2554,12 @@ fn do_untrack_refs(
   use _ <- result.try(
     publish_topics(
       actor_state.read_table,
-      removed.actor_state.crdt,
+      new_state.projection,
       unique_strings(removed.topics, set.new(), []),
     )
     |> publication_result,
   )
-  Ok(notify_observers(removed.actor_state, change))
+  Ok(notify_observers(new_state, change))
 }
 
 fn do_untrack_all(
@@ -2813,11 +2868,7 @@ fn register_observer(
   let monitor = process.monitor(worker)
   let observer =
     Observer(topic, events, failures, failure, monitor, 0, True, [], 0)
-  let entries =
-    state.get_by_topic(actor_state.crdt, topic)
-    |> list.map(fn(entry) {
-      PresenceEntry(session_id: entry.0, key: entry.1, metadata: entry.2)
-    })
+  let entries = projected_entries(actor_state.projection, topic)
   process.send(events, Delivery(0, Snapshot(entries)))
   let ids =
     dict.get(actor_state.observer_topics, topic)
@@ -2861,13 +2912,20 @@ fn commit_replication(
   actor_state: ActorState,
   crdt: State,
 ) -> Result(ActorState, ReadTableWriteError) {
-  let diff = visible_diff(actor_state.crdt, crdt)
+  use <- bool.guard(when: actor_state.crdt == crdt, return: Ok(actor_state))
+  // Merge diffs include hidden entries and omit authoritative restoration.
+  // Rebuild only after a real state change, then compare visible multisets.
+  let projection = project_visible(crdt)
+  let diff = visible_diff(actor_state.projection, projection)
   use _ <- result.try(
-    publish_topics(actor_state.read_table, crdt, diff_topics(diff))
+    publish_topics(actor_state.read_table, projection, diff_topics(diff))
     |> publication_result,
   )
   maybe_invoke_on_diff(actor_state.config, diff)
-  Ok(ActorState(..actor_state, crdt: crdt) |> notify_observers(diff))
+  Ok(
+    ActorState(..actor_state, crdt: crdt, projection: projection)
+    |> notify_observers(diff),
+  )
 }
 
 fn observer_credit(

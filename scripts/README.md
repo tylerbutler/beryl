@@ -87,3 +87,18 @@ From the repository root:
 
 `just deps-gleam` is dependency setup, not an offline test; it can download
 packages and also prepares website snippets. [justfile:deps-gleam]
+
+## Presence scaling measurements
+
+After a development build of `packages/beryl`, run
+`ERL_FLAGS='+S 4:4' escript scripts/presence-scaling.escript` from the repository
+root. An optional argument selects another existing `build/dev/erlang` directory.
+The script does not build or download dependencies.
+
+The bounded fixtures measure hot-topic mutations with unrelated topics, batch
+removal, object metadata normalization, and identical replication rounds. Each
+row reports one sample of elapsed time, process reductions, and calls to the
+dependency's visible-query functions. Setup and consistency assertions are
+excluded. Compare the same script and runtime against both revisions; these
+samples are not latency guarantees. No-op replication still includes full-state
+merge and owner-snapshot work.
