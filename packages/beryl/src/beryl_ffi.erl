@@ -2,7 +2,6 @@
 -export([logging_debug_enabled/0,
          stop_supervisor/1, rescue/1,
          actor_call/3, with_reply_subject/1,
-         connection_limit_send/2,
          pin_subject/1, consume_work_available/1]).
 
 logging_debug_enabled() ->
@@ -160,14 +159,6 @@ actor_call(Subject, Timeout, Request) ->
                 erlang:unalias(Alias),
                 receive {Tag, _} -> ok after 0 -> ok end
             end
-    end.
-
-connection_limit_send(Subject, Message) ->
-    case connection_limit_subject_owner(Subject) of
-        undefined -> false;
-        Owner ->
-            Owner ! connection_limit_subject_message(Subject, Message),
-            true
     end.
 
 connection_limit_subject_owner({subject, Owner, _Tag})

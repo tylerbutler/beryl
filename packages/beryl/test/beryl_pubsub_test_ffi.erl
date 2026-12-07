@@ -41,8 +41,6 @@ rejected_subject(Subject) ->
     {error, call_unavailable} = beryl_ffi:actor_call(Subject, 1000,
         fun(_) -> error(rejected_request_constructed) end),
     Before = subject_caller_state(),
-    false = beryl_ffi:connection_limit_send(Subject, unexpected_message),
-    Before = subject_caller_state(),
     nil.
 
 subject_caller_state() ->
@@ -70,12 +68,6 @@ accepted_subject(Subject) ->
     {ok, nil} = beryl_ffi:actor_call(Subject, 1000,
         fun(Reply) -> {call, Reply} end),
     Before = subject_caller_state(),
-    Ref = make_ref(),
-    true = beryl_ffi:connection_limit_send(Subject, {send, self(), Ref}),
-    receive {Ref, sent} -> ok
-    after 1000 -> error(subject_send_not_delivered)
-    end,
-    Before = subject_caller_state(),
     nil.
 
 subject_owner_loop(DirectTag, Name) ->
@@ -83,9 +75,6 @@ subject_owner_loop(DirectTag, Name) ->
         {Tag, {call, {subject, Alias, ReplyTag}}}
                 when Tag =:= DirectTag; Tag =:= Name ->
             Alias ! {ReplyTag, nil},
-            subject_owner_loop(DirectTag, Name);
-        {Tag, {send, Caller, Ref}} when Tag =:= DirectTag; Tag =:= Name ->
-            Caller ! {Ref, sent},
             subject_owner_loop(DirectTag, Name)
     end.
 
