@@ -117,8 +117,26 @@ fn call_operation(
   |> result.flatten
 }
 
-@external(erlang, "beryl_ffi", "connection_limit_send")
-fn send(subject: process.Subject(Message), message: Message) -> Bool
+fn send(registry: Registry, message: Message) -> Bool {
+  let subject = registry.subject
+  case process.subject_owner(subject) {
+    Ok(owner) ->
+      case
+        owner == registry.owner
+        && pubsub_native.is_local_pid(owner)
+        && process.is_alive(owner)
+      {
+        True -> {
+          // The subject is bound to the captured PID, not a registered name.
+          // Success means send acceptance, not delivery if the owner exits.
+          process.send(subject, message)
+          True
+        }
+        False -> False
+      }
+    Error(Nil) -> False
+  }
+}
 
 /// Start a membership actor for one `pg` scope.
 pub fn start(
@@ -231,7 +249,7 @@ pub fn set_membership(
   case update_intent(intent, topic, joined) {
     False -> Ok(Nil)
     True ->
-      case send(registry.subject, SyncOwner(process.self(), intent)) {
+      case send(registry, SyncOwner(process.self(), intent)) {
         True -> Ok(Nil)
         False -> Error(Nil)
       }

@@ -277,6 +277,77 @@ pub fn pubsub_empty_sync_releases_owner_test() -> Nil {
   pubsub_native.try_local_members(scope, "room:empty") |> should.equal(Ok([]))
 }
 
+pub fn membership_notification_accepts_before_reconciliation_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_membership_notification_acceptance")
+  use <- with_unmanaged_scope(scope)
+  process.link(scope_pid(scope))
+  use registry <- with_membership_registry(scope)
+  pubsub_membership.ready(registry) |> should.be_ok
+  let intent = pubsub_membership.new_intent()
+  let owner = pubsub_membership.pid(registry)
+  test_helper.suspend_process(owner)
+  pubsub_membership.set_membership(registry, intent, "room:accepted", True)
+  |> should.equal(Ok(Nil))
+  pubsub_native.try_local_members(scope, "room:accepted")
+  |> should.equal(Ok([]))
+  pubsub_membership.set_membership(registry, intent, "room:discarded", True)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.set_membership(registry, intent, "room:discarded", False)
+  |> should.equal(Ok(Nil))
+  test_helper.resume_process(owner)
+  pubsub_membership.ready(registry) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:accepted")
+  |> should.equal(Ok([process.self()]))
+  pubsub_native.try_local_members(scope, "room:discarded")
+  |> should.equal(Ok([]))
+  pubsub_membership.set_membership(registry, intent, "room:accepted", False)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.ready(registry) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:accepted")
+  |> should.equal(Ok([]))
+}
+
+pub fn membership_notification_rejects_dead_and_stale_registry_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let scope = atom.create("test_membership_notification_stale")
+  use <- with_unmanaged_scope(scope)
+  process.link(scope_pid(scope))
+  let old = pubsub_membership.start(scope) |> should.be_ok
+  pubsub_membership.ready(old.data) |> should.be_ok
+  let monitor = process.monitor(old.pid)
+  process.unlink(old.pid)
+  process.kill(old.pid)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down })
+  |> process.selector_receive(1000)
+  |> should.be_ok
+  let intent = pubsub_membership.new_intent()
+  let messages = test_helper.mailbox_length(process.self())
+  let monitors = test_helper.monitor_count(process.self())
+  pubsub_membership.set_membership(old.data, intent, "room:stale", True)
+  |> should.equal(Error(Nil))
+  use replacement <- with_membership_registry(scope)
+  { pubsub_membership.pid(replacement) == old.pid } |> should.be_false
+  pubsub_membership.ready(replacement) |> should.be_ok
+  pubsub_membership.set_membership(old.data, intent, "room:stale", True)
+  |> should.equal(Error(Nil))
+  pubsub_membership.set_membership(replacement, intent, "room:fresh", True)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.ready(replacement) |> should.be_ok
+  pubsub_native.try_local_members(scope, "room:stale")
+  |> should.equal(Ok([]))
+  pubsub_native.try_local_members(scope, "room:fresh")
+  |> should.equal(Ok([process.self()]))
+  pubsub_membership.set_membership(replacement, intent, "room:fresh", False)
+  |> should.equal(Ok(Nil))
+  pubsub_membership.ready(replacement) |> should.be_ok
+  test_helper.mailbox_length(process.self()) |> should.equal(messages)
+  test_helper.monitor_count(process.self()) |> should.equal(monitors)
+}
+
 pub fn pubsub_empty_sync_survives_scope_recovery_test() -> Nil {
   use <- unitest.tag("serial")
   use <- test_helper.with_isolated_caller(10_000)
