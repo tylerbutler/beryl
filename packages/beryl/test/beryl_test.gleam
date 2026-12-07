@@ -217,6 +217,25 @@ pub fn segment_wildcard_matches_same_shape_topics_test() -> Nil {
   |> should.be_false
 }
 
+pub fn segment_wildcard_preserves_utf_and_empty_segment_matching_test() -> Nil {
+  let pattern = topic.SegmentWildcard(["\u{623f}", "*", "ops"])
+  [
+    #("\u{623f}:\u{1f600}:ops", True),
+    #("\u{623f}::ops", True),
+    #("\u{623f}:ops", False),
+    #("\u{623f}:a:ops:extra", False),
+    #("other:a:ops", False),
+    #("\u{623f}:a:view", False),
+  ]
+  |> list.each(fn(input) {
+    topic.matches(pattern, input.0) |> should.equal(input.1)
+  })
+  topic.matches(topic.SegmentWildcard([]), "") |> should.be_false()
+  topic.matches(topic.SegmentWildcard(["*"]), "") |> should.be_true()
+  topic.extract_wildcards(pattern, "\u{623f}:\u{1f600}:ops")
+  |> should.equal(Ok(["\u{1f600}"]))
+}
+
 pub fn tenant_trailing_wildcard_matches_documents_test() -> Nil {
   let pattern = topic.parse_pattern("document:tenant-a:*")
 

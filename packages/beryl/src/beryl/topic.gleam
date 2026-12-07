@@ -101,14 +101,13 @@ fn segment_parts_match(
   pattern_parts: List(String),
   topic_parts: List(String),
 ) -> Bool {
-  list.length(pattern_parts) == list.length(topic_parts)
-  && list.zip(pattern_parts, topic_parts)
-  |> list.all(fn(pair) {
-    case pair {
-      #("*", _) -> True
-      #(pattern_part, topic_part) -> pattern_part == topic_part
-    }
-  })
+  case pattern_parts, topic_parts {
+    [], [] -> True
+    [pattern_part, ..pattern_rest], [topic_part, ..topic_rest]
+      if pattern_part == "*" || pattern_part == topic_part
+    -> segment_parts_match(pattern_rest, topic_rest)
+    _, _ -> False
+  }
 }
 
 /// Errors from extracting wildcard values from a topic pattern.
