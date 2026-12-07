@@ -56,6 +56,7 @@
 //// let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
 //// ```
 
+import beryl/endpoint
 import beryl/internal
 import beryl/log
 import beryl/overload
@@ -243,11 +244,6 @@ type Observer {
   )
 }
 
-@external(erlang, "beryl_ffi", "pin_subject")
-fn pin_subject(
-  subject: Subject(message),
-) -> Result(#(Subject(message), process.Pid), Nil)
-
 /// Register and capture a snapshot in one actor turn. Only the caller monitors
 /// the source; the presence actor separately monitors the receiving worker.
 @internal
@@ -263,7 +259,7 @@ pub fn subscribe(
     when: !pubsub_native.is_local_pid(presence.origin),
     return: internal.result_error(Nil),
   )
-  use #(subject, owner) <- result.try(pin_subject(presence.subject))
+  use #(subject, owner) <- result.try(endpoint.capture(presence.subject))
   let id = reference.new()
   let subscription = Subscription(id, subject, process.monitor(owner))
   process.send(
@@ -758,7 +754,7 @@ type ActorState {
     crdt: State,
     config: Config,
     pubsub: Option(Pubsub(SyncPayload)),
-    /// The actor's named subject, used by queue wakeups and owner monitors.
+    /// The actor's PID subject, used by queue wakeups and owner monitors.
     self_subject: Option(Subject(Message)),
     sync: Option(SyncState),
     /// Maps each server-generated tracking reference to the presence it created, so
@@ -1011,20 +1007,14 @@ fn build_presence(
   // incarnation freshness; the identity itself does not order actor starts.
   let crdt = state.new_incarnation(config.replica)
 
-  actor.new_with_initialiser(5000, fn(subject) {
-    use #(timer_subject, _) <- result.try(
-      pin_subject(subject)
-      |> result.map_error(fn(error) {
-        case error {
-          Nil -> "Presence timer owner unavailable"
-        }
-      }),
-    )
+  actor.new_with_initialiser(5000, fn(named_subject) {
     // Created here, in the actor process itself, so the read model's
     // lifetime is tied to the actor: it is destroyed automatically if this
     // process stops or crashes, matching the "actor unavailable" failure
     // mode readers already get from a dead actor.
     let read_table = ffi_new_read_table(read_name)
+    let subject = endpoint.publish(read_name)
+    let timer_subject = subject
     let inbox =
       work_queue.new(
         config.queue_limits,
@@ -1088,6 +1078,7 @@ fn build_presence(
         // Build selector: handle actor subject messages + PubSub sync messages
         let selector =
           process.new_selector()
+          |> process.select(named_subject)
           |> process.select(subject)
           |> process.select_map(reply, RemoteSnapshot)
           |> process.select_monitors(RemoteReplicaDown)
@@ -1105,6 +1096,7 @@ fn build_presence(
         actor.initialised(initial)
         |> actor.selecting(
           process.new_selector()
+          |> process.select(named_subject)
           |> process.select(subject)
           |> process.select_monitors(RemoteReplicaDown),
         )

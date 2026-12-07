@@ -32,6 +32,7 @@
 //// State also ends with the enclosing beryl supervisor or node.
 //// An established checkpoint without its marker fails worker initialisation.
 
+import beryl/endpoint
 import beryl/log
 import beryl/overload
 import beryl/rate_limit
@@ -538,7 +539,8 @@ fn handle_checkpoint_message(
 pub fn start_checkpoint_manager(
   name: process.Name(CheckpointMessage),
 ) -> Result(actor.Started(Subject(CheckpointMessage)), actor.StartError) {
-  actor.new_with_initialiser(1000, fn(subject) {
+  actor.new_with_initialiser(1000, fn(named_subject) {
+    let subject = endpoint.publish(name)
     let specification =
       heirloom.new("beryl_connection_limit_state", heirloom.Set)
       |> heirloom.with_access(heirloom.Private)
@@ -573,6 +575,7 @@ pub fn start_checkpoint_manager(
     )
     let selector =
       process.new_selector()
+      |> process.select(named_subject)
       |> process.select(subject)
       |> process.select_monitors(CheckpointClaimantDown)
       |> heirloom.select_transfers(decode.bool, CheckpointTransferred)
@@ -603,7 +606,8 @@ fn receive_checkpoint(
 ) {
   let started_ms = monotonic.time(monotonic.Millisecond)
   use #(manager, owner) <- result.try(
-    pin_subject(manager) |> result.replace_error(CheckpointManagerUnavailable),
+    endpoint.capture(manager)
+    |> result.replace_error(CheckpointManagerUnavailable),
   )
   use cancellations <- result.try(receive_cancellations(manager, owner))
   let monitor = process.monitor(owner)
@@ -1136,15 +1140,9 @@ fn build(
     0 -> connection_rate
     burst -> burst
   }
-  actor.new_with_initialiser(1000, fn(subject) {
-    use #(timer_subject, _) <- result.try(
-      pin_subject(subject)
-      |> result.map_error(fn(error) {
-        case error {
-          Nil -> "Connection limiter timer owner unavailable"
-        }
-      }),
-    )
+  actor.new_with_initialiser(1000, fn(named_subject) {
+    let subject = endpoint.publish(name)
+    let timer_subject = subject
     let inbox =
       work_queue.new(queue_limits, overload.ConnectionQueue, False, fn() {
         process.send(subject, Drain(subject))
@@ -1192,6 +1190,7 @@ fn build(
     schedule_queue_recovery(timer_subject)
     let selector =
       process.new_selector()
+      |> process.select(named_subject)
       |> process.select(subject)
       |> process.select_monitors(HolderDown)
     actor.initialised(state)
@@ -1311,11 +1310,6 @@ pub fn bind_optional_with_cancel_hook(
   }
 }
 
-@external(erlang, "beryl_ffi", "pin_subject")
-fn pin_subject(
-  subject: Subject(message),
-) -> Result(#(Subject(message), Pid), Nil)
-
 /// Test hook for interruption after release cancellation, before notification.
 @internal
 pub fn release_with_cancel_hook(
@@ -1345,7 +1339,7 @@ pub fn release_with_cancel_hook(
 fn notify_release(permit: Permit, after_cancel: fn() -> Nil) -> Nil {
   after_cancel()
   // Cancel before resolving the owner so live and restart recovery can reclaim it.
-  case pin_subject(permit.limiter.subject) {
+  case endpoint.capture(permit.limiter.subject) {
     Ok(#(subject, _owner)) -> process.send(subject, Release(permit.reservation))
     Error(Nil) -> Nil
   }

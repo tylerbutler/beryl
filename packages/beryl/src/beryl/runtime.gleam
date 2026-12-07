@@ -17,6 +17,7 @@
 
 import beryl/app_supervisor
 import beryl/atomic_token
+import beryl/endpoint
 import beryl/error as beryl_error
 import beryl/internal
 import beryl/log.{type Logger}
@@ -691,15 +692,9 @@ pub fn start_named(
   init init: fn(ConnectInfo(message)) -> #(model, List(Effect)),
   update update: fn(model, Input(message)) -> Next(model),
 ) -> Result(actor.Started(Subject(Message(message))), actor.StartError) {
-  actor.new_with_initialiser(5000, fn(subject) {
-    use #(timer_subject, _) <- result.try(
-      internal.pin_subject(subject)
-      |> result.map_error(fn(error) {
-        case error {
-          Nil -> "Runtime timer owner unavailable"
-        }
-      }),
-    )
+  actor.new_with_initialiser(5000, fn(named_subject) {
+    let subject = endpoint.publish(name)
+    let timer_subject = subject
     // Presence acknowledgements arrive on their own subject (the presence
     // actor knows nothing about `Message(message)`) and are folded into the
     // actor's selector.
@@ -755,6 +750,7 @@ pub fn start_named(
     // from the router) already guarantees.
     let selector =
       process.new_selector()
+      |> process.select(named_subject)
       |> process.select(subject)
       |> process.select_map(acknowledgement_subject, PresenceAcknowledged)
       |> process.select_monitors(SocketActorDown)
