@@ -203,9 +203,9 @@ generator as described in the [load guide](../../load/README.md).
 
 ## Interface
 
-`src/load_test_mist.gleam:main` and `load_test_ewe.gleam:main` start the two
-transports. `src/load_test/channel.gleam:update` and `handlers` expose raw
-and composed benchmark behavior. `gleam.toml` declares both transport packages,
+`src/load_test/ewe_server.gleam:main` and `src/load_test/mist_server.gleam:main`
+start the two transports. `src/load_test/channel.gleam:update` and `handlers`
+expose raw and composed benchmark behavior. `gleam.toml` declares both transport packages,
 beryl, and the shared example helpers as path dependencies.
 
 ## Invariants
