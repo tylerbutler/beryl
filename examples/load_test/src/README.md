@@ -7,7 +7,7 @@ benchmark app and HTTP endpoints on Mist.
 
 ## Interface
 
-- `load_test_mist.gleam:main` and `load_test_ewe.gleam:main` start the transports.
+- `load_test/ewe_server.gleam:main` and `load_test/mist_server.gleam:main` start the transports.
 - `load_test_bench_ffi.erl:wait_elapsed` supplies benchmark delay.
 - `load_test_runtime_snapshot_ffi.erl:snapshot` supplies BEAM statistics.
 - [Shared app modules](./load_test/README.md) own benchmark behavior.
