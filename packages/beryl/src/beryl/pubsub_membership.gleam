@@ -62,7 +62,6 @@ pub type RegistryError {
 
 /// Messages accepted by the membership actor.
 pub opaque type Message {
-  GetRegistry(reply: process.Subject(Registry))
   Ready(reply: process.Subject(Result(Nil, RegistryError)))
   Join(
     topic: String,
@@ -125,12 +124,12 @@ fn send(subject: process.Subject(Message), message: Message) -> Bool
 pub fn start(
   scope: atom.Atom,
 ) -> Result(actor.Started(Registry), actor.StartError) {
-  actor.new_with_initialiser(call_timeout_ms, fn(_default_subject) {
+  actor.new_with_initialiser(call_timeout_ms, fn(subject) {
     let owner = process.self()
     let registry =
       Registry(
         owner: owner,
-        subject: registry_subject(owner),
+        subject: subject,
         readiness: pubsub_native.new_readiness(),
       )
     schedule_recovery(State(
@@ -148,18 +147,6 @@ pub fn start(
   })
   |> actor.on_message(handle_message)
   |> actor.start
-}
-
-// nolint: unused_exports -- startup adapter invoked from Erlang
-/// Obtain the actor's captured readiness handle once during OTP startup.
-///
-/// Queries never repeat this call and cannot adopt a replacement registry.
-pub fn from_pid(pid: process.Pid) -> Result(Registry, error.CallError) {
-  call(registry_subject(pid), call_timeout_ms, GetRegistry)
-}
-
-fn registry_subject(pid: process.Pid) -> process.Subject(Message) {
-  pubsub_native.subject_for_pid(pid, atom.create("pubsub_memberships"))
 }
 
 /// Return the original process that owns a registry, even after it exits.
@@ -262,10 +249,6 @@ fn handle_message(
   message: Message,
 ) -> actor.Next(State, Message) {
   case message {
-    GetRegistry(reply) -> {
-      process.send(reply, state.registry)
-      actor.continue(state)
-    }
     Ready(reply) ->
       reply_with(Some(reply), synchronise(state, fn(_) { Ok(Nil) }))
     Join(topic, owner, reply) -> handle_join(state, topic, owner, reply)

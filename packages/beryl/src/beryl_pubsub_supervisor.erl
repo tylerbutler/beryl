@@ -16,9 +16,33 @@ start_scope(Scope) ->
     end.
 
 registry(Supervisor) ->
+    %% Capture this supervisor's table before its active child. If a registry
+    %% restarts between these reads and lookup, the exact pid must still match;
+    %% discovery never switches to a replacement endpoint mid-operation.
+    case supervisor:get_childspec(Supervisor, memberships) of
+        {ok, #{start := {beryl_pubsub_ffi, start_memberships, [_, Endpoints]}}} ->
+            registry(Supervisor, Endpoints);
+        {error, not_found} -> {error, scope_restarting}
+    end.
+
+registry(Supervisor, Endpoints) ->
     case lists:keyfind(memberships, 1, supervisor:which_children(Supervisor)) of
-        {memberships, Pid, worker, _} when is_pid(Pid) -> {ok, Pid};
+        {memberships, Pid, worker, _} when is_pid(Pid) ->
+            published_registry(Endpoints, Pid);
         _ -> {error, scope_restarting}
+    end.
+
+published_registry(Endpoints, Pid) ->
+    %% Unnamed ETS ids cannot resolve to a replacement supervisor's table.
+    %% Only table destruction during lookup is an operational badarg here.
+    try ets:lookup(Endpoints, endpoint) of
+        [{endpoint, Pid, Registry}] when node(Pid) =:= node() ->
+            case is_process_alive(Pid) of
+                true -> {ok, Registry};
+                false -> {error, scope_restarting}
+            end;
+        _ -> {error, scope_restarting}
+    catch error:badarg -> {error, scope_restarting}
     end.
 
 start_root() ->
@@ -50,8 +74,12 @@ init(root) ->
 init({scope, Scope}) ->
     %% A pg-only restart preserves the authoritative membership set. A registry
     %% restart also replaces pg; old handles retain the dead registry pid.
+    %% Publication has the supervisor's lifetime, not the first caller's or
+    %% pg's. Registry readiness remains owned by the registry itself.
+    Endpoints = ets:new(?MODULE, [set, protected]),
     Children = [
-        #{id => memberships, start => {beryl_pubsub_ffi, start_memberships, [Scope]}},
+        #{id => memberships,
+          start => {beryl_pubsub_ffi, start_memberships, [Scope, Endpoints]}},
         #{id => pg, start => {pg, start_link, [Scope]}}
     ],
     {ok, {#{strategy => rest_for_one, intensity => 5, period => 10}, Children}}.
