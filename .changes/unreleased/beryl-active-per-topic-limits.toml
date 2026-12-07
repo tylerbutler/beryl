@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Active per-topic limits suppress the unprotected startup warning.
+
+Applications that configure a positive rate with `with_topic_rate` no longer
+receive the "No abuse controls configured" warning. Zero and negative rates
+remain disabled and do not suppress the warning.
+'''

@@ -332,7 +332,7 @@ pub fn diff_scope(diff: Diff) -> DiffScope {
 /// List topics touched by this diff.
 pub fn diff_topics(diff: Diff) -> List(String) {
   list.append(dict.keys(diff.joins), dict.keys(diff.leaves))
-  |> unique_strings(set.new(), [])
+  |> list.unique
 }
 
 /// Return presence joins for a topic in this diff.
@@ -345,22 +345,6 @@ pub fn diff_joins(diff: Diff, topic: String) -> List(PresenceEntry) {
 pub fn diff_leaves(diff: Diff, topic: String) -> List(PresenceEntry) {
   dict.get(diff.leaves, topic)
   |> result.unwrap([])
-}
-
-fn unique_strings(
-  values: List(String),
-  seen: Set(String),
-  unique: List(String),
-) -> List(String) {
-  case values {
-    [] -> list.reverse(unique)
-    [value, ..rest] ->
-      case set.contains(seen, value) {
-        True -> unique_strings(rest, seen, unique)
-        False ->
-          unique_strings(rest, set.insert(seen, value), [value, ..unique])
-      }
-  }
 }
 
 type VisibleEntry =
@@ -2472,7 +2456,7 @@ fn do_track(
     publish_topics(
       actor_state.read_table,
       new_crdt,
-      unique_strings([topic, ..removed.topics], set.new(), []),
+      list.unique([topic, ..removed.topics]),
     )
     |> publication_result
     |> result.map_error(fn(error) { PublicationFailed(error) }),
@@ -2500,7 +2484,7 @@ fn do_untrack_refs(
     publish_topics(
       actor_state.read_table,
       removed.actor_state.crdt,
-      unique_strings(removed.topics, set.new(), []),
+      list.unique(removed.topics),
     )
     |> publication_result,
   )

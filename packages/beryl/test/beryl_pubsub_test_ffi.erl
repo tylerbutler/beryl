@@ -10,7 +10,92 @@
          owner_down_prunes_pending_leaves/1,
          pending_leaves_survive_empty_sync/1,
          pending_fixture_caller_exit_cleans_up/1,
-         subject_owner_rejection/1, local_subject_owners/0]).
+         subject_owner_rejection/1, local_subject_owners/0,
+         registry_subject/1, ready_request/1, ready_after_registry_exit/2,
+         with_exact_call_state/1, with_unpublished_endpoint/3,
+         expired_registry/1]).
+
+%% Match the concrete Ready constructor and Result reply declared in Gleam.
+ready_request(Reply) ->
+    {ready, Reply}.
+
+ready_after_registry_exit(Registry, Reply) ->
+    stop_fixture_process('beryl@pubsub_membership':pid(Registry)),
+    ready_request(Reply).
+
+%% Keep an unrelated live monitor and an unrelated DOWN queued across the
+%% call. Equality checks identity and contents, not merely mailbox lengths.
+with_exact_call_state(Action) ->
+    Owner = spawn_link(fun owner_loop/0),
+    Monitor = monitor(process, Owner),
+    Unrelated = {'DOWN', make_ref(), process, Owner, unrelated},
+    self() ! Unrelated,
+    try
+        Before = exact_call_state(),
+        Action(),
+        Before = exact_call_state(),
+        nil
+    after
+        receive Unrelated -> ok after 0 -> ok end,
+        erlang:demonitor(Monitor, [flush]),
+        stop_fixture_process(Owner)
+    end.
+
+exact_call_state() ->
+    {monitors, Monitors} = process_info(self(), monitors),
+    {messages, Messages} = process_info(self(), messages),
+    {lists:sort(Monitors), Messages}.
+
+endpoint_table(Supervisor) ->
+    {ok, #{start := {beryl_pubsub_ffi, start_memberships, [_, Table]}}} =
+        supervisor:get_childspec(Supervisor, memberships),
+    Supervisor = ets:info(Table, owner),
+    protected = ets:info(Table, protection),
+    Table.
+
+with_unpublished_endpoint(Scope, Mode, Action) ->
+    Registry = start_ready(Scope),
+    {dictionary, Dictionary} = process_info(whereis(Scope), dictionary),
+    [Supervisor | _] = proplists:get_value('$ancestors', Dictionary),
+    Table = endpoint_table(Supervisor),
+    [Published] = ets:lookup(Table, endpoint),
+    %% sys executes this callback in the protected table's owning supervisor.
+    _ = sys:replace_state(Supervisor, fun(State) ->
+        case Mode of
+            <<"absent">> -> ets:delete(Table, endpoint);
+            <<"stale">> ->
+                ets:insert(Table, {endpoint, self(), Registry})
+        end,
+        State
+    end),
+    try Action()
+    after
+        _ = sys:replace_state(Supervisor, fun(State) ->
+            true = ets:insert(Table, Published),
+            State
+        end)
+    end.
+
+expired_registry(Scope) ->
+    {ok, Supervisor} = beryl_pubsub_supervisor:start_link(Scope),
+    try
+        Table = endpoint_table(Supervisor),
+        [{endpoint, Pid, Registry}] = ets:lookup(Table, endpoint),
+        Pid = 'beryl@pubsub_membership':pid(Registry),
+        {subject, Pid, Tag} = registry_subject(Registry),
+        true = is_reference(Tag),
+        {ok, nil} = 'beryl@pubsub_membership':ready(Registry),
+        unlink(Supervisor),
+        ok = gen_server:stop(Supervisor, normal, 1000),
+        undefined = ets:info(Table),
+        false = is_process_alive(Pid),
+        Registry
+    after
+        case is_process_alive(Supervisor) of
+            true -> stop_fixture_process(Supervisor);
+            false -> ok
+        end
+    end.
 
 %% Invalid native owners never cross a typed Gleam Subject boundary.
 %% Run in with_isolated_caller so exact mailbox and monitor checks are private.
@@ -41,8 +126,6 @@ rejected_subject(Subject) ->
     {error, call_unavailable} = beryl_ffi:actor_call(Subject, 1000,
         fun(_) -> error(rejected_request_constructed) end),
     Before = subject_caller_state(),
-    false = beryl_ffi:connection_limit_send(Subject, unexpected_message),
-    Before = subject_caller_state(),
     nil.
 
 subject_caller_state() ->
@@ -70,12 +153,6 @@ accepted_subject(Subject) ->
     {ok, nil} = beryl_ffi:actor_call(Subject, 1000,
         fun(Reply) -> {call, Reply} end),
     Before = subject_caller_state(),
-    Ref = make_ref(),
-    true = beryl_ffi:connection_limit_send(Subject, {send, self(), Ref}),
-    receive {Ref, sent} -> ok
-    after 1000 -> error(subject_send_not_delivered)
-    end,
-    Before = subject_caller_state(),
     nil.
 
 subject_owner_loop(DirectTag, Name) ->
@@ -83,9 +160,6 @@ subject_owner_loop(DirectTag, Name) ->
         {Tag, {call, {subject, Alias, ReplyTag}}}
                 when Tag =:= DirectTag; Tag =:= Name ->
             Alias ! {ReplyTag, nil},
-            subject_owner_loop(DirectTag, Name);
-        {Tag, {send, Caller, Ref}} when Tag =:= DirectTag; Tag =:= Name ->
-            Caller ! {Ref, sent},
             subject_owner_loop(DirectTag, Name)
     end.
 
@@ -100,8 +174,7 @@ owner_down_prunes_pending_leaves(Scope) ->
             {ok, {owner, Owner, OwnerRef, _}} = 'gleam@dict':get(Owners, Owner),
             Token = make_ref(),
             configure_fixture_pg(FakePg, {hold_leave, self(), Token}),
-            RegistryPid ! {pubsub_memberships,
-                {leave, <<"room:pending">>, Owner, none}},
+            registry_send(Registry, {leave, <<"room:pending">>, Owner, none}),
             %% pg is now blocked inside this Leave, after checking generation
             %% and liveness but before scheduling any recovery from its failure.
             receive {Token, FakePg, leave_blocked} -> ok
@@ -153,19 +226,19 @@ pending_leaves_survive_empty_sync(Scope) ->
                 %% All operations and snapshots precede every recovery timer
                 %% they can create, regardless of scheduler delays.
                 lists:foreach(fun(Owner) ->
-                    RegistryPid ! {pubsub_memberships,
-                        {leave, <<"room:pending">>, Owner, none}}
+                    registry_send(Registry,
+                        {leave, <<"room:pending">>, Owner, none})
                 end, [First, Other, Detached]),
                 Before = queue_fixture_state(RegistryPid),
                 RegistryPid ! {'DOWN', StaleRef, process, First, normal},
                 RegistryPid ! {'DOWN', FirstRef, process, Other, normal},
                 Stale = queue_fixture_state(RegistryPid),
-                RegistryPid ! {pubsub_memberships, {sync_owner, Detached, Intent}},
+                registry_send(Registry, {sync_owner, Detached, Intent}),
                 Empty = queue_fixture_state(RegistryPid),
                 %% A demonitor'ed owner is not an existing matching owner.
                 RegistryPid ! {'DOWN', DetachedRef, process, Detached, normal},
                 %% Nor may another empty sync recreate an untracked owner.
-                RegistryPid ! {pubsub_memberships, {sync_owner, Detached, Intent}},
+                registry_send(Registry, {sync_owner, Detached, Intent}),
                 Untracked = queue_fixture_state(RegistryPid),
                 RegistryPid ! {'DOWN', FirstRef, process, First, normal},
                 Matching = queue_fixture_state(RegistryPid),
@@ -222,8 +295,7 @@ pending_fixture_caller_exit_cleans_up(Scope) ->
             try
                 join_fixture_topics(Registry, Owner),
                 configure_fixture_pg(FakePg, {hold_leave, self(), Parent}),
-                RegistryPid ! {pubsub_memberships,
-                    {leave, <<"room:pending">>, Owner, none}},
+                registry_send(Registry, {leave, <<"room:pending">>, Owner, none}),
                 receive {Parent, FakePg, leave_blocked} -> ok
                 after 1000 -> error(leave_did_not_reach_pg)
                 end,
@@ -263,6 +335,13 @@ join_fixture_topics(Registry, Owner) ->
     lists:foreach(fun(Topic) ->
         {ok, nil} = 'beryl@pubsub_membership':join(Registry, Topic, Owner)
     end, [<<"room:pending">>, <<"room:keep">>]).
+
+registry_send(Registry, Message) ->
+    'gleam@erlang@process':send(registry_subject(Registry), Message).
+
+%% Return only a captured actor subject, never a reconstructed pid/tag pair.
+registry_subject({registry, _Owner, Subject, _Readiness}) ->
+    Subject.
 
 fixture_memberships({state, _Scope, _Registry, Owners, Pending, _Pg, _Retry}) ->
     {Owners, Pending}.

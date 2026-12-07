@@ -331,7 +331,7 @@ type RuntimeRole(message) {
     socket_monitors: Dict(process.Monitor, String),
     stop_reply: Option(Subject(app_supervisor.StopCompletion)),
     /// None means terminal stop requests have already been sent.
-    stop_finalized: Option(Set(Pid)),
+    stop_outstanding: Option(Set(Pid)),
   )
   SocketActorRole(
     router: Subject(Message(message)),
@@ -743,7 +743,7 @@ pub fn start_named(
           socket_actors: dict.new(),
           socket_monitors: dict.new(),
           stop_reply: None,
-          stop_finalized: Some(set.new()),
+          stop_outstanding: Some(set.new()),
         ),
       )
     // Heartbeats are per-socket timers, so the router runs no sweep and
@@ -932,7 +932,7 @@ fn start_socket_actor(
         })
         |> result.map_error(fn(error) {
           error
-          |> beryl_error.from_actor_start_error
+          |> beryl_error.actor_start_error_to_start_failure
           |> beryl_error.describe_start_failure
         })
     })
@@ -1009,7 +1009,17 @@ fn guard_socket_owner(router_pid: Pid, socket_pid: Pid) -> Nil {
         })
         |> process.selector_receive_forever
       case exited {
-        SocketOwnerRouterExited -> process.kill(socket_pid)
+        SocketOwnerRouterExited -> {
+          // Let RouterDown sweep presence before killing a blocked callback.
+          let stopped =
+            process.new_selector()
+            |> process.select_specific_monitor(socket_monitor, fn(_) { Nil })
+            |> process.selector_receive(100)
+          case stopped {
+            Ok(Nil) -> Nil
+            Error(Nil) -> process.kill(socket_pid)
+          }
+        }
         SocketOwnerActorExited -> Nil
       }
     })
@@ -1060,7 +1070,11 @@ fn handle_available_work(
         None -> handle_queued_work(state)
       }
     SocketActorRole(phase: Booting, ..), False -> actor.stop()
-    _, _ -> handle_queued_work(state)
+    SocketActorRole(phase: Active, ..), True
+    | SocketActorRole(phase: Booting, ..), True
+    | SocketActorRole(phase: Closing, ..), _
+    | RouterRole(..), _
+    -> handle_queued_work(state)
   }
 }
 
@@ -1074,7 +1088,10 @@ fn disconnect_socket_actor(
         socket_id,
         SocketDisconnected(socket_id),
       )
-    _, _ -> actor.stop()
+    SocketActorRole(..), []
+    | SocketActorRole(..), [_, _, ..]
+    | RouterRole(..), _
+    -> actor.stop()
   }
 }
 
@@ -1111,13 +1128,17 @@ fn handle_queued_work(
           }
         SocketActorRole(phase: Active, ..), False ->
           disconnect_socket_actor(state)
-        _, _ -> actor.continue(state)
+        RouterRole(stop_reply: None, ..), _
+        | SocketActorRole(phase: Active, ..), True
+        | SocketActorRole(phase: Booting, ..), _
+        | SocketActorRole(phase: Closing, ..), _
+        -> actor.continue(state)
       }
     Ok(#(reservation, message)) -> {
       process.send(state.self_subject, WorkAvailable)
-      let current = case message {
-        WorkerReport(..) -> None
-        _ -> Some(reservation)
+      let current = case is_worker_report(message) {
+        True -> None
+        False -> Some(reservation)
       }
       handle_message(State(..state, current_work: current), message)
     }
@@ -1135,18 +1156,46 @@ fn handle_suspended_work(
           case dict.get(state.suspended, socket_id) {
             Ok(Suspension(waiting: WorkerWait(worker: worker, ..), ..)) ->
               pid == worker.pid
-            _ -> False
+            Ok(Suspension(waiting: PresenceWait(..), ..)) | Error(Nil) -> False
           }
-        _ -> False
+        AdmitSocket(..)
+        | SocketDisconnected(..)
+        | RouteDecoded(..)
+        | RouteDecodedBinary(..)
+        | HandleBinary(..)
+        | AppInfo(..)
+        | SocketBroadcast(..)
+        | RemoteBroadcast(..)
+        | CheckHeartbeats
+        | GetStats(..)
+        | PresenceAcknowledged(..)
+        | PresenceOperationTimedOut(..)
+        | Stop(..)
+        | IndexJoin(..)
+        | IndexLeave(..)
+        | SocketConnected(..)
+        | SocketTerminated(..)
+        | SocketClosed(..)
+        | RouterDown
+        | SocketActorDown(..)
+        | StopSocketActor
+        | StopTimedOut
+        | FinalizeForStop
+        | StopPhaseDone(..)
+        | WorkerDown(..)
+        | WorkerTerminateTimedOut(..)
+        | BootTimedOut
+        | WorkAvailable
+        | WorkRecoveryTick -> False
       }
     })
   case next {
     Error(Nil) -> actor.continue(state)
     Ok(#(reservation, message)) -> {
       let next = handle_message(state, message)
-      case message {
-        WorkerReport(..) -> Nil
-        _ -> work_queue.release(state.inbox, reservation)
+      case is_worker_report(message) {
+        True -> Nil
+        False -> work_queue.release(state.inbox, reservation)
       }
       process.send(state.self_subject, WorkAvailable)
       next
@@ -1315,11 +1364,9 @@ fn handle_message(
     }
     StopPhaseDone(pid) ->
       case state.role {
-        RouterRole(socket_actors:, stop_finalized: Some(finalized), ..) as role -> {
-          let owned =
-            dict.values(socket_actors) |> list.any(fn(ref) { ref.pid == pid })
+        RouterRole(stop_outstanding: Some(outstanding), ..) as role -> {
           use <- bool.guard(
-            when: !state.stopping || !owned,
+            when: !state.stopping || !set.contains(outstanding, pid),
             return: actor.continue(state),
           )
           let state =
@@ -1327,12 +1374,12 @@ fn handle_message(
               ..state,
               role: RouterRole(
                 ..role,
-                stop_finalized: Some(set.insert(finalized, pid)),
+                stop_outstanding: Some(set.delete(outstanding, pid)),
               ),
             )
           actor.continue(begin_stop_phase_two_if_ready(state))
         }
-        RouterRole(stop_finalized: None, ..) -> actor.continue(state)
+        RouterRole(stop_outstanding: None, ..) -> actor.continue(state)
         SocketActorRole(..) -> actor.continue(state)
       }
     StopSocketActor -> {
@@ -1566,9 +1613,11 @@ fn remove_socket_actor(
 ) -> actor.Next(State(model, message), Message(message)) {
   case state.role {
     SocketActorRole(..) -> actor.continue(state)
-    RouterRole(socket_actors:, socket_monitors:, stop_reply:, ..) as role -> {
+    RouterRole(socket_actors:, socket_monitors:, stop_reply:, stop_outstanding:) as role -> {
       work_queue.remove_target(state.inbox, socket_id)
-      let #(topics, socket_monitors) = case dict.get(socket_actors, socket_id) {
+      let #(topics, socket_monitors, stop_outstanding) = case
+        dict.get(socket_actors, socket_id)
+      {
         // Demonitoring flushes a `Down` already in the mailbox, so a normal
         // close can never be swept a second time as a crash.
         Ok(ref) -> {
@@ -1580,9 +1629,10 @@ fn remove_socket_actor(
             socket_monitors
               |> dict.delete(ref.monitor)
               |> dict.delete(ref.admission_monitor),
+            option.map(stop_outstanding, set.delete(_, ref.pid)),
           )
         }
-        Error(Nil) -> #(set.new(), socket_monitors)
+        Error(Nil) -> #(set.new(), socket_monitors, stop_outstanding)
       }
       // Missing leaves remain here; late joins cannot pass owns_socket
       // after removal. Both indexes change together in each router turn.
@@ -1599,6 +1649,7 @@ fn remove_socket_actor(
             ..role,
             socket_actors: socket_actors,
             socket_monitors: socket_monitors,
+            stop_outstanding: stop_outstanding,
           ),
         )
       case stop_reply, dict.is_empty(socket_actors) {
@@ -1620,15 +1671,12 @@ fn begin_stop_phase_two_if_ready(
   state: State(model, message),
 ) -> State(model, message) {
   case state.role {
-    SocketActorRole(..) | RouterRole(stop_finalized: None, ..) -> state
-    RouterRole(socket_actors:, stop_finalized: Some(finalized), ..) as role -> {
-      let refs = dict.values(socket_actors)
-      use <- bool.guard(
-        when: !list.all(refs, fn(ref) { set.contains(finalized, ref.pid) }),
-        return: state,
-      )
-      list.each(refs, fn(ref) { process.send(ref.subject, StopSocketActor) })
-      State(..state, role: RouterRole(..role, stop_finalized: None))
+    SocketActorRole(..) | RouterRole(stop_outstanding: None, ..) -> state
+    RouterRole(socket_actors:, stop_outstanding: Some(outstanding), ..) as role -> {
+      use <- bool.guard(when: !set.is_empty(outstanding), return: state)
+      dict.values(socket_actors)
+      |> list.each(fn(ref) { process.send(ref.subject, StopSocketActor) })
+      State(..state, role: RouterRole(..role, stop_outstanding: None))
     }
   }
 }
@@ -1740,7 +1788,40 @@ fn socket_turn(
             reservation,
           )
         }
-        _, _ -> resume_or_queue(state, socket_id, suspension, message)
+        PresenceWait(..), _
+        | WorkerWait(..), WorkerReport(..)
+        | WorkerWait(..), WorkerDown(..)
+        | WorkerWait(..), AdmitSocket(..)
+        | WorkerWait(..), SocketDisconnected(..)
+        | WorkerWait(..), RouteDecoded(..)
+        | WorkerWait(..), RouteDecodedBinary(..)
+        | WorkerWait(..), HandleBinary(..)
+        | WorkerWait(..), AppInfo(..)
+        | WorkerWait(..), Broadcast(..)
+        | WorkerWait(..), SocketBroadcast(..)
+        | WorkerWait(..), LocalBroadcast(..)
+        | WorkerWait(..), RemoteBroadcast(..)
+        | WorkerWait(..), CheckHeartbeats
+        | WorkerWait(..), GetStats(..)
+        | WorkerWait(..), PresenceAcknowledged(..)
+        | WorkerWait(..), PresenceOperationTimedOut(..)
+        | WorkerWait(..), Stop(..)
+        | WorkerWait(..), IndexJoin(..)
+        | WorkerWait(..), IndexLeave(..)
+        | WorkerWait(..), SocketConnected(..)
+        | WorkerWait(..), SocketTerminated(..)
+        | WorkerWait(..), SocketClosed(..)
+        | WorkerWait(..), RouterDown
+        | WorkerWait(..), SocketActorDown(..)
+        | WorkerWait(..), StopSocketActor
+        | WorkerWait(..), StopTimedOut
+        | WorkerWait(..), FinalizeForStop
+        | WorkerWait(..), StopPhaseDone(..)
+        | WorkerWait(..), WorkerTerminateTimedOut(..)
+        | WorkerWait(..), BootTimedOut
+        | WorkerWait(..), WorkAvailable
+        | WorkerWait(..), WorkRecoveryTick
+        -> resume_or_queue(state, socket_id, suspension, message)
       }
   }
 }
@@ -2374,7 +2455,10 @@ fn advance_protocol(
                 ..state,
                 role: SocketActorRole(router:, phase: Closing, workers:),
               )
-            True, RouterRole(..) | False, _ -> state
+            True, RouterRole(..)
+            | False, RouterRole(..)
+            | False, SocketActorRole(..)
+            -> state
           }
           #(state, actions)
         }
@@ -2675,7 +2759,8 @@ fn begin_router_stop(
       |> log.info("Runtime stopping", [
         #("socket_count", int.to_string(dict.size(socket_actors))),
       ])
-      dict.values(socket_actors)
+      let refs = dict.values(socket_actors)
+      refs
       |> list.each(fn(ref) { process.send(ref.subject, FinalizeForStop) })
       let _timer =
         process.send_after(
@@ -2687,7 +2772,13 @@ fn begin_router_stop(
         State(
           ..state,
           stopping: True,
-          role: RouterRole(..role, stop_reply: Some(reply)),
+          role: RouterRole(
+            ..role,
+            stop_reply: Some(reply),
+            stop_outstanding: Some(
+              refs |> list.map(fn(ref) { ref.pid }) |> set.from_list,
+            ),
+          ),
         )
       case dict.is_empty(socket_actors) {
         True -> handle_queued_work(state)
@@ -2977,30 +3068,18 @@ fn await_worker_terminated(
   let #(reports, others) =
     dict.get(state.queued, socket_id)
     |> result.unwrap([])
-    |> list.partition(fn(message) {
-      case message {
-        WorkerReport(worker: pid, ..) -> pid == worker.pid
-        _ -> False
-      }
-    })
+    |> list.partition(is_worker_report_from(_, worker.pid))
   let state =
     State(..state, queued: dict.insert(state.queued, socket_id, others))
   let state =
     list.reverse(reports)
     |> list.fold(state, fn(state, message) {
-      case message {
-        WorkerReport(report: WorkerTerminated(..), ..) -> state
-        _ -> apply_stopping_report(state, socket_id, worker, message)
+      case is_worker_termination_report(message) {
+        True -> state
+        False -> apply_stopping_report(state, socket_id, worker, message)
       }
     })
-  case
-    list.find(reports, fn(message) {
-      case message {
-        WorkerReport(report: WorkerTerminated(..), ..) -> True
-        _ -> False
-      }
-    })
-  {
+  case list.find(reports, is_worker_termination_report) {
     Ok(message) -> #(state, message)
     Error(Nil) ->
       case take_worker_report(state.inbox, worker.pid) {
@@ -3024,12 +3103,7 @@ fn take_worker_report(
   inbox: work_queue.Queue(Message(message)),
   pid: Pid,
 ) -> Result(#(work_queue.Reservation, Message(message)), Nil) {
-  work_queue.take_matching(inbox, fn(message) {
-    case message {
-      WorkerReport(worker: owner, ..) -> owner == pid
-      _ -> False
-    }
-  })
+  work_queue.take_matching(inbox, is_worker_report_from(_, pid))
 }
 
 fn await_worker_message(
@@ -3072,7 +3146,38 @@ fn await_worker_message(
         worker,
         deadline,
       )
-    Ok(Ok(_)) -> await_worker_terminated(state, socket_id, worker, deadline)
+    Ok(Ok(AdmitSocket(..)))
+    | Ok(Ok(SocketDisconnected(..)))
+    | Ok(Ok(RouteDecoded(..)))
+    | Ok(Ok(RouteDecodedBinary(..)))
+    | Ok(Ok(HandleBinary(..)))
+    | Ok(Ok(AppInfo(..)))
+    | Ok(Ok(Broadcast(..)))
+    | Ok(Ok(SocketBroadcast(..)))
+    | Ok(Ok(LocalBroadcast(..)))
+    | Ok(Ok(RemoteBroadcast(..)))
+    | Ok(Ok(CheckHeartbeats))
+    | Ok(Ok(GetStats(..)))
+    | Ok(Ok(PresenceAcknowledged(..)))
+    | Ok(Ok(PresenceOperationTimedOut(..)))
+    | Ok(Ok(Stop(..)))
+    | Ok(Ok(IndexJoin(..)))
+    | Ok(Ok(IndexLeave(..)))
+    | Ok(Ok(SocketConnected(..)))
+    | Ok(Ok(SocketTerminated(..)))
+    | Ok(Ok(SocketClosed(..)))
+    | Ok(Ok(RouterDown))
+    | Ok(Ok(SocketActorDown(..)))
+    | Ok(Ok(StopSocketActor))
+    | Ok(Ok(StopTimedOut))
+    | Ok(Ok(FinalizeForStop))
+    | Ok(Ok(StopPhaseDone(..)))
+    | Ok(Ok(WorkerDown(..)))
+    | Ok(Ok(WorkerTerminateTimedOut(..)))
+    | Ok(Ok(BootTimedOut))
+    | Ok(Ok(WorkAvailable))
+    | Ok(Ok(WorkRecoveryTick)) ->
+      await_worker_terminated(state, socket_id, worker, deadline)
     Ok(Error(down)) ->
       finish_dead_worker_reports(state, socket_id, worker, down)
     Error(Nil) -> #(state, WorkerTerminateTimedOut(socket_id, awaited))
@@ -3119,7 +3224,11 @@ fn committed_worker_report_steps(
       let report = case report {
         WorkerRan(effects, _, source, credit) ->
           WorkerRan(effects, False, source, credit)
-        _ -> report
+        WorkerPresenceReady
+        | WorkerObservationFailed(..)
+        | WorkerCrashed(..)
+        | WorkerAdmissionFailed(..)
+        | WorkerTerminated(..) -> report
       }
       let acknowledgements = case reservation {
         Some(reservation) -> [
@@ -3129,7 +3238,37 @@ fn committed_worker_report_steps(
       }
       [StepWorkerReport(topic, report, ContinueDriving), ..acknowledgements]
     }
-    _ -> []
+    AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> []
   }
 }
 
@@ -3141,12 +3280,7 @@ fn take_committed_worker_report_steps(
   let #(queued, others) =
     dict.get(state.queued, socket_id)
     |> result.unwrap([])
-    |> list.partition(fn(message) {
-      case message {
-        WorkerReport(worker: pid, ..) -> pid == worker.pid
-        _ -> False
-      }
-    })
+    |> list.partition(is_worker_report_from(_, worker.pid))
   let state =
     State(..state, queued: case others {
       [] -> dict.delete(state.queued, socket_id)
@@ -4588,7 +4722,12 @@ fn execute_update_result_with_credit(
     Ok(socket.Next(new_model, effects)) -> {
       let generated_join = case source, state.role {
         JoinSource(..), SocketActorRole(workers: Some(_), ..) -> True
-        _, _ -> False
+        JoinSource(..), SocketActorRole(workers: None, ..)
+        | JoinSource(..), RouterRole(..)
+        | MessageSource(..), _
+        | InfoSource(..), _
+        | ClosedSource, _
+        -> False
       }
       let pending = case source {
         JoinSource(reference, _) -> Some(reference)
@@ -4633,7 +4772,7 @@ fn reject_unindexed_worker(
         socket_id,
         socket.join_reference_topic(reference),
       )
-    _ -> state
+    MessageSource(..) | InfoSource(..) | ClosedSource -> state
   }
 }
 
@@ -4699,7 +4838,10 @@ fn execute_admission_failure(
             StepTeardown(socket.AdmissionRejected(error)),
             ..continuation_steps(continuation, [], None)
           ])
-        _ ->
+        overload.Unavailable
+        | overload.Closed
+        | overload.Overloaded(_)
+        | overload.ItemTooLarge(_) ->
           Continue(state, [
             StepCloseTopic(topic, socket.AdmissionRejected(error), continuation),
           ])
@@ -5417,7 +5559,7 @@ fn run_effects(
   let input_closed = case state.role {
     SocketActorRole(phase: Active, ..) | SocketActorRole(phase: Booting, ..) ->
       work_queue.close_reason(state.inbox) != None
-    _ -> False
+    SocketActorRole(phase: Closing, ..) | RouterRole(..) -> False
   }
   use <- bool.lazy_guard(when: input_closed, return: fn() {
     Continue(
@@ -7825,6 +7967,7 @@ fn start_worker(
       socket.WorkerAccepted(reply:, effects:, worker:) ->
         case worker.on_presence, has_presence {
           Some(_), False -> {
+            work_queue.close(input)
             process.send(subject, WorkerHalt)
             #(
               WorkerRefusing,
@@ -7874,7 +8017,14 @@ fn handle_worker_msg(
         WorkerRefusing -> Nil
       }
     }
-    _ -> Nil
+    WorkerAvailable
+    | WorkerReportApplied(_)
+    | WorkerDeliver(..)
+    | WorkerInfo(..)
+    | WorkerPresence(..)
+    | WorkerTerminate(..)
+    | WorkerHalt
+    | WorkerGo(_) -> Nil
   }
   case serve(state, message) {
     Ok(state) -> actor.continue(state)
@@ -7953,7 +8103,7 @@ fn serve(
               work_queue.release(link.input, input)
               serve_worker_queue(worker, WorkerLink(..link, current: None))
             }
-            _ -> Ok(state)
+            Some(_) | None -> Ok(state)
           }
         WorkerDeliver(event, payload, reference, source) ->
           Ok(
@@ -8001,7 +8151,7 @@ fn serve(
               work_queue.release(link.input, input)
               finish_closing_worker(worker, WorkerLink(..link, current: None))
             }
-            _ -> Ok(state)
+            Some(_) | None -> Ok(state)
           }
         WorkerTerminate(reason) -> {
           let link = case link.current {
@@ -8054,7 +8204,7 @@ fn finish_closing_worker(
 ) -> Result(WorkerState, Nil) {
   case link.current, link.terminate {
     None, Some(reason) -> terminate_worker(worker, link, reason)
-    _, _ -> Ok(WorkerClosing(worker, link))
+    None, None | Some(_), _ -> Ok(WorkerClosing(worker, link))
   }
 }
 
@@ -8353,7 +8503,11 @@ fn publish_worker_report(
         WorkerRan(effects, _, _, _) ->
           validate_effects(effects, link.effect_limits)
           |> result.try(fn(_) { link.publish_output(reservation, report) })
-        _ -> link.publish_output(reservation, report)
+        WorkerPresenceReady
+        | WorkerObservationFailed(..)
+        | WorkerCrashed(..)
+        | WorkerAdmissionFailed(..)
+        | WorkerTerminated(..) -> link.publish_output(reservation, report)
       }
       case admitted {
         Ok(_) -> True
@@ -8728,7 +8882,11 @@ fn handle_worker_report(
   let state = case report {
     WorkerPresenceReady ->
       mark_presence_ready(state, socket_id, topic_name, pid)
-    _ -> state
+    WorkerRan(..)
+    | WorkerObservationFailed(..)
+    | WorkerCrashed(..)
+    | WorkerAdmissionFailed(..)
+    | WorkerTerminated(..) -> state
   }
   case dict.get(state.sockets, socket_id) {
     Error(Nil) -> state
@@ -8793,8 +8951,12 @@ fn execute_worker_report(
             ContinueObserverCredit(subscription, sequence, outer),
           )
         }
-        Some(#(subscription, sequence)), _ ->
-          ContinueObserverCredit(subscription, sequence, continuation)
+        Some(#(subscription, sequence)), ContinueDriving
+        | Some(#(subscription, sequence)), ContinueObserverCredit(..)
+        | Some(#(subscription, sequence)), ContinueKicks(..)
+        | Some(#(subscription, sequence)), ContinueClosingTopic(..)
+        | Some(#(subscription, sequence)), ContinueFinishingUpdate(..)
+        -> ContinueObserverCredit(subscription, sequence, continuation)
       }
       Continue(state, [
         StepEffects(
@@ -8812,7 +8974,12 @@ fn execute_worker_report(
             StepAcknowledgeWorker(worker, reservation),
             StepWorkerReport(topic_name, report, outer),
           ])
-        _ -> execute_update_crash(state, socket_id, source, continuation, crash)
+        ContinueDriving
+        | ContinueObserverCredit(..)
+        | ContinueKicks(..)
+        | ContinueClosingTopic(..)
+        | ContinueFinishingUpdate(..) ->
+          execute_update_crash(state, socket_id, source, continuation, crash)
       }
     WorkerAdmissionFailed(error, source) ->
       case continuation {
@@ -8821,7 +8988,11 @@ fn execute_worker_report(
             StepAcknowledgeWorker(worker, reservation),
             StepWorkerReport(topic_name, report, outer),
           ])
-        _ ->
+        ContinueDriving
+        | ContinueObserverCredit(..)
+        | ContinueKicks(..)
+        | ContinueClosingTopic(..)
+        | ContinueFinishingUpdate(..) ->
           execute_admission_failure(
             state,
             socket_id,
@@ -9177,7 +9348,116 @@ fn resume_worker_close(
 fn is_worker_report(message: Message(message)) -> Bool {
   case message {
     WorkerReport(..) -> True
-    _ -> False
+    AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> False
+  }
+}
+
+fn is_worker_report_from(message: Message(message), pid: Pid) -> Bool {
+  case message {
+    WorkerReport(worker: owner, ..) -> owner == pid
+    AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> False
+  }
+}
+
+fn is_worker_termination_report(message: Message(message)) -> Bool {
+  case message {
+    WorkerReport(report: WorkerTerminated(..), ..) -> True
+    WorkerReport(report: WorkerRan(..), ..)
+    | WorkerReport(report: WorkerPresenceReady, ..)
+    | WorkerReport(report: WorkerObservationFailed(..), ..)
+    | WorkerReport(report: WorkerCrashed(..), ..)
+    | WorkerReport(report: WorkerAdmissionFailed(..), ..)
+    | AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> False
   }
 }
 
@@ -9207,7 +9487,26 @@ fn closing_worker_report_step(
         continuation_steps(continuation, [], None),
       )
     }
-    _ -> #(reason, [step])
+    StepWorkerReport(_, WorkerRan(..), _)
+    | StepWorkerReport(_, WorkerPresenceReady, _)
+    | StepWorkerReport(_, WorkerObservationFailed(..), _)
+    | StepWorkerReport(_, WorkerTerminated(..), _)
+    | StepProtocol(..)
+    | StepEffects(..)
+    | StepInput(..)
+    | StepDeliverJoin(..)
+    | StepBinaryTopics(..)
+    | StepCloseTopic(..)
+    | StepCloseCleanup(..)
+    | StepCloseFinish(..)
+    | StepDrive(..)
+    | StepTeardown(..)
+    | StepTeardownFinish(..)
+    | StepFinishUpdate(..)
+    | StepAcknowledgeWorker(..)
+    | StepReleaseWork(..)
+    | StepRestoreWorkerWait(..)
+    | StepObserverCredit(..) -> #(reason, [step])
   }
 }
 
@@ -9216,7 +9515,38 @@ fn report_release_steps(message: Message(message)) -> List(Step(message)) {
     WorkerReport(reservation: Some(reservation), ..) -> [
       StepReleaseWork(reservation.output),
     ]
-    _ -> []
+    WorkerReport(reservation: None, ..)
+    | AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> []
   }
 }
 

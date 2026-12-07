@@ -1,10 +1,9 @@
 package = "beryl"
-kind = "Performance"
+kind = "Fixed"
 body = '''
-#### Connection checkpoint updates no longer copy all holders.
+#### Rejected presence observers stop accepting messages immediately.
 
-Connection admission, ownership transfer, and release now checkpoint only the
-changed reservation and rate bucket. Connection churn no longer copies the
-full holder registry on each update. Worker restarts still recover connection
-counts, ownership, and rate history.
+When a channel configures a presence callback without a presence handle, its
+sender now reports `Closed` before the rejected worker exits. Messages can no
+longer be accepted into a queue that the worker will not process.
 '''

@@ -1,5 +1,6 @@
 import beryl
 import beryl/channel
+import beryl/overload
 import beryl/presence
 import beryl/socket
 import beryl/transport
@@ -16,6 +17,17 @@ import gleam/result
 import gleam/string
 import gleeunit/should
 import test_helper
+import unitest
+
+type WorkerSuspension
+
+@external(erlang, "beryl_worker_suspend_test_ffi", "with_suspension")
+fn with_worker_suspension(
+  action: fn(fn() -> #(process.Pid, WorkerSuspension)) -> a,
+) -> a
+
+@external(erlang, "beryl_worker_suspend_test_ffi", "await_suspension")
+fn await_worker_suspension(suspension: WorkerSuspension) -> Nil
 
 fn start_presence() -> presence.Presence {
   let assert Ok(handle) = presence.start(presence.default_config("callbacks"))
@@ -214,6 +226,42 @@ pub fn observation_is_not_triggered_by_wire_events_or_other_topics_test() -> Nil
   let _count = frame(frames, "count")
   process.receive(trace, 50) |> should.be_error
   disconnect(channels, frames)
+}
+
+pub fn missing_presence_closes_sender_before_worker_exit_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(8000)
+  let #(channels, frames) =
+    with_worker_suspension(fn(arm) {
+      let captured = process.new_subject()
+      let channels =
+        helper.start(beryl.config(wire.phoenix_codec()), handlers: [
+          channel.handler("room:*", fn(context: channel.JoinContext(Nil)) {
+            let #(worker, suspension) = arm()
+            process.send(captured, #(context.self, worker, suspension))
+            channel.accept(Nil)
+            |> channel.on_presence(fn(state, _) { channel.stay(state) })
+          }),
+        ])
+      let frames = helper.connect(channels, "s1")
+      helper.join(channels, "s1", "room:a", "join", "1")
+      let assert Ok(#(sender, worker, suspension)) =
+        process.receive(captured, 1000)
+      await_worker_suspension(suspension)
+      process.is_alive(worker) |> should.be_true
+      channel.notify(sender, Nil) |> should.equal(Error(overload.Closed))
+      process.is_alive(worker) |> should.be_true
+      #(channels, frames)
+    })
+
+  let reply = frame(frames, "phx_reply")
+  reply
+  |> decode.run(decode.at(["status"], decode.string))
+  |> should.equal(Ok("error"))
+  reply
+  |> decode.run(decode.at(["response", "reason"], decode.string))
+  |> should.equal(Ok("on_presence requires a configured presence handle"))
+  beryl.stop(channels) |> should.equal(Ok(Nil))
 }
 
 pub fn missing_presence_rejects_and_rejected_results_stay_rejected_test() -> Nil {

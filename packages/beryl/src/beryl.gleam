@@ -712,6 +712,7 @@ pub fn warn_if_unprotected(config: Config) -> Nil {
     && config.message_rate <= 0
     && config.join_rate <= 0
     && config.channel_rate <= 0
+    && !list.any(config.topic_rates, fn(entry) { option.is_some(entry.1) })
   use <- bool.guard(when: !unprotected, return: Nil)
   internal.configured_logger("beryl", internal_logging_config(config.logging))
   |> log.warn("No abuse controls configured", [
@@ -932,7 +933,7 @@ pub fn validate_config(config: Config) -> Result(Nil, ConfigError) {
     )),
   )
   use _ <- result.try(
-    runtime.protocol_config(to_runtime_config(config))
+    runtime.protocol_config(config_to_runtime_config(config))
     |> result.map_error(InvalidProtocolConfig),
   )
   use _ <- result.try(validate_rate_limit(
@@ -1232,7 +1233,7 @@ fn child_spec_supervisor(
   // factory restarts under the same name to accept new connections.
   let factory_child =
     runtime.socket_factory_child(
-      config: to_runtime_config(config),
+      config: config_to_runtime_config(config),
       init: init,
       update: update,
       open_worker: open_worker,
@@ -1244,7 +1245,7 @@ fn child_spec_supervisor(
   let runtime_child =
     supervision.worker(fn() {
       runtime.start_named(
-        to_runtime_config(config),
+        config_to_runtime_config(config),
         name: runtime_name,
         pubsub: config.pubsub,
         init: init,
@@ -1528,9 +1529,9 @@ fn stop_runtime(
   subject: Subject(runtime.Message(message)),
   finished: Subject(app_supervisor.StopCompletion),
 ) -> Result(process.Monitor, Nil) {
-  case process.subject_owner(subject) {
+  case internal.pin_subject(subject) {
     Error(Nil) -> Error(Nil)
-    Ok(pid) -> {
+    Ok(#(subject, pid)) -> {
       let monitor = process.monitor(pid)
       process.send(subject, runtime.Stop(finished))
       Ok(monitor)
@@ -1575,7 +1576,7 @@ pub fn app_socket_factory_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   sockets.app.socket_factory_owner()
 }
 
-fn to_runtime_config(config: Config) -> runtime.Config {
+fn config_to_runtime_config(config: Config) -> runtime.Config {
   runtime.Config(
     codec: config.codec,
     heartbeat_timeout_ms: config.heartbeat_timeout_ms,
