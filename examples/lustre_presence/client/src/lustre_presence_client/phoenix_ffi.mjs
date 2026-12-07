@@ -18,12 +18,12 @@ export function onOpen(socket, callback) {
 }
 
 export function onClose(socket, callback) {
-  const ref = socket.onClose(callback);
+  const ref = socket.onClose(() => callback());
   return () => socket.off([ref]);
 }
 
 export function onError(socket, callback) {
-  const ref = socket.onError(callback);
+  const ref = socket.onError(() => callback());
   return () => socket.off([ref]);
 }
 
@@ -46,12 +46,12 @@ export function onMessage(channel, event, callback) {
 
 export function onChannelClose(channel, callback) {
   const event = "phx_close";
-  const ref = channel.on(event, callback);
+  const ref = channel.on(event, () => callback());
   return () => channel.off(event, ref);
 }
 
 export function onChannelError(channel, callback) {
-  const ref = channel.onError(callback);
+  const ref = channel.onError(() => callback());
   return () => channel.off("phx_error", ref);
 }
 
