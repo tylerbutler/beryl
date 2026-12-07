@@ -66,6 +66,17 @@ pub fn try_join(
   owner: Pid,
 ) -> Result(Nil, PgError)
 
+/// Join a list of local owners in one protected `pg` operation.
+///
+/// An empty list is valid. Like `try_join`, this does not remove duplicates:
+/// callers must pass each missing owner only once.
+@external(erlang, "beryl_pubsub_ffi", "try_pg_join")
+pub fn try_join_many(
+  scope: atom.Atom,
+  topic: String,
+  owners: List(Pid),
+) -> Result(Nil, PgError)
+
 /// Leave a local owner from a topic without raising an Erlang exception.
 @external(erlang, "beryl_pubsub_ffi", "try_pg_leave")
 pub fn try_leave(
