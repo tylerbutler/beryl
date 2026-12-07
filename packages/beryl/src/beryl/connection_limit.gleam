@@ -13,9 +13,10 @@
 //// All three are checked atomically inside `handle_message` on acquire, so
 //// concurrent opens cannot race past either ceiling. A single `Permit` tracks
 //// concurrency dimensions and the same process monitor reclaims both when the
-//// holder dies without releasing. Counts and rate buckets are checkpointed
-//// to an ETS table with an heir, so a replacement limiter worker can recover
-//// live holders and per-IP rate history. Disconnects release concurrency
+//// holder dies without releasing. Reservations and rate buckets have separate
+//// rows in an ETS table with an heir. A replacement rebuilds counts and
+//// monitors from those rows, without trusting separately stored totals.
+//// Disconnects release concurrency
 //// capacity without resetting the IP's rate bucket. Idle rate buckets expire
 //// once their allowance has fully refilled.
 ////
@@ -29,7 +30,7 @@
 //// limiter. It inherits the table when the limiter exits and gives it to the
 //// replacement. A manager failure restarts the limiter with empty state.
 //// State also ends with the enclosing beryl supervisor or node.
-//// An established checkpoint without state fails worker initialisation.
+//// An established checkpoint without its marker fails worker initialisation.
 
 import beryl/endpoint
 import beryl/log
@@ -111,7 +112,24 @@ type Reservation {
 }
 
 type CheckpointTable =
-  heirloom.Table(String, State)
+  heirloom.Table(CheckpointKey, CheckpointValue)
+
+type CheckpointKey {
+  CheckpointReady
+  ReservationKey(reference.Reference)
+  BucketKey(String)
+}
+
+type CheckpointValue {
+  Ready
+  SavedReservation(Reservation)
+  SavedBucket(RateBucket)
+}
+
+type CheckpointChange {
+  Save(CheckpointKey, CheckpointValue)
+  Remove(CheckpointKey)
+}
 
 type CancellationTable =
   heirloom.Table(CancellationKey, ReservationToken)
@@ -141,6 +159,17 @@ fn remove_cancelled(
   reservation: reference.Reference,
 ) -> Result(Nil, heirloom.TableError)
 
+@external(erlang, "beryl_connection_limit_ffi", "checkpoint_entries")
+fn checkpoint_entries(
+  table: CheckpointTable,
+) -> Result(List(#(CheckpointKey, CheckpointValue)), heirloom.TableError)
+
+@external(erlang, "beryl_connection_limit_ffi", "remove_checkpoint_entry")
+fn remove_checkpoint_entry(
+  table: CheckpointTable,
+  key: CheckpointKey,
+) -> Result(Nil, heirloom.TableError)
+
 type CheckpointOrigin {
   FreshCheckpoint
   EstablishedCheckpoint
@@ -148,6 +177,7 @@ type CheckpointOrigin {
 
 type CheckpointError {
   MissingCheckpointState
+  InvalidCheckpointState
   CheckpointLookupFailed(heirloom.TableError)
   CheckpointWriteFailed(heirloom.TableError)
   CheckpointHeirFailed(heirloom.OwnershipError)
@@ -162,7 +192,10 @@ pub opaque type CheckpointMessage {
   ClaimCheckpoint(Pid)
   GetCancellations(Subject(CancellationTable))
   CheckpointTransferred(
-    Result(heirloom.Transfer(String, State, Bool), heirloom.TransferDecodeError),
+    Result(
+      heirloom.Transfer(CheckpointKey, CheckpointValue, Bool),
+      heirloom.TransferDecodeError,
+    ),
   )
   CheckpointClaimantDown(process.Down)
 }
@@ -190,6 +223,7 @@ type State {
     inbox: work_queue.Queue(Message),
     draining: Bool,
     checkpoint: CheckpointTable,
+    checkpoint_changes: List(CheckpointChange),
     /// Per-IP ceiling; 0 disables the per-IP check.
     max_per_ip: Int,
     /// Per-system ceiling across all IPs; 0 disables the total check.
@@ -236,9 +270,20 @@ pub opaque type Message {
 }
 
 fn persist(state: State) -> Result(State, CheckpointError) {
-  heirloom.insert(state.checkpoint, "state", state)
-  |> result.map(fn(_) { state })
-  |> result.map_error(CheckpointWriteFailed)
+  // Debit rate history before saving a grant. A cancelled token is durable
+  // before removal; each reservation row is the sole source of its count.
+  use _ <- result.try(
+    state.checkpoint_changes
+    |> list.reverse
+    |> list.try_each(fn(change) {
+      case change {
+        Save(key, value) -> heirloom.insert(state.checkpoint, key, value)
+        Remove(key) -> remove_checkpoint_entry(state.checkpoint, key)
+      }
+    })
+    |> result.map_error(CheckpointWriteFailed),
+  )
+  Ok(State(..state, checkpoint_changes: []))
 }
 
 fn persist_if_changed(
@@ -263,17 +308,83 @@ fn open_state(
   initial: State,
   origin: CheckpointOrigin,
 ) -> Result(State, CheckpointError) {
-  case heirloom.lookup(initial.checkpoint, "state"), origin {
-    Ok(Some(state)), _ -> Ok(State(..state, checkpoint: initial.checkpoint))
-    Ok(None), FreshCheckpoint -> Ok(initial)
-    Ok(None), EstablishedCheckpoint -> Error(MissingCheckpointState)
-    Error(error), _ -> Error(CheckpointLookupFailed(error))
+  use marker <- result.try(
+    heirloom.lookup(initial.checkpoint, CheckpointReady)
+    |> result.map_error(CheckpointLookupFailed),
+  )
+  case marker, origin {
+    Some(Ready), _ -> {
+      use entries <- result.try(
+        checkpoint_entries(initial.checkpoint)
+        |> result.map_error(CheckpointLookupFailed),
+      )
+      list.try_fold(entries, initial, restore_checkpoint_entry)
+    }
+    None, FreshCheckpoint -> Ok(initial)
+    None, EstablishedCheckpoint -> Error(MissingCheckpointState)
+    Some(SavedReservation(_)), _ | Some(SavedBucket(_)), _ ->
+      Error(InvalidCheckpointState)
+  }
+}
+
+fn restore_checkpoint_entry(
+  state: State,
+  entry: #(CheckpointKey, CheckpointValue),
+) -> Result(State, CheckpointError) {
+  case entry {
+    #(CheckpointReady, Ready) -> Ok(state)
+    #(BucketKey(ip), SavedBucket(bucket)) ->
+      Ok(
+        State(
+          ..state,
+          rate_buckets: dict.insert(state.rate_buckets, ip, bucket),
+        ),
+      )
+    #(ReservationKey(reservation), SavedReservation(holder)) -> {
+      let Reservation(ip, owner, _old_monitor, token) = holder
+      // An old reply cannot grant a slot after recovery discards its row.
+      let _cancelled =
+        atomic.compare_exchange(token, pending_token, cancelled_token)
+      case process.is_alive(owner) && reservation_token_active(token) {
+        True -> {
+          let monitor = process.monitor(owner)
+          let count = dict.get(state.counts, ip) |> result.unwrap(0)
+          Ok(
+            State(
+              ..state,
+              total: state.total + 1,
+              counts: dict.insert(state.counts, ip, count + 1),
+              reservations: dict.insert(
+                state.reservations,
+                reservation,
+                Reservation(ip:, owner:, monitor:, token:),
+              ),
+              monitors: dict.insert(state.monitors, monitor, reservation),
+            ),
+          )
+        }
+        False ->
+          Ok(
+            State(..state, checkpoint_changes: [
+              Remove(ReservationKey(reservation)),
+              ..state.checkpoint_changes
+            ]),
+          )
+      }
+    }
+    #(CheckpointReady, SavedReservation(_))
+    | #(CheckpointReady, SavedBucket(_))
+    | #(BucketKey(_), Ready)
+    | #(BucketKey(_), SavedReservation(_))
+    | #(ReservationKey(_), Ready)
+    | #(ReservationKey(_), SavedBucket(_)) -> Error(InvalidCheckpointState)
   }
 }
 
 fn checkpoint_error_message(error: CheckpointError) -> String {
   case error {
     MissingCheckpointState -> "Connection limiter checkpoint state is missing"
+    InvalidCheckpointState -> "Connection limiter checkpoint state is invalid"
     CheckpointLookupFailed(heirloom.TableDoesNotExist)
     | CheckpointWriteFailed(heirloom.TableDoesNotExist) ->
       "Connection limiter checkpoint table does not exist"
@@ -746,17 +857,18 @@ fn acquire_slot(
         return: Ok(#(state, changed, Error(Nil))),
       )
       let monitor = process.monitor(owner)
+      let holder = Reservation(ip:, owner:, monitor:, token: reservation_token)
       Ok(#(
         State(
           ..state,
           total: state.total + 1,
           counts: dict.insert(state.counts, ip, current + 1),
-          reservations: dict.insert(
-            state.reservations,
-            reservation,
-            Reservation(ip:, owner:, monitor:, token: reservation_token),
-          ),
+          reservations: dict.insert(state.reservations, reservation, holder),
           monitors: dict.insert(state.monitors, monitor, reservation),
+          checkpoint_changes: [
+            Save(ReservationKey(reservation), SavedReservation(holder)),
+            ..state.checkpoint_changes
+          ],
         ),
         True,
         Ok(Permit(
@@ -792,7 +904,14 @@ fn take_connection_token(
       let #(bucket, taken) = rate_limit.take(bucket)
       let entry = RateBucket(bucket: bucket, last_seen_ns: monotonic_time_ns())
       #(
-        State(..state, rate_buckets: dict.insert(state.rate_buckets, ip, entry)),
+        State(
+          ..state,
+          rate_buckets: dict.insert(state.rate_buckets, ip, entry),
+          checkpoint_changes: [
+            Save(BucketKey(ip), SavedBucket(entry)),
+            ..state.checkpoint_changes
+          ],
+        ),
         taken,
       )
     }
@@ -801,13 +920,14 @@ fn take_connection_token(
 
 fn sweep_idle_buckets(state: State) -> State {
   let now = monotonic_time_ns()
-  State(
-    ..state,
-    rate_buckets: state.rate_buckets
-      |> dict.filter(fn(_ip, entry) {
-        now - entry.last_seen_ns < state.bucket_ttl_ns
-      }),
-  )
+  dict.fold(state.rate_buckets, state, fn(state, ip, entry) {
+    use <- bool.guard(now - entry.last_seen_ns < state.bucket_ttl_ns, state)
+    State(
+      ..state,
+      rate_buckets: dict.delete(state.rate_buckets, ip),
+      checkpoint_changes: [Remove(BucketKey(ip)), ..state.checkpoint_changes],
+    )
+  })
 }
 
 fn schedule_sweep(
@@ -848,17 +968,18 @@ fn bind_holder(
         True, False -> {
           let monitor = process.monitor(owner)
           process.demonitor_process(current_monitor)
+          let holder = Reservation(ip:, owner:, monitor:, token:)
           Ok(#(
             State(
               ..state,
-              reservations: dict.insert(
-                state.reservations,
-                reservation,
-                Reservation(ip:, owner:, monitor:, token:),
-              ),
+              reservations: dict.insert(state.reservations, reservation, holder),
               monitors: state.monitors
                 |> dict.delete(current_monitor)
                 |> dict.insert(monitor, reservation),
+              checkpoint_changes: [
+                Save(ReservationKey(reservation), SavedReservation(holder)),
+                ..state.checkpoint_changes
+              ],
             ),
             True,
             Ok(Nil),
@@ -883,6 +1004,10 @@ fn release_reservation(
         ..release_slot(state, ip),
         reservations: dict.delete(state.reservations, reservation),
         monitors: dict.delete(state.monitors, monitor),
+        checkpoint_changes: [
+          Remove(ReservationKey(reservation)),
+          ..state.checkpoint_changes
+        ],
       )
     }
   }
@@ -928,33 +1053,6 @@ fn release_slot(state: State, ip: String) -> State {
     Ok(_) | Error(Nil) ->
       State(..state, total: total, counts: dict.delete(state.counts, ip))
   }
-}
-
-fn recover_holders(state: State) -> State {
-  let reservations = dict.to_list(state.reservations)
-  let state = State(..state, reservations: dict.new(), monitors: dict.new())
-  list.fold(reservations, state, fn(state, entry) {
-    let #(reservation, Reservation(ip, owner, _old_monitor, token)) = entry
-    // A reply from the old worker must not grant a slot after recovery dropped
-    // it. This races atomically with the caller acknowledging that reply.
-    let _cancelled =
-      atomic.compare_exchange(token, pending_token, cancelled_token)
-    case process.is_alive(owner) && reservation_token_active(token) {
-      True -> {
-        let monitor = process.monitor(owner)
-        State(
-          ..state,
-          reservations: dict.insert(
-            state.reservations,
-            reservation,
-            Reservation(ip:, owner:, monitor:, token:),
-          ),
-          monitors: dict.insert(state.monitors, monitor, reservation),
-        )
-      }
-      False -> release_slot(state, ip)
-    }
-  })
 }
 
 fn request(limiter: ConnectionLimiter, ip: String) -> Result(Permit, Nil) {
@@ -1058,6 +1156,7 @@ fn build(
         inbox: inbox,
         draining: False,
         checkpoint: table,
+        checkpoint_changes: [Save(CheckpointReady, Ready)],
         max_per_ip: max_per_ip,
         max_total: max_total,
         connection_rate: rate_config,
@@ -1077,7 +1176,6 @@ fn build(
     )
     use state <- result.try(
       State(..state, inbox: inbox, draining: False)
-      |> recover_holders
       |> reclaim_cancelled_holders
       |> result.try(persist)
       |> result.map_error(checkpoint_error_message),
