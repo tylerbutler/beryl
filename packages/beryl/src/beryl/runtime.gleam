@@ -301,6 +301,7 @@ type State(model, message) {
     /// `State` with exactly one entry in `sockets`; router-only shutdown and
     /// actor-index fields cannot be constructed for that role.
     role: RuntimeRole(message),
+    timer_subject: Subject(Message(message)),
   )
 }
 
@@ -691,6 +692,14 @@ pub fn start_named(
   update update: fn(model, Input(message)) -> Next(model),
 ) -> Result(actor.Started(Subject(Message(message))), actor.StartError) {
   actor.new_with_initialiser(5000, fn(subject) {
+    use #(timer_subject, _) <- result.try(
+      internal.pin_subject(subject)
+      |> result.map_error(fn(error) {
+        case error {
+          Nil -> "Runtime timer owner unavailable"
+        }
+      }),
+    )
     // Presence acknowledgements arrive on their own subject (the presence
     // actor knows nothing about `Message(message)`) and are folded into the
     // actor's selector.
@@ -703,7 +712,7 @@ pub fn start_named(
         fn() { process.send(subject, WorkAvailable) },
       )
     work_queue.name(inbox, name)
-    schedule_work_recovery(subject)
+    schedule_work_recovery(timer_subject)
     let base =
       State(
         sockets: dict.new(),
@@ -713,6 +722,7 @@ pub fn start_named(
         subscriber: None,
         logger: internal.configured_logger("beryl.runtime", config.logging),
         self_subject: subject,
+        timer_subject: timer_subject,
         inbox: inbox,
         current_work: None,
         router_inbox: None,
@@ -936,6 +946,7 @@ fn start_socket_actor(
         subscriber: None,
         logger: internal.configured_logger("beryl.runtime", config.logging),
         self_subject: subject,
+        timer_subject: subject,
         inbox: inbox,
         current_work: None,
         router_inbox: Some(router_inbox),
@@ -1150,7 +1161,7 @@ fn handle_message(
   case message {
     WorkAvailable -> handle_available_work(state)
     WorkRecoveryTick -> {
-      schedule_work_recovery(state.self_subject)
+      schedule_work_recovery(state.timer_subject)
       work_queue.recover(state.inbox)
       consume_work_available(state.self_subject)
       handle_available_work(state)
@@ -2668,7 +2679,7 @@ fn begin_router_stop(
       |> list.each(fn(ref) { process.send(ref.subject, FinalizeForStop) })
       let _timer =
         process.send_after(
-          state.self_subject,
+          state.timer_subject,
           stop_drain_timeout_ms,
           StopTimedOut,
         )

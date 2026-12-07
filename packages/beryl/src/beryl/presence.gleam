@@ -767,7 +767,7 @@ type ActorState {
     crdt: State,
     config: Config,
     pubsub: Option(Pubsub(SyncPayload)),
-    /// The actor's own subject, used by timers and owner monitors.
+    /// The actor's named subject, used by queue wakeups and owner monitors.
     self_subject: Option(Subject(Message)),
     sync: Option(SyncState),
     /// Maps each server-generated tracking reference to the presence it created, so
@@ -788,6 +788,7 @@ type ActorState {
     observers: Dict(Reference, Observer),
     observer_topics: Dict(String, Set(Reference)),
     observer_monitors: Dict(process.Monitor, Reference),
+    timer_subject: Subject(Message),
   )
 }
 
@@ -1015,6 +1016,14 @@ fn build_presence(
   let crdt = state.new_incarnation(config.replica)
 
   actor.new_with_initialiser(5000, fn(subject) {
+    use #(timer_subject, _) <- result.try(
+      pin_subject(subject)
+      |> result.map_error(fn(error) {
+        case error {
+          Nil -> "Presence timer owner unavailable"
+        }
+      }),
+    )
     // Created here, in the actor process itself, so the read model's
     // lifetime is tied to the actor: it is destroyed automatically if this
     // process stops or crashes, matching the "actor unavailable" failure
@@ -1028,13 +1037,14 @@ fn build_presence(
         fn() { process.send(subject, WorkAvailable) },
       )
     work_queue.name(inbox, read_name)
-    schedule_work_recovery(subject)
+    schedule_work_recovery(timer_subject)
     let initial =
       ActorState(
         crdt: crdt,
         config: config,
         pubsub: None,
         self_subject: Some(subject),
+        timer_subject: timer_subject,
         sync: None,
         references: dict.new(),
         owner_refs: dict.new(),
@@ -1087,8 +1097,8 @@ fn build_presence(
           |> process.select_monitors(RemoteReplicaDown)
           |> pubsub.selecting(subscriber, RemoteSync)
 
-        process.send(subject, BroadcastTick)
-        schedule_retirement_tick(subject)
+        process.send(timer_subject, BroadcastTick)
+        schedule_retirement_tick(timer_subject)
 
         actor.initialised(initial)
         |> actor.selecting(selector)
@@ -1794,10 +1804,7 @@ fn handle_message(
   case message {
     WorkAvailable -> handle_available_work(actor_state)
     WorkRecoveryTick -> {
-      case actor_state.self_subject {
-        Some(subject) -> schedule_work_recovery(subject)
-        None -> Nil
-      }
+      schedule_work_recovery(actor_state.timer_subject)
       handle_available_work(actor_state)
     }
     Observe(id, owner, worker, topic, events, failures, failure) -> {
@@ -1939,17 +1946,16 @@ fn handle_message(
       }
 
     BroadcastTick -> {
-      case actor_state.pubsub, actor_state.self_subject {
-        Some(pubsub_instance), Some(subject) -> {
+      case actor_state.pubsub {
+        Some(pubsub_instance) -> {
           let new_state = request_snapshots(actor_state, pubsub_instance)
           schedule_broadcast_tick(
-            subject,
+            actor_state.timer_subject,
             actor_state.config.broadcast_interval_ms,
           )
           continue_pubsub(new_state, actor_state, defer_snapshot_round)
         }
-        Some(_), None | None, Some(_) | None, None ->
-          actor.continue(actor_state)
+        None -> actor.continue(actor_state)
       }
     }
 
@@ -1976,10 +1982,7 @@ fn handle_message(
       }
     }
     RetirementTick -> {
-      case actor_state.self_subject {
-        Some(subject) -> schedule_retirement_tick(subject)
-        None -> Nil
-      }
+      schedule_retirement_tick(actor_state.timer_subject)
       continue_pubsub(retire_unavailable(actor_state), actor_state, fn(state) {
         state
         |> reconcile_membership(set.new())

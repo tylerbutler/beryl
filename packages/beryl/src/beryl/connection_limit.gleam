@@ -864,6 +864,14 @@ fn build(
     burst -> burst
   }
   actor.new_with_initialiser(1000, fn(subject) {
+    use #(timer_subject, _) <- result.try(
+      pin_subject(subject)
+      |> result.map_error(fn(error) {
+        case error {
+          Nil -> "Connection limiter timer owner unavailable"
+        }
+      }),
+    )
     let inbox =
       work_queue.new(queue_limits, overload.ConnectionQueue, False, fn() {
         process.send(subject, Drain(subject))
@@ -905,8 +913,8 @@ fn build(
         checkpoint_error_message(CheckpointHeirFailed(error))
       }),
     )
-    schedule_sweep(subject, rate_config)
-    schedule_queue_recovery(subject)
+    schedule_sweep(timer_subject, rate_config)
+    schedule_queue_recovery(timer_subject)
     let selector =
       process.new_selector()
       |> process.select(subject)
