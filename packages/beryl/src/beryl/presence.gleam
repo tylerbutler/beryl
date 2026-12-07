@@ -113,6 +113,8 @@ fn monotonic_time_ms() -> Int {
 /// - `RequestTimedOut` when the actor does not reply within the configured
 ///   timeout. Pending work is cancelled, but a running mutation may complete.
 /// - `OwnerUnavailable` when the queue owner exits while the caller waits.
+/// - `RequestInvalidTimeout(value)` when the configured timeout is outside
+///   1..4_294_967_295 ms. No request is constructed or admitted.
 ///
 /// An actor that is already unavailable can cause
 /// `AdmissionRejected(Unavailable)` during queue lookup.
@@ -458,7 +460,7 @@ pub opaque type Config {
 
 /// Errors from tracking a presence.
 pub type PresenceTrackError {
-  /// Admission failed, the actor exited, or the request timed out.
+  /// The timeout was invalid, admission failed, the actor exited, or the request timed out.
   TrackRequestFailed(overload.CallError)
   /// The CRDT did not expose its local clock after joining. Nothing changed.
   TrackInvalidCrdtState
@@ -470,7 +472,7 @@ pub type PresenceTrackError {
 pub type PresenceUpdateError {
   /// The reference is unknown, already removed, or was not returned by `track`.
   UnknownReference(reference: String)
-  /// Queue lookup or admission failed, the actor exited, or the request timed out.
+  /// The timeout was invalid, queue lookup or admission failed, the actor exited, or the request timed out.
   RequestFailed(overload.CallError)
   /// The CRDT did not expose its local clock after joining. The old reference remains valid.
   UpdateInvalidCrdtState
@@ -897,6 +899,11 @@ pub fn with_broadcast_interval(
 /// `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
 /// Pending work is cancelled, but running mutations may still complete.
 /// The default is 5000 ms.
+///
+/// The supported range is 1..4_294_967_295 ms. Other values are retained in
+/// the configuration. Mutations return `RequestInvalidTimeout(value)` before
+/// queue lookup, request construction, or admission. `track` wraps this error
+/// in `TrackRequestFailed`, and `update` in `RequestFailed`.
 pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   Config(..config, call_timeout_ms: timeout_milliseconds)
 }
@@ -1493,8 +1500,8 @@ fn meta_with_phx_ref(
 /// to that actor. The reference is also merged into object metas as `phx_ref` for
 /// Phoenix client compatibility.
 ///
-/// Returns `TrackRequestFailed` with `AdmissionRejected`, `OwnerUnavailable`,
-/// or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
+/// Returns `TrackRequestFailed` with `RequestInvalidTimeout`, `AdmissionRejected`,
+/// `OwnerUnavailable`, or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
 /// The timeout is 5 seconds by default. A timeout cancels pending work, but a
 /// running mutation may still complete.
 ///
@@ -1524,7 +1531,7 @@ pub fn track(
 /// or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
 /// unknown, already removed, or belongs to the internal runtime.
 ///
-/// `RequestFailed` wraps `AdmissionRejected`, `OwnerUnavailable`, or
+/// `RequestFailed` wraps `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or
 /// `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 /// `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
@@ -1547,7 +1554,7 @@ pub fn update(
 /// An unknown, already-removed, or runtime-owned reference is a no-op that returns
 /// `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 ///
-/// Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+/// Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
 /// directly. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack(
@@ -1563,7 +1570,7 @@ pub fn untrack(
 /// Replicated entries owned by another presence actor are not removed, even
 /// when they use the same session ID.
 ///
-/// Returns `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+/// Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
 /// directly. See **Mutation errors** on `Presence` for details.
 /// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack_all(
@@ -1773,6 +1780,13 @@ fn call(
   presence: Presence,
   request: fn(fn(reply) -> Nil) -> Message,
 ) -> Result(reply, overload.CallError) {
+  use <- bool.guard(
+    when: presence.call_timeout_ms <= 0
+      || presence.call_timeout_ms > 4_294_967_295,
+    return: internal.result_error(overload.RequestInvalidTimeout(
+      presence.call_timeout_ms,
+    )),
+  )
   use queue <- result.try(
     lookup_queue(presence)
     |> result.map_error(overload.AdmissionRejected),

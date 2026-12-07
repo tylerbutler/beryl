@@ -1017,6 +1017,7 @@ fn normal_close_race(checkpoint: fn(RaceStage, process.Pid) -> Nil) -> Nil {
       case beryl.stop(sockets) {
         Ok(Nil) | Error(beryl.NotRunning) -> Nil
         Error(beryl.StopTimeout) -> panic as "race fixture failed to stop"
+        Error(beryl.StopInvalidTimeout(_)) -> panic as "invalid stop timeout"
       }
     },
     fn() {
@@ -1154,6 +1155,7 @@ fn assert_terminal_fallback(
     fn() {
       case beryl.stop(sockets) {
         Ok(Nil) | Error(beryl.NotRunning) -> Nil
+        Error(beryl.StopInvalidTimeout(_)) -> panic as "invalid stop timeout"
         Error(beryl.StopTimeout) ->
           // Forced drain uses an unlinked closer: wait for its exact signal
           // before the fixture's final mailbox drain, including on failure.

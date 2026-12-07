@@ -65,10 +65,14 @@ pub type SnapshotError {
   RuntimeUnavailable
   RequestTimedOut
   AdmissionRejected(overload.AdmissionError)
+  InvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 Errors from a runtime snapshot request.
+
+ Exhaustive matches must include `InvalidTimeout`, although `get` uses
+ a fixed valid timeout.
 
 #### Constructors
 
@@ -95,6 +99,14 @@ AdmissionRejected(overload.AdmissionError)
 ```
 
 The request did not enter the runtime queue.
+
+##### `InvalidTimeout`
+
+```gleam
+InvalidTimeout(timeout_milliseconds: Int)
+```
+
+The internal request timeout was invalid; no request was admitted.
 
 ## Functions
 

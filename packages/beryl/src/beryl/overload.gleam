@@ -23,11 +23,16 @@ pub type AdmissionError {
 }
 
 /// A time-limited request failed before admission or while awaiting completion.
+///
+/// Exhaustive matches must include `RequestInvalidTimeout`. Internal callers
+/// with fixed valid timeouts must still preserve this error when forwarding it.
 pub type CallError {
   AdmissionRejected(AdmissionError)
   /// A timeout does not prove that the operation was not applied.
   RequestTimedOut
   OwnerUnavailable
+  /// A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
+  RequestInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// Owner-independent accounting. Bytes exclude opaque function environments.

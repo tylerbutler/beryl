@@ -1293,6 +1293,48 @@ pub fn configured_call_timeout_is_used_test() -> Nil {
   test_helper.kill_presence(tracker)
 }
 
+pub fn invalid_call_timeouts_do_not_admit_presence_mutations_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  list.each([-1, 0, 4_294_967_296, 5_184_000_000], fn(timeout) {
+    let diffs = process.new_subject()
+    let assert Ok(tracker) =
+      test_config("invalid-timeout")
+      |> presence.with_call_timeout(timeout)
+      |> presence.with_on_diff(fn(diff) { process.send(diffs, diff) })
+      |> presence.start
+    let monitors = test_helper.monitor_count(process.self())
+    let messages = test_helper.mailbox_length(process.self())
+    let assert Ok(before) = presence.queue_snapshot(tracker)
+    let failure = overload.RequestInvalidTimeout(timeout)
+    presence.track(tracker, "room:lobby", "user", "session", json.null())
+    |> should.equal(Error(presence.TrackRequestFailed(failure)))
+    presence.update(tracker, "missing", json.null())
+    |> should.equal(Error(presence.RequestFailed(failure)))
+    presence.untrack(tracker, "missing") |> should.equal(Error(failure))
+    presence.untrack_all(tracker, "session") |> should.equal(Error(failure))
+    presence.queue_snapshot(tracker) |> should.equal(Ok(before))
+    presence.list(tracker, "room:lobby") |> should.equal(Ok([]))
+    process.receive(diffs, 0) |> should.equal(Error(Nil))
+    test_helper.monitor_count(process.self()) |> should.equal(monitors)
+    test_helper.mailbox_length(process.self()) |> should.equal(messages)
+    test_helper.kill_presence(tracker)
+  })
+}
+
+pub fn maximum_call_timeout_allows_presence_mutations_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(tracker) =
+    test_config("maximum-timeout")
+    |> presence.with_call_timeout(4_294_967_295)
+    |> presence.start
+  let assert Ok(ref) =
+    presence.track(tracker, "room:lobby", "user", "session", json.null())
+  let assert Ok(updated) = presence.update(tracker, ref, json.object([]))
+  presence.untrack(tracker, updated) |> should.equal(Ok(Nil))
+  presence.untrack_all(tracker, "session") |> should.equal(Ok(Nil))
+  test_helper.kill_presence(tracker)
+}
+
 // ── multiple presence actors: independent, unnamed read tables ─────────────
 //
 // The read-model ETS table is created unnamed (no `named_table`) so

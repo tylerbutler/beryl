@@ -47,10 +47,24 @@ pub type CallError {
   CallUnavailable
   CallDown(reason: process.ExitReason)
   CallTimedOut
+  CallInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 A synchronous actor call could not obtain a reply.
+
+ Exhaustive matches must include `CallInvalidTimeout`, even when the
+ configured timeout is known to be valid.
+
+#### Constructors
+
+##### `CallInvalidTimeout`
+
+```gleam
+CallInvalidTimeout(timeout_milliseconds: Int)
+```
+
+The timeout is outside the supported range of 1..4_294_967_295 ms.
 
 <div class="api-entry-anchor" id="api-type-operationfailure" aria-hidden="true"></div>
 

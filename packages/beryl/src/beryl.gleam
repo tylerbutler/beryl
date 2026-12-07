@@ -805,6 +805,7 @@ pub type StatsError {
   StatsRuntimeUnavailable
   StatsRequestTimedOut
   StatsAdmissionRejected(overload.AdmissionError)
+  StatsInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// The wire codec configured for this system.
@@ -882,6 +883,9 @@ pub type ConnectionLimit {
 }
 
 /// Errors when stopping a beryl system with [`stop`](#stop).
+///
+/// Exhaustive matches must include `StopInvalidTimeout`, although `stop`
+/// uses a fixed valid timeout.
 pub type StopError {
   /// The handle referred to a system that was not running: it was never
   /// started (for example, a `supervised` handle whose supervisor was never
@@ -891,6 +895,8 @@ pub type StopError {
   /// The runtime did not acknowledge the stop request within the shutdown
   /// window. The system may still be terminating.
   StopTimeout
+  /// The internal stop request timeout was invalid; no request was admitted.
+  StopInvalidTimeout(timeout_milliseconds: Int)
 }
 
 /// Validate a [`Config`](#config) without starting processes or allocating
@@ -1318,6 +1324,8 @@ fn finish_socket_admission(
         overload.AdmissionRejected(reason) -> overload.describe(reason)
         overload.OwnerUnavailable -> "runtime owner exited"
         overload.RequestTimedOut -> "request timed out"
+        overload.RequestInvalidTimeout(timeout) ->
+          "invalid request timeout: " <> int.to_string(timeout) <> " ms"
       }
       logger
       |> log.warn("Socket admission failed", [#("reason", reason)])
@@ -1452,6 +1460,8 @@ fn app_handle(
               Error(StatsAdmissionRejected(error))
             Error(overload.RequestTimedOut) -> Error(StatsRequestTimedOut)
             Error(overload.OwnerUnavailable) -> Error(StatsRuntimeUnavailable)
+            Error(overload.RequestInvalidTimeout(timeout)) ->
+              Error(StatsInvalidTimeout(timeout))
           }
       }
     },
@@ -1497,6 +1507,8 @@ fn request_runtime_stop(
     Error(overload.AdmissionRejected(_)) | Error(overload.OwnerUnavailable) ->
       internal.result_error(NotRunning)
     Error(overload.RequestTimedOut) -> internal.result_error(StopTimeout)
+    Error(overload.RequestInvalidTimeout(timeout)) ->
+      internal.result_error(StopInvalidTimeout(timeout))
     Ok(#(app_supervisor.StopAccepted, owner)) -> {
       let monitor = process.monitor(owner)
       let selector = process.new_selector() |> process.select(finished)
