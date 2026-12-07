@@ -3,6 +3,9 @@
 //// A small tracker process serializes mutations and monitors each session's
 //// owner. Counts read ETS directly. Roster publication uses normal beryl
 //// broadcasts and can be deferred until a join has committed.
+////
+//// Counts and snapshots scan keys across all topics. Snapshots filter and
+//// project inside ETS, so only the requested topic's payloads are copied.
 
 import beryl
 import beryl/overload
