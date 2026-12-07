@@ -29,6 +29,7 @@ const recovery_delay_ms = 10
 /// A handle to one scope's local membership actor.
 pub opaque type Registry {
   Registry(
+    owner: process.Pid,
     subject: process.Subject(Message),
     readiness: pubsub_native.Readiness,
   )
@@ -124,9 +125,11 @@ pub fn start(
   scope: atom.Atom,
 ) -> Result(actor.Started(Registry), actor.StartError) {
   actor.new_with_initialiser(call_timeout_ms, fn(_default_subject) {
+    let owner = process.self()
     let registry =
       Registry(
-        subject: registry_subject(process.self()),
+        owner: owner,
+        subject: registry_subject(owner),
         readiness: pubsub_native.new_readiness(),
       )
     schedule_recovery(State(
@@ -158,19 +161,16 @@ fn registry_subject(pid: process.Pid) -> process.Subject(Message) {
   pubsub_native.subject_for_pid(pid, atom.create("pubsub_memberships"))
 }
 
-/// Return the process that owns a registry.
+/// Return the original process that owns a registry, even after it exits.
 pub fn pid(registry: Registry) -> process.Pid {
-  let assert Ok(pid) = process.subject_owner(registry.subject)
-  pid
+  registry.owner
 }
 
 // nolint: unused_exports -- query compatibility adapter invoked from Erlang
 /// Check whether the registry process is alive.
 pub fn is_alive(registry: Registry) -> Bool {
-  case process.subject_owner(registry.subject) {
-    Ok(owner) -> pubsub_native.is_local_pid(owner) && process.is_alive(owner)
-    Error(Nil) -> False
-  }
+  let owner = pid(registry)
+  pubsub_native.is_local_pid(owner) && process.is_alive(owner)
 }
 
 /// Wait until the registry has synchronised with a stable `pg` generation.

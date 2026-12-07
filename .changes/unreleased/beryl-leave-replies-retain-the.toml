@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Leave replies retain the pending join reference.
+
+Leave replies during authorization, admission, and cleanup now include the
+matched join reference. Clients can correlate these replies with the channel
+instance they are leaving. Established channel replies and stale-reference
+rejection are unchanged.
+'''

@@ -16,9 +16,13 @@ create(Name, Type, Access, Named, ReadConcurrency, WriteConcurrency, Heir) ->
                     {error, Error};
                 {ok, HeirOption} ->
                     RequestedAccess = table_access(Access),
+                    InitialAccess = case RequestedAccess of
+                        private -> private;
+                        _ -> protected
+                    end,
                     Options0 = [
                         table_type(Type),
-                        private,
+                        InitialAccess,
                         {read_concurrency, ReadConcurrency},
                         {write_concurrency, WriteConcurrency}
                     ],
@@ -26,8 +30,9 @@ create(Name, Type, Access, Named, ReadConcurrency, WriteConcurrency, Heir) ->
                         true -> [named_table | Options0];
                         false -> Options0
                     end,
-                    %% Keep the table private until its TID is captured. Then
-                    %% publish requested access and its heir in one setopts call.
+                    %% Deny external writes until the TID is captured. Shared
+                    %% tables start protected so ETS honors concurrency flags.
+                    %% Publish requested access and heir in one setopts call.
                     Created = try ets:new(AtomName, Options1) of
                         Table when is_atom(Table) ->
                             %% A name can be reused after deletion; retain the instance.
@@ -199,8 +204,8 @@ finish_creation(Table, HeirOption, Access) ->
         true -> {ok, Table}
     catch
         error:badarg ->
-            %% A failed setopts leaves the table private, so only its creator
-            %% can delete it. Clean up this exact TID, never the reusable name.
+            %% A failed setopts leaves the table private or protected, so only
+            %% its creator can delete it. Clean up the exact TID, never the name.
             case delete(Table) of
                 {ok, nil} ->
                     case HeirOption of

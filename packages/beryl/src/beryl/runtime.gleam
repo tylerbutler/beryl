@@ -1090,6 +1090,14 @@ fn handle_queued_work(
     }
     Error(work_queue.Empty) ->
       case state.role, work_queue.is_open(state.inbox) {
+        RouterRole(socket_actors:, stop_reply: Some(reply), ..), _ ->
+          case dict.is_empty(socket_actors) {
+            True -> {
+              process.send(reply, app_supervisor.StopCompleted)
+              actor.stop()
+            }
+            False -> actor.continue(state)
+          }
         SocketActorRole(phase: Active, ..), False ->
           disconnect_socket_actor(state)
         _, _ -> actor.continue(state)
@@ -1584,10 +1592,7 @@ fn remove_socket_actor(
         )
       case stop_reply, dict.is_empty(socket_actors) {
         None, True | None, False -> actor.continue(state)
-        Some(reply), True -> {
-          process.send(reply, app_supervisor.StopCompleted)
-          actor.stop()
-        }
+        Some(_), True -> handle_queued_work(state)
         Some(_), False -> {
           // A crash during drain phase one would otherwise leave the router
           // waiting on a `StopPhaseDone` that never arrives.
@@ -2646,8 +2651,8 @@ const stop_drain_timeout_ms = 2000
 ///
 /// The router casts `StopSocketActor` rather than calling, so a socket
 /// actor's teardown broadcasts and index updates still route through this
-/// mailbox. The router answers `reply` once the last `SocketClosed` lands,
-/// or kills the survivors at `stop_drain_timeout_ms`.
+/// mailbox. The router answers `reply` once the last `SocketClosed` lands
+/// and its accepted queue items drain, or times out at `stop_drain_timeout_ms`.
 fn begin_router_stop(
   state: State(model, message),
   reply: Subject(app_supervisor.StopCompletion),
@@ -2659,10 +2664,6 @@ fn begin_router_stop(
       |> log.info("Runtime stopping", [
         #("socket_count", int.to_string(dict.size(socket_actors))),
       ])
-      use <- bool.lazy_guard(when: dict.is_empty(socket_actors), return: fn() {
-        process.send(reply, app_supervisor.StopCompleted)
-        actor.stop()
-      })
       dict.values(socket_actors)
       |> list.each(fn(ref) { process.send(ref.subject, FinalizeForStop) })
       let _timer =
@@ -2671,13 +2672,16 @@ fn begin_router_stop(
           stop_drain_timeout_ms,
           StopTimedOut,
         )
-      actor.continue(
+      let state =
         State(
           ..state,
           stopping: True,
           role: RouterRole(..role, stop_reply: Some(reply)),
-        ),
-      )
+        )
+      case dict.is_empty(socket_actors) {
+        True -> handle_queued_work(state)
+        False -> actor.continue(state)
+      }
     }
   }
 }

@@ -30,6 +30,46 @@ fn check_invalid_names() -> Nil
 @external(erlang, "heirloom_test_ffi", "check_recipient_death_during_transfer")
 fn check_recipient_death_during_transfer(check: fn(process.Pid) -> Nil) -> Nil
 
+@external(erlang, "heirloom_test_ffi", "check_concurrency_flags")
+fn check_concurrency_flags(
+  create: fn(heirloom.Access, Bool, Bool, Bool) ->
+    Result(heirloom.Table(String, String), heirloom.CreateError),
+) -> Nil
+
+pub fn heirloom_preserves_native_concurrency_flags_test() -> Nil {
+  check_concurrency_flags(fn(access, named, read, write) {
+    let specification =
+      heirloom.new("heirloom_native_flags", heirloom.Set)
+      |> heirloom.with_access(access)
+      |> heirloom.with_read_concurrency(read)
+      |> heirloom.with_write_concurrency(write)
+    let specification = case named {
+      True -> heirloom.with_named_table(specification)
+      False -> specification
+    }
+    heirloom.create(specification)
+  })
+}
+
+@external(erlang, "heirloom_test_ffi", "check_setup_write_denial")
+fn check_setup_write_denial(
+  create: fn(heirloom.Access, Bool) ->
+    Result(heirloom.Table(String, String), heirloom.CreateError),
+) -> Nil
+
+pub fn heirloom_denies_external_writes_during_setup_test() -> Nil {
+  check_setup_write_denial(fn(access, named) {
+    let specification =
+      heirloom.new("heirloom_setup_write_denial", heirloom.Set)
+      |> heirloom.with_access(access)
+    let specification = case named {
+      True -> heirloom.with_named_table(specification)
+      False -> specification
+    }
+    heirloom.create(specification)
+  })
+}
+
 fn table(name: String) -> heirloom.Table(String, String) {
   let assert Ok(table) = heirloom.create(heirloom.new(name, heirloom.Set))
   table

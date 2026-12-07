@@ -700,7 +700,6 @@ pub fn join_wire_key(
   }
 }
 
-// nolint: unused_exports -- host API used by beryl's cleanup interpreter
 /// Retrieve the current generation-scoped cleanup barrier.
 pub fn pending_cleanup(
   state: State,
@@ -856,7 +855,7 @@ fn receive(
       let acknowledgment = case reference {
         Some(_) -> [
           Send(ReplyMessage(
-            joined_reference(state, topic),
+            instance_reference(state, topic),
             reference,
             topic,
             StatusOk,
