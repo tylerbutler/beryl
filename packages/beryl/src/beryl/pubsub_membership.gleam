@@ -2,6 +2,7 @@
 ////
 //// This internal actor records each local subscriber owner's topics and
 //// restores live memberships after the scope's `pg` process restarts.
+//// Recovery reads each topic once and batches its missing live owners.
 //// Owner monitors remove normal stale state. Full owner liveness checks run
 //// only during recovery, so healthy membership operations stay independent
 //// of the total subscriber count.
@@ -616,12 +617,28 @@ fn replay_owners(
   scope: atom.Atom,
   owners: Dict(process.Pid, Owner),
 ) -> Result(Nil, RegistryError) {
-  dict.fold(owners, Ok(Nil), fn(result, _, owner) {
-    use _ <- result.try(result)
-    list.fold(set.to_list(owner.topics), Ok(Nil), fn(result, topic) {
-      use _ <- result.try(result)
-      join_once(scope, topic, owner.pid)
+  let topics =
+    dict.fold(owners, dict.new(), fn(topics, _, owner) {
+      set.fold(owner.topics, topics, fn(topics, topic) {
+        dict.upsert(topics, topic, fn(members) {
+          [owner.pid, ..option.unwrap(members, [])]
+        })
+      })
     })
+  dict.fold(topics, Ok(Nil), fn(result, topic, desired) {
+    use _ <- result.try(result)
+    use members <- result.try(
+      pubsub_native.try_local_members(scope, topic)
+      |> result.map_error(PgUnavailable),
+    )
+    let existing = set.from_list(members)
+    let missing = list.filter(desired, fn(pid) { !set.contains(existing, pid) })
+    case missing {
+      [] -> Ok(Nil)
+      _ ->
+        pubsub_native.try_join_many(scope, topic, missing)
+        |> result.map_error(PgUnavailable)
+    }
   })
 }
 
