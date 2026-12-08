@@ -8,6 +8,7 @@
 import app_test_helper
 import beryl
 import beryl/connection_limit
+import beryl/endpoint
 import beryl/overload
 import beryl/socket
 import beryl/transport
@@ -175,6 +176,40 @@ pub fn dead_checkpoint_recipient_leaves_table_available_test() -> Nil {
   table |> should.equal(original)
   let assert Ok(Nil) = heirloom.give_away(table, owner, False)
   checkpoint_manager_sync(owner)
+}
+
+pub fn captured_checkpoint_claim_cannot_reach_replacement_manager_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let name = process.new_name("checkpoint_endpoint_fixture")
+  let assert Ok(first) = connection_limit.start_checkpoint_manager(name)
+  let assert Ok(#(captured, owner)) =
+    endpoint.capture(process.named_subject(name))
+  captured |> should.equal(first.data)
+  owner |> should.equal(first.pid)
+  kill_fixture(owner)
+  endpoint.lookup(name) |> should.equal(Error(Nil))
+  let assert Ok(second) = connection_limit.start_checkpoint_manager(name)
+  connection_limit.claim_checkpoint(captured, process.self())
+  checkpoint_manager_sync(second.pid)
+  process.new_selector()
+  |> heirloom.select_transfers(decode.bool, fn(transfer) {
+    let transfer: Result(
+      heirloom.Transfer(String, CheckpointValue, Bool),
+      heirloom.TransferDecodeError,
+    ) = transfer
+    transfer
+  })
+  |> process.selector_receive(0)
+  |> should.equal(Error(Nil))
+  let assert Ok(#(current, current_owner)) = endpoint.lookup(name)
+  current_owner |> should.equal(second.pid)
+  connection_limit.claim_checkpoint(current, process.self())
+  let #(table, established) = receive_checkpoint(current_owner)
+  established |> should.be_false
+  let assert Ok(Nil) = heirloom.give_away(table, current_owner, False)
+  checkpoint_manager_sync(current_owner)
+  kill_fixture(current_owner)
 }
 
 pub fn fresh_checkpoint_survives_exit_before_initial_write_test() -> Nil {

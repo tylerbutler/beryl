@@ -139,6 +139,9 @@ with_suspended(Pid, Action) ->
 %% resumes the router and removes its private reply alias and monitor.
 recovery_wake_counts(Router) ->
     {registered_name, Name} = process_info(Router, registered_name),
+    %% Queue wakes use the actor-published PID subject, not the named ingress.
+    {ok, {{subject, Router, WakeTag}, Router}} = beryl_endpoint_ffi:lookup(Name),
+    true = is_reference(WakeTag),
     {ok, Queue = {_, Router, _, _, _, _, _}} =
         beryl_work_queue_ffi:lookup(Name),
     Alias = erlang:alias(),
@@ -148,13 +151,13 @@ recovery_wake_counts(Router) ->
         with_suspended(Router, fun() ->
             {ok, {occupancy, router_queue, 0, 0, _, _, _, _, _, _, _}} =
                 beryl_work_queue_ffi:snapshot(Queue),
-            0 = work_available_count(Router, Name),
+            0 = work_available_count(Router, WakeTag),
             lists:foreach(fun(_) ->
                 Router ! {Name, work_recovery_tick}
             end, lists:seq(1, 4)),
             lists:foreach(fun(Index) ->
                 Reply = fun(_) ->
-                    Count = work_available_count(self(), Name),
+                    Count = work_available_count(self(), WakeTag),
                     Alias ! {Tag, Index, Count},
                     nil
                 end,
@@ -162,7 +165,7 @@ recovery_wake_counts(Router) ->
                     Queue, {get_stats, Reply})
             end, lists:seq(1, 8)),
             %% All publications share the real queue's single notification.
-            1 = work_available_count(Router, Name)
+            1 = work_available_count(Router, WakeTag)
         end),
         Deadline = erlang:monotonic_time(millisecond) + 1000,
         Counts = [receive
@@ -193,9 +196,9 @@ recovery_wake_counts(Router) ->
         flush_recovery_wake_replies(Tag)
     end.
 
-work_available_count(Pid, Name) ->
+work_available_count(Pid, WakeTag) ->
     {messages, Messages} = process_info(Pid, messages),
-    length([ok || {Tag, work_available} <- Messages, Tag =:= Name]).
+    length([ok || {Tag, work_available} <- Messages, Tag =:= WakeTag]).
 
 flush_recovery_wake_replies(Tag) ->
     receive

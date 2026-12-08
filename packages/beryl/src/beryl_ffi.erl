@@ -2,7 +2,7 @@
 -export([logging_debug_enabled/0,
          rescue/1,
          actor_call/3, with_reply_subject/1,
-         pin_subject/1, consume_work_available/1]).
+         consume_work_available/1]).
 
 logging_debug_enabled() ->
     %% Palabres uses metadata-free logger:log/2, not a module-level macro.
@@ -12,18 +12,8 @@ logging_debug_enabled() ->
         _ -> false
     end.
 
-%% Resolve once and retain the existing subject tag. Sending to this captured
-%% pid after an exit is safe and cannot reach a replacement registered name.
-pin_subject({named_subject, Name}) when is_atom(Name) ->
-    case erlang:whereis(Name) of
-        undefined -> {error, nil};
-        Pid -> {ok, {{subject, Pid, Name}, Pid}}
-    end;
-pin_subject({subject, Pid, _Tag} = Subject) when is_pid(Pid) ->
-    {ok, {Subject, Pid}}.
-
 %% Receive in the owning actor only. Named subjects use the name as their
-%% envelope tag, including after pin_subject/1 captures their owner pid.
+%% envelope tag.
 %% Leave queue notification state and every other runtime message untouched.
 consume_work_available({named_subject, Name}) when is_atom(Name) ->
     consume_work_available_tag(Name);

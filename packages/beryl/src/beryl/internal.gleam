@@ -2,17 +2,8 @@
 //// Not part of the public API.
 
 import beryl/log.{type Logger}
-import gleam/erlang/process
 import gleam/int
 import gleam/string
-
-/// Retain the receiver tag and resolve the current owner once.
-/// Return an error if a named subject has no registered owner.
-@external(erlang, "beryl_ffi", "pin_subject")
-@internal
-pub fn pin_subject(
-  subject: process.Subject(message),
-) -> Result(#(process.Subject(message), process.Pid), Nil)
 
 /// Logging verbosity for beryl's internal helpers.
 pub type LogLevel =
