@@ -1,9 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = '''
-#### PubSub releases unused owner state.
-
-Owners with no desired topics no longer retain membership monitors. When a
-subscribed owner exits, its pending leaves are removed without discarding
-other owners' leave requests during scope recovery.
-'''
