@@ -1,12 +1,15 @@
 import beryl/overload
 import beryl/presence
+import beryl/wire
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/otp/static_supervisor
+import gleam/result
 import gleam/string
 import gleeunit/should
 import test_helper
@@ -48,6 +51,174 @@ fn test_config(replica: String) -> presence.Config {
   presence.default_config(replica)
 }
 
+@external(erlang, "beryl_presence_metadata_ffi", "normalize")
+fn normalize_metadata(
+  encoded: String,
+  reference: String,
+) -> Result(Option(json.Json), Nil)
+
+// Keep the previous typed conversion as an exact canonical-output oracle.
+fn canonical_metadata(encoded: String, reference: String) -> json.Json {
+  let assert Ok(fields) =
+    json.parse(encoded, decode.dict(decode.string, decode.dynamic))
+  let assert Ok(converted) =
+    fields
+    |> dict.delete("phx_ref")
+    |> dict.to_list
+    |> list.try_map(fn(field) {
+      wire.dynamic_to_json(field.1)
+      |> result.map(fn(value) { #(field.0, value) })
+    })
+  converted
+  |> list.append([#("phx_ref", json.string(reference))])
+  |> json.object
+}
+
+pub fn metadata_normalization_matches_typed_conversion_test() -> Nil {
+  let reference = "server-\"ref\\\nλ"
+  let large_object =
+    int.range(0, 40, [], fn(fields, index) {
+      [#(string.repeat("k", index), json.int(index)), ..fields]
+    })
+    |> json.object
+    |> json.to_string
+  list.each(
+    [
+      "{}",
+      "{\"phx_ref\":\"old\",\"integer\":1,\"float\":1.0,\"exponent\":1e2,\"negative_zero\":-0.0,\"large\":123456789012345678901234567890}",
+      "{\"text\":\"\\u03bb\\n\\\"\\\\\",\"empty_object\":{},\"empty_array\":[],\"values\":[true,false,null,0,0.0]}",
+      "{\"duplicate\":0,\"duplicate\":1.0,\"nested\":{\"key\":false,\"key\":null},\"phx_ref\":1,\"phx_ref\":[]}",
+      large_object,
+    ],
+    fn(encoded) {
+      let assert Ok(Some(normalized)) = normalize_metadata(encoded, reference)
+      json.to_string(normalized)
+      |> should.equal(json.to_string(canonical_metadata(encoded, reference)))
+    },
+  )
+}
+
+pub fn metadata_normalization_checks_json_before_non_object_fallback_test() -> Nil {
+  list.each(["", "{", "[", "null trailing", "{\"phx_ref\":}"], fn(encoded) {
+    normalize_metadata(encoded, "server") |> should.equal(Error(Nil))
+  })
+  list.each(
+    [" null ", "true", "123", "1.0", "\"\\u03bb\"", "[1,{\"a\":2}]"],
+    fn(encoded) {
+      normalize_metadata(encoded, "server") |> should.equal(Ok(None))
+    },
+  )
+}
+
+pub fn metadata_normalization_enforces_per_field_container_budget_test() -> Nil {
+  list.each(["[", "{\"nested\":"], fn(open) {
+    let close = case open {
+      "[" -> "]"
+      _ -> "}"
+    }
+    let boundary = string.repeat(open, 64) <> "null" <> string.repeat(close, 64)
+    let too_deep = open <> boundary <> close
+    // OTP's first duplicate wins, and phx_ref is removed before validation.
+    let encoded =
+      "{\"value\":"
+      <> boundary
+      <> ",\"value\":"
+      <> too_deep
+      <> ",\"phx_ref\":"
+      <> too_deep
+      <> "}"
+    let assert Ok(Some(normalized)) = normalize_metadata(encoded, "server")
+    json.to_string(normalized)
+    |> should.equal(json.to_string(canonical_metadata(encoded, "server")))
+    normalize_metadata("{\"value\":" <> too_deep <> "}", "server")
+    |> should.equal(Error(Nil))
+  })
+}
+
+pub fn non_object_metadata_retains_original_json_value_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(tracker) = presence.start(test_config("original-metadata"))
+  let deep_array =
+    list.fold(list.repeat(Nil, 65), json.null(), fn(value, _) {
+      json.preprocessed_array([value])
+    })
+  list.each(
+    [
+      json.null(),
+      json.bool(True),
+      json.int(1),
+      json.float(1.0),
+      json.string("λ\n"),
+      json.preprocessed_array([json.object([#("x", json.int(1))])]),
+      deep_array,
+    ],
+    fn(metadata) {
+      let assert Ok(reference) =
+        presence.track(tracker, "room:original", "user", "session", metadata)
+      let assert Ok([entry]) = presence.list(tracker, "room:original")
+      entry.metadata |> should.equal(metadata)
+      presence.untrack(tracker, reference) |> should.equal(Ok(Nil))
+    },
+  )
+  test_helper.kill_presence(tracker)
+}
+
+pub fn topic_projection_preserves_duplicate_metas_and_batch_order_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let diffs = process.new_subject()
+  let assert Ok(tracker) =
+    presence.start(
+      test_config("topic-projection")
+      |> presence.with_on_diff(fn(diff) { process.send(diffs, diff) }),
+    )
+  let assert Ok(first) =
+    presence.track(tracker, "room:hot", "same", "session", json.null())
+  let assert Ok(second) =
+    presence.track(tracker, "room:hot", "same", "session", json.null())
+  let assert Ok(third) =
+    presence.track(tracker, "room:hot", "third", "session", json.null())
+  let assert Ok(unrelated) =
+    presence.track(tracker, "room:other", "other", "session", json.null())
+  list.each(list.repeat(Nil, 4), fn(_) {
+    let assert Ok(_) = process.receive(diffs, 1000)
+    Nil
+  })
+  presence.count(tracker, "room:hot") |> should.equal(Ok(3))
+  let assert Ok(entries) = presence.list(tracker, "room:hot")
+  entries
+  |> list.filter(fn(entry) { entry.key == "same" })
+  |> list.length
+  |> should.equal(2)
+  let reply = process.new_subject()
+  presence.untrack_async(
+    tracker,
+    [third, first, third, "absent"],
+    "ordered",
+    1,
+    reply,
+  )
+  |> should.equal(Ok(Nil))
+  process.receive(reply, 1000)
+  |> should.equal(Ok(presence.MutationAck("ordered", 1, presence.Untracked)))
+  let assert Ok(removed) = process.receive(diffs, 1000)
+  presence.diff_leaves(removed, "room:hot")
+  |> list.map(fn(entry) { entry.key })
+  |> should.equal(["third", "same"])
+  presence.count(tracker, "room:hot") |> should.equal(Ok(1))
+  let assert Ok([remaining]) = presence.list(tracker, "room:hot")
+  remaining.key |> should.equal("same")
+  presence.count(tracker, "room:other") |> should.equal(Ok(1))
+  presence.untrack_all(tracker, "session") |> should.equal(Ok(Nil))
+  let assert Ok(_) = process.receive(diffs, 1000)
+  list.each([first, second, third, unrelated], fn(reference) {
+    presence.untrack(tracker, reference) |> should.equal(Ok(Nil))
+  })
+  presence.list(tracker, "room:hot") |> should.equal(Ok([]))
+  presence.list(tracker, "room:other") |> should.equal(Ok([]))
+  process.receive(diffs, 0) |> should.equal(Error(Nil))
+  test_helper.kill_presence(tracker)
+}
+
 pub fn deep_metadata_rejection_does_not_publish_or_replace_test() -> Nil {
   use <- test_helper.with_isolated_caller(5000)
   let diffs = process.new_subject()
@@ -62,7 +233,7 @@ pub fn deep_metadata_rejection_does_not_publish_or_replace_test() -> Nil {
     })
   let metadata =
     json.object([
-      #("phx_ref", json.string("client-ref")),
+      #("phx_ref", nested),
       #("value", nested),
     ])
   // Every field is convertible at depth 64, but not at depth 65.

@@ -1,5 +1,6 @@
 -module(beryl_connection_limit_ffi).
--export([cancel/3, first_cancelled/1, remove_cancelled/2]).
+-export([cancel/3, first_cancelled/1, remove_cancelled/2,
+         checkpoint_entries/1, remove_checkpoint_entry/2]).
 
 %% The manager-owned public ordered_set contains only {cancelled, Ref} keys
 %% with opaque Atomic values directly, never checkpoint state.
@@ -38,6 +39,27 @@ first_cancelled(Table) ->
     {ok, nil} | {error, table_does_not_exist | access_denied}.
 remove_cancelled(Table, Ref) ->
     try ets:delete(Table, {cancelled, Ref}) of
+        true -> {ok, nil}
+    catch
+        error:badarg -> table_error(Table)
+    end.
+
+%% The worker owns this private set. Preserve typed keys and values exactly;
+%% Gleam recovery validates which key/value constructors may occur together.
+-spec checkpoint_entries(ets:table()) ->
+    {ok, [{term(), term()}]} | {error, table_does_not_exist | access_denied}.
+checkpoint_entries(Table) ->
+    try ets:tab2list(Table) of
+        Entries -> {ok, Entries}
+    catch
+        error:badarg -> table_error(Table)
+    end.
+
+%% Deleting an absent row is successful, like ets:delete/2.
+-spec remove_checkpoint_entry(ets:table(), term()) ->
+    {ok, nil} | {error, table_does_not_exist | access_denied}.
+remove_checkpoint_entry(Table, Key) ->
+    try ets:delete(Table, Key) of
         true -> {ok, nil}
     catch
         error:badarg -> table_error(Table)

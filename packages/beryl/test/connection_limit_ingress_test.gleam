@@ -35,6 +35,12 @@ fn publish_cancellation(permit: connection_limit.Permit) -> Nil
 @external(erlang, "beryl_connection_limit_test_ffi", "no_op_turns")
 fn no_op_turns(limiter: process.Pid) -> Nil
 
+@external(erlang, "beryl_connection_limit_test_ffi", "measure_checkpoint")
+fn measure_checkpoint(
+  limiter: process.Pid,
+  action: fn() -> Nil,
+) -> #(Int, Int, Int)
+
 fn start_many() -> beryl.Sockets {
   let assert Ok(sockets) =
     app_test_helper.start_app(
@@ -533,4 +539,121 @@ pub fn replacement_rejects_unacknowledged_reply_from_old_limiter_test() -> Nil {
   transport.release_connection_slot(permit)
   wait_empty(sockets)
   beryl.stop(sockets) |> should.equal(Ok(Nil))
+}
+
+pub fn checkpoint_updates_stay_small_as_holder_count_grows_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(15_000)
+  list.each([1, 16, 128], fn(holders) {
+    let sockets = start_many()
+    let held =
+      list.repeat(Nil, holders)
+      |> list.index_map(fn(_, index) {
+        let assert Ok(permit) =
+          connection_limit.acquire_optional(
+            beryl.configured_connection_limiter(sockets),
+            int.to_string(index),
+          )
+        permit
+      })
+    wait_empty(sockets)
+    let assert Ok(limiter) = beryl.app_limiter_pid(sockets)
+    sync(limiter)
+    let #(writes, deletes, largest) =
+      measure_checkpoint(limiter, fn() {
+        let assert Ok(permit) =
+          connection_limit.acquire_optional(
+            beryl.configured_connection_limiter(sockets),
+            "changed",
+          )
+        let bound = process.new_subject()
+        let owner =
+          process.spawn(fn() {
+            let finish = process.new_subject()
+            process.send(bound, #(
+              connection_limit.bind_optional(permit),
+              finish,
+            ))
+            process.receive(finish, 5000) |> should.equal(Ok(Nil))
+          })
+        let assert Ok(#(Ok(Nil), finish)) = process.receive(bound, 1000)
+        // Return ownership before letting the temporary owner exit.
+        connection_limit.bind_optional(permit) |> should.equal(Ok(Nil))
+        process.send(finish, Nil)
+        test_helper.wait_until(fn() { !process.is_alive(owner) }, 1000, 1)
+        connection_limit.release_optional(permit)
+        sync(limiter)
+      })
+    writes |> should.equal(3)
+    deletes |> should.equal(1)
+    // One reservation, not the registry; allow for opaque token internals.
+    should.be_true(largest < 128)
+    list.each(held, connection_limit.release_optional)
+    beryl.stop(sockets) |> should.equal(Ok(Nil))
+  })
+}
+
+pub fn cancellation_batches_preserve_counts_across_restart_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(15_000)
+  list.each([False, True], fn(restart) {
+    let assert Ok(sockets) =
+      app_test_helper.start_app(
+        beryl.config(wire.phoenix_codec())
+          |> beryl.with_max_connections(33)
+          |> beryl.with_max_connections_per_ip(1),
+        init: fn(_) { #(Nil, []) },
+        update: fn(model: Nil, _: socket.Input(Nil)) { socket.Next(model, []) },
+      )
+    let cancelled =
+      list.repeat(Nil, 32)
+      |> list.index_map(fn(_, index) {
+        let assert Ok(option.Some(permit)) =
+          connection_limit.acquire_optional(
+            beryl.configured_connection_limiter(sockets),
+            int.to_string(index),
+          )
+        permit
+      })
+    let assert Ok(held) = transport.acquire_connection_slot(sockets, "held")
+    wait_empty(sockets)
+    let assert Ok(old_limiter) = beryl.app_limiter_pid(sockets)
+    test_helper.suspend_process(old_limiter)
+    list.each(cancelled, publish_cancellation)
+    case restart {
+      False -> test_helper.resume_process(old_limiter)
+      True -> {
+        process.kill(old_limiter)
+        test_helper.wait_until(
+          fn() {
+            case beryl.app_limiter_pid(sockets) {
+              Ok(replacement) -> replacement != old_limiter
+              Error(Nil) -> False
+            }
+          },
+          1000,
+          1,
+        )
+      }
+    }
+    let assert Ok(limiter) = beryl.app_limiter_pid(sockets)
+    recover_queue(limiter)
+    let replacements =
+      list.repeat(Nil, 32)
+      |> list.index_map(fn(_, index) {
+        let assert Ok(permit) =
+          transport.acquire_connection_slot(sockets, int.to_string(index))
+        permit
+      })
+    list.each(cancelled, fn(permit) {
+      connection_limit.release_optional(option.Some(permit))
+    })
+    transport.acquire_connection_slot(sockets, "held")
+    |> should.equal(Error(Nil))
+    transport.acquire_connection_slot(sockets, "extra")
+    |> should.equal(Error(Nil))
+    list.each(replacements, transport.release_connection_slot)
+    transport.release_connection_slot(held)
+    beryl.stop(sockets) |> should.equal(Ok(Nil))
+  })
 }

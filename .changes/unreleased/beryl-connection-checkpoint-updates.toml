@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Performance"
+body = '''
+#### Connection checkpoint updates no longer copy all holders.
+
+Connection admission, ownership transfer, and release now checkpoint only the
+changed reservation and rate bucket. Connection churn no longer copies the
+full holder registry on each update. Worker restarts still recover connection
+counts, ownership, and rate history.
+'''

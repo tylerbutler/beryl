@@ -18,15 +18,135 @@ import beryl/pubsub_native
 import gleam/dict.{type Dict}
 import gleam/erlang/atom
 import gleam/erlang/process
+import gleam/erlang/reference
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
 import gleam/set.{type Set}
+import rasa/atomic
+import rasa/table
 
 const call_timeout_ms = 5000
 
 const recovery_delay_ms = 10
+
+/// Latest topic intent owned by one runtime router.
+///
+/// Both tables belong to the producer and die with it. Only that producer
+/// writes desired membership. One serial consumer acknowledges delta versions.
+pub opaque type Intent {
+  Intent(
+    desired: table.Table(String, Nil),
+    owner: process.Pid,
+    notify: atomic.Atomic,
+    delta: table.Table(String, #(reference.Reference, Bool)),
+  )
+}
+
+/// Create coalesced intent storage owned by the calling router.
+pub fn new_intent() -> Intent {
+  Intent(
+    desired: table.new() |> table.build,
+    owner: process.self(),
+    notify: atomic.new(),
+    delta: table.new() |> table.with_access(table.Public) |> table.build,
+  )
+}
+
+/// Update producer-owned intent and return whether a wake must be sent.
+///
+/// A non-owner or missing table returns Error(Nil), without changing notify.
+@internal
+pub fn update_intent(
+  intent: Intent,
+  topic: String,
+  joined: Bool,
+) -> Result(Bool, Nil) {
+  use _ <- result.try(case intent.owner == process.self() {
+    True -> Ok(Nil)
+    False -> Error(Nil)
+  })
+  // Publish before the authoritative write. A consumer must retain this
+  // version if it reads desired membership before this producer commits.
+  use _ <- result.try(
+    table.insert(intent.delta, topic, #(reference.new(), joined)),
+  )
+  use _ <- result.try(case joined {
+    True -> table.insert(intent.desired, topic, Nil)
+    False -> table.delete(intent.desired, topic)
+  })
+  Ok(atomic.compare_exchange(intent.notify, 0, 1) == Ok(Nil))
+}
+
+/// Capture all desired topics for a first sync or an invalidated consumer.
+///
+/// Serialize this operation with drains in the same consumer.
+@internal
+pub fn take_intent(intent: Intent) -> Result(List(String), Nil) {
+  // Reset before capture so a concurrent commit can queue another wake.
+  atomic.put(intent.notify, 0)
+  // Capture versions BEFORE desired membership. Never acknowledge a newer
+  // version or an uncommitted edge that this snapshot does not contain.
+  use entries <- result.try(table.to_list(intent.delta))
+  use desired <- result.try(table.to_list(intent.desired))
+  let topics = list.map(desired, fn(entry) { entry.0 })
+  let snapshot = set.from_list(topics)
+  use _ <- result.try(
+    list.try_each(entries, fn(entry) {
+      acknowledge_intent(intent, entry, set.contains(snapshot, entry.0))
+    }),
+  )
+  use _ <- result.try(check_intent_storage(intent))
+  Ok(topics)
+}
+
+/// Read changed topics with their current authoritative desired membership.
+///
+/// Missing storage is Error(Nil), including an empty drain. A prepublished
+/// mismatch or a newer same-topic version stays pending for the next wake.
+@internal
+pub fn drain_intent(intent: Intent) -> Result(List(#(String, Bool)), Nil) {
+  atomic.put(intent.notify, 0)
+  use entries <- result.try(table.to_list(intent.delta))
+  use changes <- result.try(
+    list.try_map(entries, fn(entry) {
+      use joined <- result.try(table.member(intent.desired, entry.0))
+      use _ <- result.try(acknowledge_intent(intent, entry, joined))
+      Ok(#(entry.0, joined))
+    }),
+  )
+  use _ <- result.try(check_intent_storage(intent))
+  Ok(changes)
+}
+
+fn check_intent_storage(intent: Intent) -> Result(Nil, Nil) {
+  use _ <- result.try(table.size(intent.desired))
+  use _ <- result.try(table.size(intent.delta))
+  Ok(Nil)
+}
+
+fn acknowledge_intent(
+  intent: Intent,
+  entry: #(String, #(reference.Reference, Bool)),
+  joined: Bool,
+) -> Result(Nil, Nil) {
+  let #(topic, #(version, published)) = entry
+  case joined == published {
+    True -> acknowledge_version(intent.delta, topic, version, joined)
+    False -> Ok(Nil)
+  }
+}
+
+// rasa 2.1 has no atomic conditional delete. Its Table is {table, Ref},
+// NOT a raw ETS id. Delta rows are {Topic, {Reference, Bool}}.
+@external(erlang, "beryl_pubsub_ffi", "acknowledge_membership_intent")
+fn acknowledge_version(
+  delta: table.Table(String, #(reference.Reference, Bool)),
+  topic: String,
+  version: reference.Reference,
+  joined: Bool,
+) -> Result(Nil, Nil)
 
 /// A handle to one scope's local membership actor.
 pub opaque type Registry {
@@ -36,34 +156,6 @@ pub opaque type Registry {
     readiness: pubsub_native.Readiness,
   )
 }
-
-/// Latest topic intent owned by one runtime router.
-///
-/// The native three-field handle contains protected desired storage, its
-/// producer PID, and opaque notification/delta storage. Both tables live only
-/// as long as the producer. Updates must run in that producer; reads must be
-/// serialised by one consumer.
-pub type Intent
-
-/// Create coalesced intent storage owned by the calling router.
-@external(erlang, "beryl_pubsub_ffi", "new_membership_intent")
-pub fn new_intent() -> Intent
-
-@external(erlang, "beryl_pubsub_ffi", "set_membership_intent")
-fn update_intent(intent: Intent, topic: String, joined: Bool) -> Bool
-
-// Full desired snapshot, clearing notification before capture. Use on first
-// consumer sync, registry restart, or intent replacement, not steady-state.
-// Missing tables return Error(Nil); owner/access misuse remains a process error.
-@external(erlang, "beryl_pubsub_ffi", "take_membership_intent")
-fn take_intent(intent: Intent) -> Result(List(String), Nil)
-
-// Changed topics only, with current authoritative desired membership, not the
-// captured edge's Bool. Native values are {ok, [{binary(), boolean()}]} or
-// {error, nil}; no custom constructor tag or version crosses this boundary.
-// Record these changes and pending leaves before fallible pg operations.
-@external(erlang, "beryl_pubsub_ffi", "drain_membership_intent")
-fn drain_intent(intent: Intent) -> Result(List(#(String, Bool)), Nil)
 
 /// A membership operation failure.
 pub type RegistryError {
@@ -267,7 +359,8 @@ pub fn set_membership(
     True -> Ok(Nil)
     False -> Error(Nil)
   })
-  case update_intent(intent, topic, joined) {
+  use notify <- result.try(update_intent(intent, topic, joined))
+  case notify {
     False -> Ok(Nil)
     True ->
       case send(registry, SyncOwner(process.self(), intent)) {

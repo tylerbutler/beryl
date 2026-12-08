@@ -126,27 +126,29 @@ fn native_intent_race(full_snapshot: Bool, prepublication: Bool) -> Nil
 @external(erlang, "beryl_pubsub_test_ffi", "delete_intent_table")
 fn delete_intent_table(intent: pubsub_membership.Intent, desired: Bool) -> Nil
 
-@external(erlang, "beryl_pubsub_test_ffi", "intent_read_concurrency")
-fn intent_read_concurrency(intent: pubsub_membership.Intent) -> #(Bool, Bool)
+@external(erlang, "beryl_pubsub_test_ffi", "intent_storage_options")
+fn intent_storage_options(intent: pubsub_membership.Intent) -> #(Bool, Bool)
 
-// Exercise the actual native Result/list/tuple representation from Gleam.
-// These test declarations do not expose either ETS ids or version references.
-@external(erlang, "beryl_pubsub_ffi", "take_membership_intent")
+// Use the typed implementation, including its native exact-version ack.
 fn take_test_intent(
   intent: pubsub_membership.Intent,
-) -> Result(List(String), Nil)
+) -> Result(List(String), Nil) {
+  pubsub_membership.take_intent(intent)
+}
 
-@external(erlang, "beryl_pubsub_ffi", "drain_membership_intent")
 fn drain_test_intent(
   intent: pubsub_membership.Intent,
-) -> Result(List(#(String, Bool)), Nil)
+) -> Result(List(#(String, Bool)), Nil) {
+  pubsub_membership.drain_intent(intent)
+}
 
-@external(erlang, "beryl_pubsub_ffi", "set_membership_intent")
 fn write_test_intent(
   intent: pubsub_membership.Intent,
   topic: String,
   joined: Bool,
-) -> Bool
+) -> Bool {
+  pubsub_membership.update_intent(intent, topic, joined) |> should.be_ok
+}
 
 pub fn pubsub_steady_intent_operation_counts_test() -> Nil {
   use <- unitest.tag("serial")
@@ -251,11 +253,23 @@ pub fn pubsub_missing_intent_tables_return_error_test() -> Nil {
   })
 }
 
-pub fn pubsub_intent_and_readiness_use_read_concurrency_test() -> Nil {
+pub fn pubsub_typed_intent_defaults_and_readiness_options_test() -> Nil {
   use <- test_helper.with_isolated_caller(5000)
-  intent_read_concurrency(pubsub_membership.new_intent())
-  |> should.equal(#(True, True))
+  intent_storage_options(pubsub_membership.new_intent())
+  |> should.equal(#(False, True))
 }
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_burst_coalesces")
+fn membership_burst_coalesces(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_reconciliation_wakes_again")
+fn membership_reconciliation_wakes_again(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_nonowner_unchanged")
+fn membership_nonowner_unchanged(scope: atom.Atom) -> Nil
+
+@external(erlang, "beryl_pubsub_test_ffi", "membership_dead_table_unavailable")
+fn membership_dead_table_unavailable(scope: atom.Atom) -> Nil
 
 @external(erlang, "beryl_pubsub_ffi", "start_pg_scope")
 fn start_registry(
@@ -434,6 +448,32 @@ pub fn pubsub_direct_membership_invalidates_intent_snapshot_test() -> Nil {
   |> should.equal(Ok([owner]))
   pubsub_native.try_local_members(scope, "room:trigger")
   |> should.equal(Ok([]))
+}
+
+pub fn membership_join_leave_burst_coalesces_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_burst_coalesces(atom.create("test_membership_intent_burst"))
+}
+
+pub fn membership_mutation_during_reconciliation_wakes_again_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_reconciliation_wakes_again(atom.create(
+    "test_membership_intent_reconciliation",
+  ))
+}
+
+pub fn membership_nonowner_cannot_mutate_intent_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_nonowner_unchanged(atom.create("test_membership_intent_nonowner"))
+}
+
+pub fn membership_dead_storage_is_not_empty_intent_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  membership_dead_table_unavailable(atom.create("test_membership_intent_death"))
 }
 
 pub fn pubsub_empty_sync_releases_owner_test() -> Nil {

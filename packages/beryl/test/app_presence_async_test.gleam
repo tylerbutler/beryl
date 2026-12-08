@@ -1981,9 +1981,9 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
   |> should.be_true
 
   // Queue the public track behind that in-flight runtime mutation before
-  // releasing it. Mailbox observation makes the ordering deterministic.
+  // releasing it. Admission, not a queued actor wakeup, establishes the order.
   let public_done = process.new_subject()
-  let assert Ok(presence_pid) = process.subject_owner(presence.subject(handle))
+  let assert Ok(before_public) = presence.queue_snapshot(handle)
   let _public_tracker =
     process.spawn_unlinked(fn() {
       let assert Ok(ref) =
@@ -1991,7 +1991,10 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
       process.send(public_done, ref)
     })
   test_helper.wait_until(
-    fn() { test_helper.mailbox_length(presence_pid) >= 1 },
+    fn() {
+      let assert Ok(queued) = presence.queue_snapshot(handle)
+      queued.items > before_public.items
+    },
     1000,
     5,
   )
