@@ -4,7 +4,22 @@
          try_pg_join/3, try_pg_leave/3, try_pg_local_members/2,
          new_readiness/0, publish_readiness/2, clear_readiness/1,
          query_members/4, query_local_members/4,
-         scoped_to_message/1]).
+         scoped_to_message/1,
+         acknowledge_membership_intent/4]).
+
+%% The locked rasa Table constructor wraps its ETS id. Desired rows stay
+%% {Topic, nil}; only delta rows contain {Version, Joined}. No unsafe cast.
+acknowledge_membership_intent({table, Delta}, Topic, Version, Joined)
+        when is_binary(Topic), is_reference(Version), is_boolean(Joined) ->
+    %% Bind the key AND exact version: never delete a newer same-topic update.
+    %% rasa 2.1's delete/2 and delete_first/1 cannot express this operation.
+    try
+        ets:select_delete(Delta, [{{Topic, {'$1', '$2'}},
+            [{'=:=', '$1', {const, Version}}, {'=:=', '$2', {const, Joined}}],
+            [true]}]),
+        {ok, nil}
+    catch error:badarg -> {error, nil}
+    end.
 
 start_pg_scope(Scope) ->
     try beryl_pubsub_supervisor:start_scope(Scope) of
@@ -56,7 +71,7 @@ try_pg_local_members(Scope, Group) ->
 %% actual table id across pg restarts. Registry death deletes it automatically.
 %% pg itself uses the scope atom as a named ETS table, so do not reuse that name.
 new_readiness() ->
-    ets:new(?MODULE, [set, protected]).
+    ets:new(?MODULE, [set, protected, {read_concurrency, true}]).
 
 publish_readiness(Table, PgPid) ->
     true = ets:insert(Table, {ready, PgPid}),
