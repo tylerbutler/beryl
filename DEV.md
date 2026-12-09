@@ -234,9 +234,11 @@ for the website and examples lockfiles. It still runs dependency preparation
 and frozen Node installs after restoration, so a cache miss or stale entry
 does not skip required setup.
 
-Inference uses the repository's `COPILOT_GITHUB_TOKEN` secret and the
-Copilot plan and model access of its owner. It does not assume organization
-billing through `copilot-requests: write`. The main-agent limit is 200 AIC,
+The agent and threat detector use Claude Opus 5.5 (`claude-opus-5.5`)
+through Copilot.
+Inference uses the repository's `COPILOT_GITHUB_TOKEN` secret and requires
+that token owner's Copilot plan to permit the model. It does not assume
+organization billing through `copilot-requests: write`. The main-agent limit is 200 AIC,
 the separate threat-detection limit is 100 AIC, and the daily workflow limit
 is 600 AIC. One AIC estimates USD 0.01; Actions compute is separate. The agent
 is also limited to 60 turns and a 45-minute agentic step.

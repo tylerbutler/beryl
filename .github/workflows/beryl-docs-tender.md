@@ -21,7 +21,9 @@ permissions:
 checkout:
   pull-request: false
   fetch-depth: 0
-engine: copilot
+engine:
+  id: copilot
+  model: claude-opus-5.5
 max-ai-credits: 200
 max-daily-ai-credits: 600
 max-turns: 60
