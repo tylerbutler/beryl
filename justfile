@@ -23,9 +23,9 @@ deps-gleam:
     node scripts/prepare-gleam-deps.mjs
     node website/scripts/check-snippets.mjs --deps-only
 
-# Check dependency preparation, cache reuse, and artifact transfer
+# Check dependency preparation, cache reuse, artifact transfer, and docs policy
 deps-test:
-    node --test scripts/prepare-gleam-deps.test.mjs scripts/archive-gleam-deps.test.mjs
+    node --test scripts/prepare-gleam-deps.test.mjs scripts/archive-gleam-deps.test.mjs scripts/docs-tender.test.mjs
 
 # === BUILD ===
 
