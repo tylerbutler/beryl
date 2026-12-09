@@ -54,7 +54,12 @@ jobs:
               - 'scripts/fixtures/heirloom_namespace/**'
             docs:
               - '.github/actions/restore-gleam-deps/**'
+              - '.github/aw/actions-lock.json'
+              - '.github/workflows/beryl-docs-tender.*'
+              - 'scripts/docs-tender.test.mjs'
               - 'README.md'
+              - 'examples/README.md'
+              - 'examples/*/README.md'
               - 'examples/live_poll/**'
               - '.github/workflows/ci.yml'
               - 'packages/**'
