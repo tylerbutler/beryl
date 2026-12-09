@@ -1,0 +1,117 @@
+---
+title: 2. Vote and broadcast across tabs
+description: Share poll totals across browser tabs with a Gleam OTP actor, typed command decoding, and ordered channel actions.
+---
+
+import SharedPollDemo from '../../../components/SharedPollDemo.astro';
+
+Step 1 stored `poll.Poll` directly inside the channel's private state. That
+works for a read-only snapshot, but it breaks down as soon as two browsers vote
+in the same room: each joined topic runs in its own channel worker with its own
+private state, so updating one worker's state would never update any other tab.
+
+In this chapter, you will move poll totals into a shared OTP actor
+(`store.Store`), decode client messages into a typed Gleam command with
+`channel.on_decoded_message`, and broadcast every vote to all other tabs in the
+same room.
+
+## Keep shared state in an OTP actor
+
+When multiple connections read and write the same domain state, keep that state
+in a process your application owns rather than inside channel state. The
+example's `store.Store` wraps an OTP actor that stores one `StoredPoll` per
+room name and handles one message at a time:
+
+```gleam file="examples/live_poll/src/live_poll/store.gleam#store-type,message,stored-poll"
+```
+
+Because `store.Store` serializes every `Vote`, `Get`, `Join`, and `Leave`
+through a single mailbox, concurrent votes from different tabs never race or
+overwrite each other:
+
+```gleam file="examples/live_poll/src/live_poll/store.gleam#vote"
+```
+
+The store also tracks which channel workers belong to each room using
+`process.monitor`. Calling `store.join` returns a `store.Membership` handle
+bound to that store process: when a socket disconnects cleanly, `on_terminate`
+calls `store.leave(membership)` synchronously so the room is removed before a
+rapid rejoin can observe stale votes, and if a worker crashes or is killed
+before `on_terminate` can run, the BEAM delivers `OwnerDown` to remove the
+departed member anyway. When the last member leaves a room, the store deletes
+that room from memory so empty rooms never leak. (`expiry_token` will let
+Chapter 4 tell a stale timer apart from a newly created room.)
+
+## Decode client events into typed commands
+
+Client payloads arrive as `Dynamic`, because beryl cannot know your domain
+schema ahead of time. Instead of inspecting raw strings and `Dynamic` payloads
+inside `on_message`, `poll.gleam` defines a small command type and a decoder
+function:
+
+```gleam file="examples/live_poll/src/live_poll/poll.gleam#command"
+```
+
+In Step 2, the `poll:*` channel stores only the room name (`String`) as its
+private state and wires `poll.decode_command` into `channel.on_decoded_message`:
+
+```gleam file="examples/live_poll/src/live_poll/step_02.gleam#poll-channel"
+```
+
+When a client pushes a message, beryl runs `poll.decode_command(event, payload)`
+first. Valid commands reach `handle_command` as typed `poll.Command` values,
+while unknown events or malformed vote options go to `handle_invalid_message`,
+which discards their reply reference cleanly.
+
+## Order replies and peer broadcasts
+
+When a browser votes, the voter already expects a reply to its `vote` push,
+while every *other* tab in the room needs a `poll_state` broadcast. Returning
+both actions in one list guarantees their wire order for that socket:
+
+```gleam file="examples/live_poll/src/live_poll/step_02.gleam#vote"
+```
+
+Notice why this uses `channel.broadcast_from` instead of `channel.broadcast`:
+
+- `channel.reply_ok` answers the voter's push directly with the new totals.
+- `channel.broadcast_from("poll_state", ...)` delivers `poll_state` to every
+  *other* subscriber on `poll:<room>`, skipping the voter so the voting tab does
+  not process its own vote twice.
+- Later, when a server-driven event or a manual close must notify *every*
+  subscriber including the sender, you will use `channel.broadcast`.
+
+Every `poll.Poll` snapshot also carries an integer `generation` (incremented
+each time a room is freshly created) and `revision` (incremented on every state
+change). The browser client uses those two numbers to ignore stale broadcasts
+that arrive while an initial `get_state` reply is still in flight.
+
+Explore how two separate channel workers interact with one shared store below.
+Vote from either tab, disconnect one tab while the other keeps voting, and then
+disconnect both tabs to watch the store delete the empty room:
+
+<SharedPollDemo />
+
+## Try checkpoint 2
+
+Stop Step 1 with Ctrl-C, then start Step 2:
+
+```sh
+cd examples/live_poll && gleam run -m live_poll/step_02
+```
+
+Open `http://localhost:8102` in **two browser tabs** side by side and click
+**Join poll** in both (keeping room `demo`). Click **Vote Gleam** in the first
+tab and **Vote Erlang** in the second—both tabs update immediately.
+
+Now open a third tab, change the room name to `team-a`, and join. Votes in
+`team-a` start at zero and never affect `demo`, because both the store and
+beryl's broadcasts are scoped to each room's topic. Finally, close both `demo`
+tabs and open a fresh `demo` tab: because the last member left, the store
+deleted the old room and your new tab starts back at `Gleam 0 / Erlang 0`.
+
+Right now, voters can see vote totals change, but they cannot tell how many
+people are currently watching the poll. In the next chapter, you will add a
+live viewer count backed by `beryl/presence`.
+
+Next: [3. Track live viewers with presence](/tutorial/track-live-viewers-with-presence/).

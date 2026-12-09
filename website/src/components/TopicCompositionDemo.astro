@@ -10,8 +10,8 @@ import "../styles/tutorial-demos.css";
 			<fieldset disabled>
 				<legend>Explanatory view</legend>
 				<div class="demo-controls">
-					<label class="demo-view"><input type="radio" name="view" value="raw" checked /> Raw dispatch</label>
-					<label class="demo-view"><input type="radio" name="view" value="channels" /> Channels</label>
+					<label class="demo-view"><input type="radio" name="view" value="channels" checked /> Channels</label>
+					<label class="demo-view"><input type="radio" name="view" value="raw" /> Raw dispatch</label>
 				</div>
 				<p class="demo-caption">This control changes the explanation only. An actual endpoint uses one API.</p>
 				<p data-connection>One connection: connected. Topics: poll:demo, guide.</p>
@@ -28,13 +28,13 @@ import "../styles/tutorial-demos.css";
 		<div class="demo-panels">
 			<section class="demo-panel" aria-label="Poll subscription">
 				<strong>poll:demo</strong>
-				<p data-poll-state>Joined. Room state: "demo".</p>
+				<p data-poll-state>Joined. State: PollState(room: "demo", viewers: 1).</p>
 				<p data-poll-receipt>Reply to get_state: Gleam 0 / Erlang 0</p>
 			</section>
 			<section class="demo-panel" aria-label="Guide subscription">
 				<strong>guide</strong>
 				<p data-guide-state>Joined. Deliveries: 1.</p>
-				<p data-tip-receipt>Initial tip: A second handler owns this private message type.</p>
+				<p data-tip-receipt>Initial tip: Tip: a second channel handler owns this private message type.</p>
 			</section>
 		</div>
 		<section class="demo-store" aria-label="Shared poll state">
@@ -44,19 +44,23 @@ import "../styles/tutorial-demos.css";
 			<p class="demo-totals" data-totals>Gleam 0 / Erlang 0</p>
 			<p class="demo-caption">Guide is not a poll member. Neither channel state nor the socket model holds these totals.</p>
 		</section>
-		<p class="demo-label" data-owner>Application-owned routing and private state (pseudocode)</p>
-		<pre class="demo-code" data-model>Model(sender, topics: {"{"}"poll:demo", "guide"{"}"}, guide_deliveries: 1)
-Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
-		<p class="demo-route" data-route>Join poll and guide; route GuideReady through Info.</p>
+		<p class="demo-label" data-owner>Library-owned routing; separate typed channels (pseudocode)</p>
+		<pre class="demo-code" data-model>Join-time table (first matching handler wins):
+  poll:* -> poll:demo
+  guide -> guide
+Accepted channels:
+  poll:demo: state PollState(room: "demo", viewers: 1); info PollInfo = ClosePoll
+  guide: state Int = 1; info GuideInfo = Ready(String)</pre>
+		<p class="demo-route" data-route>Join-time matching: poll:* accepts poll:demo; guide accepts guide. Ready then reaches guide.on_info.</p>
 		<p class="demo-label">Last output (pseudocode)</p>
-		<pre class="demo-code" data-output>Push("guide", "tip", {"{"}delivery: 1, text{"}"})</pre>
+		<pre class="demo-code" data-output>push("tip", {"{"}delivery: 1, text{"}"})</pre>
 		<p class="demo-status" role="status" aria-atomic="true" data-status>
 			One socket joined two topics, fetched its poll, and received the initial guide tip.
 		</p>
 		<p class="demo-caption">This demo runs in your browser. <strong>Send guide tip</strong> simulates
 			a message from the server. The runnable app has no button for it.</p>
-		<noscript><p>Raw dispatch routes client messages, typed Info, and Closed events in your update
-			function. Channels select a handler at join, then dispatch to that accepted channel.
+		<noscript><p>Channels select a handler at join, then dispatch to that accepted channel.
+			Raw dispatch routes client messages, typed Info, and Closed events in your update function.
 			Leaving poll:demo removes the sole poll member and its room, while guide and the connection
 			remain active. Rejoining starts a poll with zero votes.</p></noscript>
 	</figure>
@@ -71,7 +75,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 
 		connectedCallback() {
 			if (this.resetDemo) return;
-			let channels = false;
+			let channels = true;
 			let joined = true;
 			let gleam = 0;
 			let erlang = 0;
@@ -80,13 +84,13 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 			let voteChoice = "gleam";
 			const status = element(this, "[data-status]", HTMLElement);
 			const route = element(this, "[data-route]", HTMLElement);
-			const initialTip = "A second handler owns this private message type.";
+			const initialTip = "Tip: a second channel handler owns this private message type.";
 			const render = () => {
 				const totals = `Gleam ${gleam} / Erlang ${erlang}`;
 				element(this, "[data-connection]", HTMLElement).textContent =
 					`One connection: connected. Topics: ${joined ? "poll:demo, guide" : "guide"}.`;
 				element(this, "[data-poll-state]", HTMLElement).textContent = joined
-					? channels ? 'Joined. Channel state String = "demo".' : "Joined. Topic stored in Model.topics."
+					? channels ? 'Joined. State: PollState(room: "demo", viewers: 1).' : "Joined. Topic stored in Model.topics."
 					: "Not joined; poll state removed.";
 				element(this, "[data-guide-state]", HTMLElement).textContent = `Joined. Deliveries: ${deliveries}.`;
 				element(this, "[data-room]", HTMLElement).textContent = joined
@@ -99,7 +103,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 					? "Library-owned routing; separate typed channels (pseudocode)"
 					: "Application-owned routing and private state (pseudocode)";
 				element(this, "[data-model]", HTMLElement).textContent = channels
-					? `Join-time table (first matching handler wins):\n  poll:* -> poll:demo\n  guide -> guide\nAccepted channels:\n  ${joined ? 'poll:demo: state String = "demo"; info PollInfo = ClosePoll' : "poll:demo: no channel"}\n  guide: state Int = ${deliveries}; info GuideInfo = Ready(String)`
+					? `Join-time table (first matching handler wins):\n  poll:* -> poll:demo\n  guide -> guide\nAccepted channels:\n  ${joined ? 'poll:demo: state PollState(room: "demo", viewers: 1); info PollInfo = ClosePoll' : "poll:demo: no channel"}\n  guide: state Int = ${deliveries}; info GuideInfo = Ready(String)`
 					: `Model(sender, topics: {${joined ? '"poll:demo", ' : ""}"guide"}, guide_deliveries: ${deliveries})\nMessage = ClosePollTopic(topic) | GuideReady(generation, text)\nGuide join generation omitted from this model subset.`;
 
 				const routes = {
@@ -107,7 +111,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 						? "Join-time matching: poll:* accepts poll:demo; guide accepts guide. Ready then reaches guide.on_info."
 						: "Join branches register poll and guide. Info(GuideReady) selects the guide branch.",
 					vote: channels
-						? `vote ${voteChoice} -> accepted poll:demo channel -> on_message -> shared store. No handler rematch.`
+						? `vote ${voteChoice} -> accepted poll:demo channel -> on_decoded_message -> shared store. No handler rematch.`
 						: `Message("poll:demo", "vote", ${voteChoice}, reply) -> update's poll branch -> shared store.`,
 					tip: channels
 						? "Ready(text) -> accepted guide channel -> on_info. Poll state is unchanged; no handler rematch."
@@ -116,7 +120,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 						? "poll:demo -> on_terminate -> store.leave -> close poll channel. Guide channel and connection remain."
 						: 'Closed("poll:demo", Normal) -> store.leave -> delete topic from Model.topics. Guide and connection remain.',
 					rejoin: channels
-						? 'Join-time match poll:* -> new poll:demo channel, state "demo". get_state fetches a new zero-vote room.'
+						? 'Join-time match poll:* -> new poll:demo channel, PollState(room: "demo", viewers: 1). get_state fetches a new zero-vote room.'
 						: 'Join("poll:demo") -> store.join -> add topic to Model.topics -> AcceptJoin. get_state fetches zero totals.',
 				};
 				route.textContent = routes[action];
@@ -124,7 +128,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 				switch (action) {
 					case "vote":
 						output = channels
-							? `next("demo", [reply_ok(request ref, ${totals}),\n  broadcast_from("poll_state", same totals)])`
+							? `next(state, [reply_ok(request ref, ${totals}),\n  broadcast_from("poll_state", same totals)])`
 							: `Next(model, [ReplyOk(request ref, ${totals}),\n  BroadcastFrom("poll:demo", "poll_state", same totals)])`;
 						output += "\nReply: this client. Peer broadcast: 0 recipients.";
 						break;
@@ -133,7 +137,7 @@ Message = ClosePollTopic(topic) | GuideReady(generation, text)</pre>
 						output += "\nProtocol: leave acknowledgment, then poll:demo close frame.";
 						break;
 					case "rejoin":
-						output = channels ? 'accept("demo"); then reply_ok(get_state ref, zero totals)'
+						output = channels ? 'accept(PollState(room: "demo", viewers: set.new())); then reply_ok(get_state ref, zero totals)'
 							: "AcceptJoin(ref, None); then ReplyOk(get_state ref, zero totals)";
 						break;
 					case "initial":

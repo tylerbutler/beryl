@@ -6,8 +6,9 @@ description: Add beryl processes to an OTP supervisor and understand restart and
 beryl has no unsupervised mode. `beryl.supervised` returns a stable `Sockets`
 handle and a child specification. Add the specification to your application's
 OTP supervisor. The specification contains your `init` and `update` functions.
-`channel.supervised` returns the same handle and child specification types. It first
-converts the handler table to a core `init` and `update` pair.
+`channel.supervised` returns the same handle and child specification types,
+configuring each socket actor to run per-topic channel workers from your
+handler table.
 
 ## Construct once and reuse
 

@@ -1,29 +1,52 @@
 import beryl
+import beryl/channel
 import beryl/wire
-import live_poll/raw
+import gleam/json
+import gleam/otp/static_supervisor
+import live_poll/poll
 import live_poll/server
-import live_poll/store
-import live_poll/timer
+
+// #region handler
+pub fn poll_channel() -> channel.Handler {
+  channel.handler("poll:*", fn(context) {
+    case poll.room_name(context.topic) {
+      Error(Nil) ->
+        channel.reject(json.object([#("reason", json.string("unknown_topic"))]))
+      Ok(_room) ->
+        channel.accept(poll.new())
+        |> channel.on_message(fn(current, message) {
+          case message.event {
+            "get_state" ->
+              channel.next(current, [
+                channel.reply_ok(message.reply, poll.to_json(current)),
+              ])
+            _ -> channel.next(current, [channel.discard_reply(message.reply)])
+          }
+        })
+    }
+  })
+}
+
+// #endregion handler
 
 pub fn main() -> Nil {
-  let assert Ok(polls) = store.start()
-  let assert Ok(clock) = timer.start()
-  // #region child-spec
-  let assert Ok(#(sockets, child_specification)) =
-    beryl.supervised(
-      beryl.config(wire.phoenix_codec()),
-      init: raw.init,
-      // Build the update function from the poll stage, the shared store, the
-      // timer, and the poll duration in milliseconds.
-      update: raw.update(raw.ReadOnly, polls, clock, 60_000),
-    )
-  // #endregion child-spec
-  server.run(
+  // #region start
+  let assert Ok(#(sockets, beryl_specification)) =
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
+      poll_channel(),
+    ])
+
+  let assert Ok(_root) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(beryl_specification)
+    |> static_supervisor.start()
+  // #endregion start
+
+  server.listen(
     sockets,
-    child_specification,
-    "Step 01 - raw joins and state",
+    "Step 01 - join a poll channel",
     8101,
     server.HealthEndpointDisabled,
-    server.GuideChannelDisabled,
+    server.ReadOnly,
   )
 }

@@ -3,7 +3,7 @@ import { test, expect, demos } from "./demo-test";
 for (const demo of demos) {
 	test(`${demo.tag}: keyboard, motion preference, and reattachment`, async ({ page }) => {
 		await page.emulateMedia({ reducedMotion: "reduce" });
-		await page.goto(`/tutorial/${demo.path}/`);
+		await page.goto(demo.path);
 		const root = page.locator(demo.tag);
 		await expect(root).toHaveAttribute("data-ready", "true");
 		const button = root.getByRole("button", { name: demo.action, exact: true }).first();
@@ -33,7 +33,7 @@ for (const demo of demos) {
 
 	for (const theme of ["light", "dark"]) {
 		test(`${demo.tag}: ${theme} theme and narrow layouts`, async ({ page }, testInfo) => {
-			await page.goto(`/tutorial/${demo.path}/`);
+			await page.goto(demo.path);
 			const root = page.locator(demo.tag);
 			await expect(root).toHaveAttribute("data-ready", "true");
 			await page.evaluate((theme) => { document.documentElement.dataset["theme"] = theme; }, theme);
@@ -56,10 +56,10 @@ for (const demo of demos) {
 			}
 			if (demo.tag === "topic-composition-demo") {
 				await page.setViewportSize({ width: 320, height: 900 });
-				await root.getByRole("radio", { name: "Raw dispatch", exact: true }).focus();
+				await root.getByRole("radio", { name: "Channels", exact: true }).focus();
 				await page.keyboard.press("ArrowRight");
-				await expect(root.getByRole("radio", { name: "Channels", exact: true })).toBeChecked();
-				await expect(root.locator("[data-model]")).toContainText("Accepted channels");
+				await expect(root.getByRole("radio", { name: "Raw dispatch", exact: true })).toBeChecked();
+				await expect(root.locator("[data-model]")).toContainText("Model(sender");
 				expect(await root.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 			}
 		});
@@ -69,7 +69,7 @@ for (const demo of demos) {
 		if (!baseURL) throw new Error("The demo tests require a local baseURL.");
 		const context = await browser.newContext({ javaScriptEnabled: false, baseURL });
 		const page = await context.newPage();
-		await page.goto(`/tutorial/${demo.path}/`);
+		await page.goto(demo.path);
 		const root = page.locator(demo.tag);
 		await expect(root.locator("noscript")).not.toBeEmpty();
 		await expect(root.getByRole("button", { name: demo.action, exact: true }).first()).toBeDisabled();

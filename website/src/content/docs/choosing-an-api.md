@@ -11,7 +11,7 @@ beryl has one runtime and two ways to program it.
 - **Raw dispatch** (`beryl`): Define one `init` and `update` pair for
   the socket system. beryl runs them separately for each connected socket.
   Match `socket.Input` values and return ordered effects. The channel layer
-  uses this public core API.
+  runs on the same socket runtime and adds one worker process per joined topic.
 
 Both APIs use the same socket processes, message format, presence, PubSub,
 connection limits, and rate limits. They support the same client features.
@@ -76,5 +76,6 @@ presence payloads.
 
 - [Channel handlers](/guides/channels/) — the full channel-layer guide
 - [Raw dispatch](/guides/dispatch/) — route socket events in one update function
-- [Build a live poll](/tutorial/) — learn both APIs through one runnable app
-- [Coming from Phoenix](/guides/coming-from-phoenix/) — the concept map for both
+- [Build a live poll](/tutorial/) — learn channel handlers, presence, and supervision through one runnable app
+- [Coming from Phoenix](/guides/coming-from-phoenix/) — map Phoenix Channels onto both APIs
+- [Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/) — map Model, Msg, update, and Effect onto both APIs

@@ -693,8 +693,10 @@ replies and pushes for different topics on one socket can interleave.
 
 ## Next steps
 
+- [Build a live poll](/tutorial/): five-chapter tutorial using channel handlers, presence, timers, and supervision
 - [Choose an API](/choosing-an-api/): when to use channels or raw dispatch
 - [Coming from Phoenix](/guides/coming-from-phoenix/): a callback-by-callback comparison
+- [Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/): map Model, Msg, update, and Effect onto beryl
 - [Raw dispatch](/guides/dispatch/): the core API under the channel handlers
 - [Presence](/guides/presence/): start the presence actor required by presence actions
 - [Supervision](/guides/supervision/): child processes, restarts, and shutdown behavior

@@ -141,9 +141,11 @@ compares Phoenix modules, callbacks, and assigns with both beryl APIs.
 
 ## Next steps
 
-- [Build a live poll](/tutorial/) — learn beryl through one runnable app
-- [Run the live poll](/quick-start/) — download the app and try its first checkpoint
+- [Build a live poll](/tutorial/) — learn beryl channel handlers, presence, and supervision step by step
+- [Run the live poll](/quick-start/) — download the app and try it in your browser
 - [Choose an API](/choosing-an-api/) — channel layer or raw dispatch
+- [Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/) — map Model, Msg, update, and Effect onto beryl
+- [Coming from Phoenix](/guides/coming-from-phoenix/) — map Phoenix Channels onto beryl
 - [Channel handlers guide](/guides/channels/) — handlers, typed state, actions, and close behavior
 - [Raw dispatch guide](/guides/dispatch/) — route topics, messages, and close events in one app
 - [Supervision guide](/guides/supervision/) — recommended startup order and OTP supervision

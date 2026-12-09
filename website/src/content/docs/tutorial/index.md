@@ -1,109 +1,104 @@
 ---
 title: Build a live poll
-description: Build a live poll with raw dispatch, channel handlers, typed messages, and supervised processes.
+description: Build a live poll step by step with beryl channel handlers, presence, OTP actors, and supervision.
 ---
 
-Learn beryl by building one app: a live poll. Browsers vote on one question,
-and every open tab sees the totals change as votes arrive. Start with
-[chapter 1](/tutorial/the-elm-architecture-without-a-dom/).
-To download the app and run its first checkpoint, follow
-[Run the live poll](/quick-start/).
+Learn beryl by building one complete application: a live poll where browsers
+join named rooms, vote on a question, watch live viewer counts update as tabs
+open and close, receive a server-pushed tip on a second channel, and stay
+protected by rate limits and OTP supervision.
 
-We begin with raw dispatch, beryl's core API, because it shows how state,
-inputs, and effects fit together. For most new apps, use channel handlers. In
-[chapter 4](/tutorial/composition-raw-dispatch-and-channels/), you move the same
-poll to `beryl/channel` and see which routing work it takes over.
+This tutorial uses `beryl/channel` from the start because channel handlers are
+the recommended API for most applications. If you already know Elm or Lustre
+and want to see how beryl's lower-level raw dispatch (`beryl.supervised`) maps
+onto `Model`, `Msg`, `init`, `update`, and `Effect`, read
+[Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/). If you are
+migrating from Phoenix Channels, read
+[Coming from Phoenix](/guides/coming-from-phoenix/).
 
-The prose and code excerpts refer to the runnable
+To run the finished poll before reading the code, follow
+[Run the live poll](/quick-start/). Every code excerpt in this tutorial comes
+directly from the runnable
 [`examples/live_poll/`](https://github.com/tylerbutler/beryl/tree/main/examples/live_poll)
-project. beryl is pre-1.0. Expect the API to change.
+project. beryl is pre-1.0, so expect the API to evolve.
 
-## Chapters
+## How the app fits together
 
-1. [The Elm architecture, without a DOM](/tutorial/the-elm-architecture-without-a-dom/)
-2. [One update function, many socket events](/tutorial/one-update-function-many-socket-events/)
-3. [Typed messages from your Gleam system](/tutorial/typed-messages-from-your-gleam-system/)
-4. [Move from raw dispatch to channel handlers](/tutorial/composition-raw-dispatch-and-channels/)
-5. [Where the analogy ends](/tutorial/where-the-analogy-ends/)
-6. [Supervising beryl](/tutorial/supervising-beryl/)
+Each browser opens a single WebSocket connection to Ewe, which upgrades
+`/socket/websocket` into beryl. Inside beryl, a socket actor owns the
+connection, while each joined topic runs in its own isolated worker process
+backed by your application's shared OTP actors:
 
-You can read each chapter on its own. The checkpoints build on each other. They
-start with a read-only poll and end with a supervised channel system.
+```mermaid
+flowchart LR
+  Browser["Browser (Phoenix JS)"] <-->|WebSocket| Ewe["beryl_ewe"]
+  Ewe <--> Socket["beryl socket actor"]
+  Socket --> PollWorker["poll:* worker"]
+  Socket --> GuideWorker["guide worker"]
+  PollWorker --> Store["store.Store actor"]
+  PollWorker --> Presence["beryl/presence actor"]
+  PollWorker --> Timer["timer.Timer actor"]
+  GuideWorker --> Timer
+```
 
-## Runnable checkpoints
+## Chapters and runnable checkpoints
 
-Run each command from the repository root:
+Every chapter corresponds to one runnable checkpoint module in
+`examples/live_poll`, and each step adds visible behavior in the browser. Run
+each command from the repository root and stop the previous server with Ctrl-C
+before starting the next one:
 
-| Chapter | Command | URL |
-|---|---|---|
-| 1 | `cd examples/live_poll && gleam run -m live_poll/step_01` | `http://localhost:8101` |
-| 2 | `cd examples/live_poll && gleam run -m live_poll/step_02` | `http://localhost:8102` |
-| 3 | `cd examples/live_poll && gleam run -m live_poll/step_03` | `http://localhost:8103` |
-| 4 | `cd examples/live_poll && gleam run -m live_poll/step_04` | `http://localhost:8104` |
-| 5 and 6 | `cd examples/live_poll && gleam run -m live_poll/step_05` | `http://localhost:8105` |
+| Chapter | Checkpoint command | URL | What it adds |
+| --- | --- | --- | --- |
+| [1. Join a poll channel](/tutorial/join-a-poll-channel/) | `cd examples/live_poll && gleam run -m live_poll/step_01` | `http://localhost:8101` | Read-only `poll:*` channel, room validation, `beryl_ewe.upgrade`, and Phoenix JS join |
+| [2. Vote and broadcast across tabs](/tutorial/vote-and-broadcast/) | `cd examples/live_poll && gleam run -m live_poll/step_02` | `http://localhost:8102` | Shared `store.Store` actor, typed command decoding, `reply_ok` + `broadcast_from`, and room cleanup |
+| [3. Track live viewers with presence](/tutorial/track-live-viewers-with-presence/) | `cd examples/live_poll && gleam run -m live_poll/step_03` | `http://localhost:8103` | Live **Viewers online** badge with `beryl/presence`, `presence_track`, and `on_presence` |
+| [4. Timers and multiple channels](/tutorial/timers-and-multiple-channels/) | `cd examples/live_poll && gleam run -m live_poll/step_04` | `http://localhost:8104` | 60-second automatic close, manual close, typed `on_info`, and a second `guide` channel |
+| [5. Limits and supervision](/tutorial/limits-and-supervision/) | `cd examples/live_poll && gleam run -m live_poll/step_05` | `http://localhost:8105` | Heartbeat, connection caps, rate limits, `/healthz`, and a 5-child `RestForOne` supervision tree |
 
-Chapter 6 adds no new code. It explains how the step 5 checkpoint is
-supervised.
+The browser page loads Phoenix JavaScript 1.7.20 from unpkg, so the first page
+load requires internet access while the Gleam server runs locally.
 
-Stop a checkpoint with Ctrl-C before you start the next one. The browser client
-loads Phoenix JavaScript 1.7.20 from unpkg, so the first page load needs
-internet access. The Gleam server and the beryl runtime run on your machine.
+## Files in `examples/live_poll`
 
-## Files used by every chapter
+The five `step_01.gleam` through `step_05.gleam` entry points pair with shared
+domain and transport modules in
+[`examples/live_poll/src/live_poll/`](https://github.com/tylerbutler/beryl/tree/main/examples/live_poll/src/live_poll):
 
-The five `step_0N.gleam` files are short entry modules. Each one picks a
-configuration and starts the shared modules in
-[`src/live_poll/`](https://github.com/tylerbutler/beryl/tree/main/examples/live_poll/src/live_poll):
-
-- [`raw.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/raw.gleam)
-  has the raw `init`, `Model`, `Message`, and `update` function used by steps
-  1 through 3.
-- [`channel_handler.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/channel_handler.gleam)
-  has the two `channel.Handler` values used by steps 4 and 5.
-- [`poll.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/poll.gleam)
-  defines the poll types and turns client `Dynamic` payloads into poll
-  commands.
-- [`store.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/store.gleam)
-  keeps poll state in a Gleam OTP actor.
-- [`timer.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/timer.gleam)
-  runs delayed callbacks from its own actor.
-- [`server.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/server.gleam)
-  starts the beryl child specification and the Ewe transport, serves the
-  browser client, and can serve `/healthz`.
-- `test/live_poll_test.gleam` tests the poll types and the protocol decoder.
-
-Code excerpts in each chapter are titled with the file they come from. Read
-each step module together with the shared files. A step file shows which
-behavior is on. It does not repeat the runtime, poll, or browser code.
+- [`poll.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/poll.gleam):
+  pure poll state, room-name validation, command decoding, and JSON encoders.
+- [`store.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/store.gleam):
+  OTP actor that serializes poll state per room, monitors member workers, and
+  exposes both `store.start()` and `store.supervised()`.
+- [`timer.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/timer.gleam):
+  small OTP actor that runs delayed callbacks outside channel workers, with
+  `timer.start()` and `timer.supervised()`.
+- [`channel_handler.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/channel_handler.gleam):
+  complete `poll:*` and `guide` channel handlers used in steps 4 and 5.
+- [`server.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/server.gleam):
+  `beryl_ewe.upgrade` wiring, `/healthz` handler, and the browser HTML/JS client.
+- [`raw.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/raw.gleam):
+  raw-dispatch reference implementation covered in
+  [Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/).
+- [`test/live_poll_test.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/test/live_poll_test.gleam)
+  and
+  [`test/tutorial_demos_test.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/test/tutorial_demos_test.gleam):
+  unit and integration tests for domain logic, presence, timers, and supervision.
 
 ## Terms used in this tutorial
 
-Each of these terms names a different part of the system:
+- **Socket**: one WebSocket connection managed by a beryl socket actor.
+- **Topic**: a colon-delimited subscription name inside a connection, such as
+  `poll:demo` or `guide`. One socket can join several topics simultaneously.
+- **Room**: one named poll instance. In `poll:demo`, the room is `demo`, and
+  every tab joining `poll:demo` shares one set of totals and one presence roster.
+- **Channel handler**: a `channel.Handler` matched against a topic pattern at
+  join time. Once accepted, beryl runs that topic in its own worker with
+  private state and a private server-side `info` type.
+- **Action**: a `channel.Action` value returned in an ordered list from a
+  channel callback, such as `reply_ok`, `push`, or `broadcast_from`.
+- **Presence**: a CRDT-backed actor (`beryl/presence`) that tracks active
+  sessions per topic and cleans them up automatically when channels close or
+  crash.
 
-- A **socket** is one client connection that the beryl runtime knows about.
-- A **topic** is a string that a socket subscribes to, such as `poll:demo`.
-- A **room** is one named copy of the poll. In the topic `poll:demo`, the room
-  is `demo`. Sockets that join the same room share one set of totals.
-- **Raw dispatch** is the core API. Your app defines a **Model** and an update
-  function. The update function receives a `socket.Input` and returns a
-  `socket.Next` with a list of `socket.Effect` values. A `socket.Sender` lets
-  other code send typed messages to one socket.
-- A **channel** is one accepted topic on one socket, managed by
-  `beryl/channel`. A **handler** matches a topic pattern and builds that
-  channel: its private **state**, its callbacks, and its typed info messages.
-- A channel callback returns a list of **actions**. Each action applies to the
-  callback's own topic.
-- The **runtime** is one router actor, one actor for each connected socket,
-  and, with channel handlers, one worker process for each joined topic. The
-  socket actor holds the model and runs effects. The router keeps the socket
-  index and sends broadcasts to subscribers.
-- A Gleam OTP `process.Subject` is a typed address for a process mailbox. A
-  beryl `socket.Sender` is narrower. It delivers typed `Info` only to the
-  socket that owns it, and it returns an error after that socket disconnects.
-
-## Related Gleam concepts
-
-- [Lustre](https://lustre.hexdocs.pm/index.html)
-- [Lustre for Elm developers](https://lustre.hexdocs.pm/cheatsheets/elm.html)
-- [Gleam OTP actors](https://gleam-otp.hexdocs.pm/gleam/otp/actor.html)
-- [Gleam Erlang processes and subjects](https://gleam-erlang.hexdocs.pm/gleam/erlang/process.html)
+Start with [Chapter 1: Join a poll channel](/tutorial/join-a-poll-channel/).
