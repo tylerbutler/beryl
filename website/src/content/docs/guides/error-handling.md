@@ -35,11 +35,13 @@ clients pass straight to `.join().receive("error", ...)`:
 ["1", "1", "room:lobby", "phx_reply", {"status": "error", "response": {"reason": "unauthorized"}}]
 ```
 
-Any topic that matches no registered handler is rejected automatically with
-`{"reason": "unmatched topic"}`. In [raw dispatch](/guides/dispatch/), return
-`socket.RejectJoin(reference, payload)` from `update` instead; an unanswered
-`socket.Join` is rejected and logged automatically so a missing match branch
-can never admit a client.
+Any topic that matches no registered handler is rejected with
+`{"reason": "unmatched topic"}`, and a handler that attaches
+`channel.on_presence` without `beryl.with_presence_handle` rejects joins with
+`{"reason": "on_presence requires a configured presence handle"}`. In
+[raw dispatch](/guides/dispatch/), return `socket.RejectJoin(reference, payload)`
+from `update` instead; an unanswered `socket.Join` is rejected and logged so a
+missing match branch cannot admit a client.
 
 ## Reject a connection during authentication
 
@@ -52,7 +54,9 @@ for setup details.
 
 When a client sends a frame that the configured codec (such as
 `wire.phoenix_codec()`) cannot parse, beryl treats it as a protocol violation
-and drops it silently without sending an error frame.
+and drops it without sending an error frame. Frames that exceed
+`beryl.with_max_inbound_frame_bytes` stop the connection before decoding runs;
+see [Production hardening](/guides/production-hardening/#choose-initial-limits).
 
 To validate application payloads and send explicit errors back to the client,
 decode inputs with `gleam/dynamic/decode` inside `channel.on_decoded_message`
@@ -75,10 +79,11 @@ channel.accept(initial_state)
 ```
 
 In raw dispatch, run `decode.run` inside `socket.Message` and return
-`socket.ReplyError(reference, payload)` when `reference` is `Some`. Keep in
-mind that `reply_ok` and `reply_error` only send a frame when the client
-requested a reply (`Some`); for fire-and-forget messages (`None`), send a
-server-initiated `push` event if the client needs feedback.
+`socket.reply_error(reference, payload)` (or match `Some(ref)` to build
+`socket.ReplyError(ref, payload)`). Keep in mind that `reply_ok` and
+`reply_error` only send a frame when the client requested a reply (`Some`); for
+fire-and-forget messages (`None`), send a server-initiated `push` event if the
+client needs feedback.
 
 ## Messages on unjoined topics
 
@@ -95,8 +100,10 @@ closes the WebSocket connection and notifies every joined topic with
 in raw dispatch):
 
 ```gleam
+import beryl/channel
 import beryl/socket
 
+channel.accept(initial_state)
 |> channel.on_terminate(fn(_state, reason) {
   case reason {
     socket.HeartbeatTimeout -> {
@@ -143,10 +150,10 @@ state from before the crashing callback so `on_terminate` can still inspect it:
 
 | Panic or exit | Effect |
 |---|---|
-| `join` | That join is rejected; the socket survives |
+| `join` | That join is rejected with `{"reason": "join crashed"}` (also used if `join` exceeds its 5-second timeout); the socket survives |
 | `on_message` / `on_decoded_message` | Only that topic closes with `phx_error` and runs `on_terminate`; sibling topics continue |
 | `on_info` | Only that topic closes with `phx_error` and runs `on_terminate`; sibling topics continue |
-| `on_presence` | Only that topic closes with `phx_error`; rejoin to obtain a fresh snapshot |
+| `on_presence` | Only that topic closes with `phx_error` and runs `on_terminate`; sibling topics continue; rejoin to obtain a fresh snapshot |
 | `on_terminate` | Panic is logged and the close completes without its actions; sibling channels still run `on_terminate` |
 | Unexpected worker exit | That topic closes with `phx_error` without running `on_terminate` (worker state was lost) |
 
@@ -228,8 +235,9 @@ error types and recovery rules:
 
 | Subsystem | Behavior on failure | Where to look |
 |---|---|---|
-| Rate limits | Drops over-rate frames and messages silently; over-rate joins get `reason: "rate_limited"` | [Production hardening](/guides/production-hardening/#choose-initial-limits) |
+| Rate limits | Drops over-rate frames and messages without error frames; over-rate joins get `reason: "rate_limited"` | [Production hardening](/guides/production-hardening/#choose-initial-limits) |
 | Broadcasts & typed senders (`channel.notify`, `socket.notify`) | Returns `Result(Nil, overload.AdmissionError)` (`Ok` confirms admission, not callback completion) | [Overload handling](/guides/overload/#handle-send-results) |
+| Graceful shutdown (`beryl.stop`) | Returns `Result(Nil, beryl.StopError)` (`NotRunning`, `StopTimeout`, or `StopInvalidTimeout`) | [Supervision](/guides/supervision/) |
 | Presence calls | Reports admission failure, timeout, or owner exit; timed-out mutations may still complete | [Overload handling](/guides/overload/#presence-calls-and-timeouts) |
 | Groups | Returns `GroupError`; `group.broadcast` reports `GroupLookupFailed` or partial `BroadcastRejected` | [Groups](/guides/groups/#group-errors) |
 | PubSub | Returns `PubsubError` (`pubsub.describe_error` formats logs); timed-out joins/leaves retry idempotently | [PubSub](/guides/pubsub/#restarts-and-recovery) |
@@ -257,7 +265,7 @@ Terminal `phx_error` and `phx_close` frames repeat the topic's join reference
 in both reference slots so Phoenix clients mark the channel errored or closed
 and schedule a rejoin.
 
-## Related guides
+## Next steps
 
 - [Troubleshooting](/troubleshooting/): diagnose connection failures, dropped frames, and authentication errors
 - [Authentication](/guides/authentication/): reject unauthorized connections in `on_connect`
