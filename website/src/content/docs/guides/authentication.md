@@ -113,8 +113,8 @@ fn claims_metadata(claims: Claims) -> List(#(String, String)) {
 `server.ConnectError` has a single variant, `ConnectRejected`, which sends
 HTTP `403` with an empty body before the WebSocket upgrade finishes (it does
 not support custom status codes such as `401` or custom response headers).
-Because `on_connect` runs synchronously on the HTTP request process after
-origin, `?vsn=`, IP, and connection-limit checks (see
+Because `on_connect` blocks the HTTP request process after origin, `?vsn=`,
+IP, and connection-limit checks (see
 [Upgrade admission order](/guides/websocket/#upgrade-admission-order)), prefer
 local signature verification over blocking external lookups, or give external
 calls a strict timeout.
@@ -167,7 +167,7 @@ fn decode_roles(metadata: List(#(String, String))) -> List(String) {
 
 /// Shared policy across handlers (such as "lobby" and "room:*"): any signed-in
 /// user can join "lobby", only the owner or an admin can join "room:<user_id>:*",
-/// and every other topic is denied.
+/// and every other topic fails authorization.
 fn authorized_for_topic(claims: Claims, topic: String) -> Bool {
   case string.split(topic, ":") {
     ["lobby"] -> True
@@ -186,8 +186,8 @@ fn forbidden() -> json.Json {
 ```
 
 Reading only verified metadata inside `join` keeps signature and expiry checks
-in one place (`on_connect`), while failing closed if `on_connect` is ever
-removed from the transport config. If your role names can contain commas,
+in one place (`on_connect`), while failing closed even if a refactor removes
+`on_connect` from the transport config. If your role names can contain commas,
 serialize `roles` with JSON instead of `string.join(..., ",")`. See
 [Read `JoinContext`](/guides/channels/#read-joincontext-and-use-its-typed-sender)
 for all fields available during join.
@@ -264,7 +264,7 @@ pub fn cookie_websocket_config(
 `beryl/transport/server` supports three origin policies:
 
 - **Default (`SameAuthority`):** compares the `Origin` authority (host and any
-  explicit port, case-insensitively) against the request `Host` header, while
+  explicit port, ignoring case) against the request `Host` header, while
   ignoring scheme and not normalizing default ports such as `:443`. Admits
   requests that omit `Origin` (such as native and server clients).
 - **`server.with_allowed_origins(origins)` (`AllowList`):** requires an exact,
@@ -286,6 +286,6 @@ configs.
 ## Next steps
 
 - [WebSocket transport](/guides/websocket/#upgrade-admission-order): see the full upgrade admission pipeline and `ConnectSeed` fields
-- [Error handling](/guides/error-handling/#reject-a-connection-during-authentication): handle authentication rejections and join failures cleanly
+- [Error handling](/guides/error-handling/#reject-a-connection-during-authentication): handle authentication rejections and join failures
 - [Production hardening](/guides/production-hardening/): pair origin checks with rate limits, connection ceilings, and trusted-proxy IP extraction
 - [Troubleshooting](/troubleshooting/#authentication-failures): diagnose rejected upgrades and missing metadata

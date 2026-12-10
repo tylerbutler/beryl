@@ -130,8 +130,8 @@ fn broadcast_update(
 
 `Ok(Nil)` confirms router admission, not client receipt, and succeeds even when
 no sockets are subscribed to `update.topic`. Because broadcasts reach only
-currently connected subscribers, clients that reconnect after a missed update
-should fetch current state from your backend or during channel `join`.
+connected subscribers, clients that reconnect after a missed update should
+fetch current state from your backend or during channel `join`.
 
 If your backend knows the initiating `socket_id` to exclude, call
 `beryl.broadcast_from(sockets, socket_id, topic, event, payload)` instead. To
@@ -183,5 +183,5 @@ and [Handle send results](/guides/overload/#handle-send-results).
 
 - [Authentication](/guides/authentication/): verify tokens issued by your backend during WebSocket upgrade
 - [PubSub](/guides/pubsub/#connect-beryl-to-pubsub): distribute `beryl.broadcast` across multiple BEAM nodes
-- [Overload handling](/guides/overload/#handle-send-results): handle router and socket admission errors cleanly
+- [Overload handling](/guides/overload/#handle-send-results): handle router and socket admission errors
 - [Production hardening](/guides/production-hardening/): tune limits and protect internal routes in production

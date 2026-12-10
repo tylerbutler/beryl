@@ -98,8 +98,7 @@ later external input to overtake unfinished cleanup. Finish cleaning up a
 closed topic instance before authorizing a replacement join, and send
 successful join replies ahead of initial pushes. Handle subscription
 admission, callback failure, send failure, and persistence failure at the
-point of error rather than continuing through a partially executed action
-list.
+point of error rather than continuing through an incomplete action list.
 
 While `max_pending` caps the core's internal operation ledger, your host still
 caps inbound frame sizes, application queues, and retained bytes. On the BEAM,
@@ -152,8 +151,8 @@ Rejected transitions commit no state or actions and return a typed
 
 Join and reply handles identify one specific operation within one channel
 generation and connection rather than relying on client-supplied wire
-references. Reply handles are single-use capabilities whose capacity is
-released when you complete, discard, or clean up the topic.
+references. Reply handles are single-use capabilities; completing, discarding,
+or cleaning up the topic releases their capacity.
 
 `Operation(kind)` separates four capability kinds at compile time:
 
@@ -188,7 +187,7 @@ Every `protocol.step` result ends with a `Deadline(Option(Int))` action (also
 readable via `protocol.next_deadline(state)`). Schedule a host timer for that
 instant and pass `protocol.CheckDeadline` with the current timestamp when it
 fires. Application messages never extend the heartbeat deadline, so delayed or
-duplicate timers always let `step` check current state before acting.
+duplicate timers let `step` check current state before acting.
 
 When hibernating or persisting state, export the core's versioned JSON with
 `protocol.export(state, now_milliseconds)` (capped at 1 MiB) and store it

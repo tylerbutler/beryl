@@ -162,7 +162,7 @@ the HTTP request and passes it to every channel handler's `join` callback as
 
 `metadata` preserves insertion order and duplicate keys (so `list.key_find`
 returns the first matching pair), and holds strings only; return `Ok([])` from
-`on_connect` when no metadata is needed. Transports never log `metadata`
+`on_connect` when you need no metadata. Transports never log `metadata`
 values, but because every join callback on the socket receives the same seed,
 store verified identities there rather than raw secrets.
 
