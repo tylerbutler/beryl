@@ -1,4 +1,3 @@
-
 import beryl/channel
 import beryl/error
 import beryl/group.{type Groups}

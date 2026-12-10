@@ -1,4 +1,3 @@
-
 import collab_document/app
 import collab_document/auth
 import collab_document/document_store

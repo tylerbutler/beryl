@@ -1,4 +1,3 @@
-
 import beryl/wire/codec
 import gleam/bit_array
 import gleam/dynamic.{type Dynamic}

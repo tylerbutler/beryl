@@ -1,4 +1,3 @@
-
 import beryl
 import beryl/socket
 import beryl/wire

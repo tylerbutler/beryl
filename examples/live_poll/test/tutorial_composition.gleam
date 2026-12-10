@@ -1,4 +1,3 @@
-
 import beryl/channel
 import beryl/socket
 import gleam/dict.{type Dict}

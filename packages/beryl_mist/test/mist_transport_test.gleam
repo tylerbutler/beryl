@@ -1,4 +1,3 @@
-
 import beryl/transport/server
 import gleam/http/request.{type Request}
 import gleeunit/should

@@ -1,4 +1,3 @@
-
 import beryl/transport/server
 import beryl_ewe as ewe_transport
 import ewe.{type Connection}

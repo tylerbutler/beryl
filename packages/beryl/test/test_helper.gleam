@@ -1,4 +1,3 @@
-
 import beryl/presence
 import gleam/dict
 import gleam/dynamic

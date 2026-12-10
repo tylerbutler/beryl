@@ -1,4 +1,3 @@
-
 import app_test_helper
 import beryl
 import beryl/socket.{AcceptJoin, Binary, Closed, Info, Join, Message, Next}

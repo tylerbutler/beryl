@@ -1,4 +1,3 @@
-
 import beryl
 import beryl/channel
 import beryl/group

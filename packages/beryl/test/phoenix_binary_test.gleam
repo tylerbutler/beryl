@@ -1,4 +1,3 @@
-
 import beryl/wire
 import beryl/wire/codec
 import gleam/dynamic/decode

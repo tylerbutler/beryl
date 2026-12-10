@@ -1,4 +1,3 @@
-
 import beryl/channel
 import example_helper/payload
 import gleam/json

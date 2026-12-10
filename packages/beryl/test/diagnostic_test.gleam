@@ -1,4 +1,3 @@
-
 import beryl/internal
 import gleam/bit_array
 import gleam/list

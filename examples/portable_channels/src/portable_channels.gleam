@@ -1,4 +1,3 @@
-
 import beryl_protocol as protocol
 import gleam/dynamic.{type Dynamic}
 import gleam/json

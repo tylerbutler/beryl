@@ -1,4 +1,3 @@
-
 import beryl/channel
 import collab_document/auth
 import collab_document/document_store

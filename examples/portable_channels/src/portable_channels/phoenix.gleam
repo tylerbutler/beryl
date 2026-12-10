@@ -1,4 +1,3 @@
-
 import gleam/dynamic.{type Dynamic}
 import gleam/json
 import gleam/option.{type Option, None, Some}

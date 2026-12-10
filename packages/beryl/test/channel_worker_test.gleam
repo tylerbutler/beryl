@@ -1,4 +1,3 @@
-
 import beryl
 import beryl/app_supervisor
 import beryl/channel

@@ -1,4 +1,3 @@
-
 import beryl/channel
 import beryl/internal
 import beryl/overload

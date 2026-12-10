@@ -1,4 +1,3 @@
-
 import gleam/bit_array
 import gleam/crypto
 

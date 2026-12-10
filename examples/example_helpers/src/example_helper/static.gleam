@@ -1,4 +1,3 @@
-
 import ewe.{type Body, type Connection}
 import gleam/erlang/application
 import gleam/http
