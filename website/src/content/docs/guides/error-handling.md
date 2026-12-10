@@ -1,299 +1,242 @@
 ---
 title: Handle errors
-description: Reject invalid requests, understand callback panics, and return Phoenix-compatible errors.
+description: Reject invalid requests, understand callback panic isolation, validate startup config, and return Phoenix-compatible errors.
 ---
 
-beryl reports errors to your application and clients. Your application decides
-how to respond.
+beryl surfaces protocol, callback, and configuration failures as typed results
+or isolated closes so your application decides how to respond to clients.
 
 ## Rejected joins
 
-Return a `RejectJoin` effect to reject a client. The error payload is sent back as a `phx_reply` with `status: "error"`:
+In `beryl/channel`, return `channel.reject` from a handler's `join` callback to
+refuse a topic join while keeping the WebSocket connection open:
 
 ```gleam
-fn update(model: Model, input: Input(Message)) -> Next(Model) {
-  case input {
-    socket.Join(topic, payload, reference) ->
-      case authenticate(payload) {
-        Error(_) ->
-          socket.Next(model, [
-            socket.RejectJoin(
-              reference,
-              json.object([#("reason", json.string("unauthorized"))]),
-            ),
-          ])
-        Ok(user) ->
-          socket.Next(store_user(model, topic, user), [
-            socket.AcceptJoin(reference, option.None),
-          ])
-      }
-    // ...
-  }
+import beryl/channel
+import gleam/json
+
+pub fn room() -> channel.Handler {
+  channel.handler("room:*", fn(context) {
+    case authenticate(context.payload) {
+      Error(_) ->
+        channel.reject(
+          json.object([#("reason", json.string("unauthorized"))]),
+        )
+      Ok(user) -> channel.accept(user)
+    }
+  })
 }
 ```
 
-The client sees:
+The client receives a `phx_reply` with `status: "error"`, which Phoenix JS
+clients pass straight to `.join().receive("error", ...)`:
+
 ```json
 ["1", "1", "room:lobby", "phx_reply", {"status": "error", "response": {"reason": "unauthorized"}}]
 ```
 
-After rejection, the client stays connected but does not join the topic. If the
-payload has a `reason` field, Phoenix clients pass it to the
-`.join().receive("error", ...)` callback.
-
-With `beryl/channel`, return `channel.reject(reason)` from the handler's
-`join` callback. A topic no handler matches is rejected automatically with
-`{"reason": "unmatched topic"}`.
-
-:::note[Unanswered joins are rejected]
-Answer each `Join` with `AcceptJoin` or `RejectJoin` in the same update. The
-runtime rejects and logs an unanswered join. A missing match branch cannot
-admit a client.
-:::
+Any topic that matches no registered handler is rejected automatically with
+`{"reason": "unmatched topic"}`. In [raw dispatch](/guides/dispatch/), return
+`socket.RejectJoin(reference, payload)` from `update` instead; an unanswered
+`socket.Join` is rejected and logged automatically so a missing match branch
+can never admit a client.
 
 ## Reject a connection during authentication
 
 An `on_connect` hook that returns `Error(server.ConnectRejected)` rejects the
-WebSocket upgrade with HTTP 403, before any topic join. The client never
-receives a WebSocket handshake and cannot send any messages. See
-[Authenticate WebSocket connections](/guides/authentication/) to set it up.
+WebSocket upgrade with HTTP 403 before the handshake completes or any topic
+join can arrive. See [Authenticate WebSocket connections](/guides/authentication/)
+for setup details.
 
 ## Handle malformed messages
 
-When configured with `wire.phoenix_codec()`, beryl parses Phoenix protocol
-arrays: `[join_ref, ref, topic, event, payload]`. With any codec, it drops
-frames that the active codec cannot decode and does not send an error.
-Malformed frames are protocol violations.
+When a client sends a frame that the configured codec (such as
+`wire.phoenix_codec()`) cannot parse, beryl treats it as a protocol violation
+and drops it silently without sending an error frame.
 
-To report payload decode errors to a client, decode the `Dynamic` payload with
-`gleam/dynamic/decode` and return an explicit `ReplyOk` or `ReplyError`:
+To validate application payloads and send explicit errors back to the client,
+decode inputs with `gleam/dynamic/decode` inside `channel.on_decoded_message`
+and answer with `channel.reply_error`:
 
 ```gleam
-socket.Message(_topic, "create_item", payload, option.Some(reference)) ->
-  case decode.run(payload, item_decoder()) {
-    Ok(item) ->
-      // process item
-      socket.Next(model, [
-        socket.ReplyOk(reference, json.object([#("id", json.string(item.id))])),
-      ])
-    Error(_) ->
-      socket.Next(model, [
-        socket.ReplyError(
-          reference,
-          json.object([#("reason", json.string("invalid_payload"))]),
-        ),
-      ])
-  }
+channel.accept(initial_state)
+|> channel.on_decoded_message(
+  decode: decode_command,
+  handle: handle_command,
+  on_error: fn(state, _error, reply) {
+    channel.next(state, [
+      channel.reply_error(
+        reply,
+        json.object([#("reason", json.string("invalid_payload"))]),
+      ),
+    ])
+  },
+)
 ```
 
-:::note[Messages without a reply reference cannot be answered]
-`ReplyOk` and `ReplyError` need the message `ReplyReference`. It is `Some` only when
-the client expects a reply. A `Message` with `None` has no request reference.
-Use `Push` for a server message with its own event name.
-:::
+In raw dispatch, run `decode.run` inside `socket.Message` and return
+`socket.ReplyError(reference, payload)` when `reference` is `Some`. Keep in
+mind that `reply_ok` and `reply_error` only send a frame when the client
+requested a reply (`Some`); for fire-and-forget messages (`None`), send a
+server-initiated `push` event if the client needs feedback.
 
 ## Messages on unjoined topics
 
-Messages pushed to a topic the socket never joined get an automatic error
-reply with `response: {"reason": "unmatched topic"}` when they include a
-reference, matching Phoenix. Messages without a reference are dropped.
+When a client sends a message with a reference to a topic it never joined,
+beryl automatically replies with `status: "error"` and
+`{"reason": "unmatched topic"}` to match Phoenix. Messages without a reference
+are dropped silently.
 
 ## Heartbeat timeouts
 
-When a client goes silent beyond the `with_heartbeat` timeout, the runtime evicts the socket. Every joined topic receives a `Closed` event with `HeartbeatTimeout`:
+If a client stays silent past the `beryl.with_heartbeat` timeout, the runtime
+closes the WebSocket connection and notifies every joined topic with
+`socket.HeartbeatTimeout` (via `on_terminate` in channels or `socket.Closed`
+in raw dispatch):
 
 ```gleam
-socket.Closed(topic, reason) -> {
+import beryl/socket
+
+|> channel.on_terminate(fn(_state, reason) {
   case reason {
     socket.HeartbeatTimeout -> {
-      // Release locks or other app-owned resources. The runtime removes
-      // this socket's runtime-owned presence entries itself.
-      Nil
+      // Release app-owned resources; runtime-owned presence is cleaned up automatically.
+      []
     }
-    socket.Normal -> Nil
-    socket.Shutdown -> Nil
-    socket.Errored(_) -> Nil
-    socket.AdmissionRejected(_) -> Nil
-    socket.EncodingFailed(_) -> Nil
+    socket.Normal -> []
+    socket.Shutdown -> []
+    socket.Errored(_) -> []
+    socket.AdmissionRejected(_) -> []
+    socket.EncodingFailed(_) -> []
   }
-  socket.Next(prune(model, topic), [])
-}
+})
 ```
 
-The client-visible effect is that the WebSocket connection is closed from the server side. Phoenix JS clients will attempt to reconnect automatically.
+Standard Phoenix JS clients detect the server close and reconnect
+automatically.
 
 ## Outbound encoding errors
 
-Custom codec encoders return `Result(Frame, codec.EncodeError)`. If one returns
-`Error`, beryl closes that socket, stops later effects, and releases its pending
-reply references and resources. Your application receives
-`Closed(topic, socket.EncodingFailed(error))` for topics that still need their
-close callback. A failed reply reference cannot be reused.
+Custom codec encoders return `Result(Frame, codec.EncodeError)`. When an
+encoder returns `Error`, beryl stops remaining effects on that socket, closes
+the connection, releases pending reply references, and notifies open topics
+with `socket.EncodingFailed(error)` without running further encoders or undoing
+earlier effects.
 
-beryl does not undo earlier effects or generate a fallback reply. It skips
-further encoders while it completes cleanup. If an encoder fails during a
-topic's close, that topic may have received its `Closed` input before the
-failure; beryl does not deliver it twice.
-
-Match `codec.MetadataTooLong(component, byte_size)`,
-`codec.PayloadNotByteAligned`, or `codec.EncodingRejected(reason)` to inspect
-the cause. `codec.format_encode_error` provides log text. Keep secrets out of
-custom rejection reasons. See
+Inspect the error by matching `codec.MetadataTooLong(component, byte_size)`,
+`codec.PayloadNotByteAligned`, or `codec.EncodingRejected(reason)`, and format
+it for logs with `codec.format_encode_error` (keeping secrets out of custom
+reasons). See
 [Return encoding results](/architecture/wire-and-transport/#return-encoding-results)
-for encoder and binary-helper examples.
+for custom encoder patterns.
 
-## When `init` or `update` panics
+## When callbacks panic
 
-beryl catches panics in `init` and `update` instead of stopping the socket's
-runtime actor. The result depends on where the panic occurs:
+An application panic does not stop the beryl runtime. Instead, beryl catches
+the exception, logs a depth-limited crash description (avoid putting secrets in
+exception reasons), and isolates the close to the narrowest safe boundary.
 
-| Crash site | Effect |
-|------------|--------|
-| `init` | The connecting socket is not registered; the connection is closed |
-| `update` on `Join` | The join is rejected (`response: {"reason": "join crashed"}`); the socket survives |
-| `update` on `Message`/`Binary` | Only that topic is closed (`phx_error`); other topics survive |
-| `update` on `Info` | The socket is torn down |
-| `update` on `Closed` | Logged; the close completes anyway |
+### Channel callbacks (`beryl/channel`)
 
-Crash descriptions preserve the exception class (`error`, `exit`, or `throw`)
-and a depth-limited reason. They also include up to three stack call sites with
-module, function, arity, and available file/line information. Stack argument
-values and other stack metadata are omitted. The reason can still contain
-application data, so do not include secrets in exception reasons.
+Each joined topic runs inside its own topic worker process, preserving the
+state from before the crashing callback so `on_terminate` can still inspect it:
 
-Each description is copied into a UTF-8 binary of at most 512 Unicode code
-points (2048 bytes). Half of the text budget is reserved for call sites, so a
-large reason cannot hide them. Each frame is limited to 80 code points; long
-names and source locations can be truncated. These limits also bound retained
-binary memory. beryl does not re-raise the caught exception.
+| Panic or exit | Effect |
+|---|---|
+| `join` | That join is rejected; the socket survives |
+| `on_message` / `on_decoded_message` | Only that topic closes with `phx_error` and runs `on_terminate`; sibling topics continue |
+| `on_info` | Only that topic closes with `phx_error` and runs `on_terminate`; sibling topics continue |
+| `on_presence` | Only that topic closes with `phx_error`; rejoin to obtain a fresh snapshot |
+| `on_terminate` | Panic is logged and the close completes without its actions; sibling channels still run `on_terminate` |
+| Unexpected worker exit | That topic closes with `phx_error` without running `on_terminate` (worker state was lost) |
 
-This behavior applies only to the listed callbacks. A callback panic in the
-socket actor would close every topic on that socket. beryl discards the failed
-callback result and closes only the affected join, topic, or socket when safe.
-Other faults stop that socket actor; the router closes the connection and
-removes its entries. A router fault invokes supervision and disconnects all
-sockets. See
+### Raw dispatch callbacks (`beryl.supervised`)
+
+| Panic in | Effect |
+|---|---|
+| `init` | The socket is not registered and the connection closes |
+| `update` on `Join` | The join is rejected (`{"reason": "join crashed"}`); the socket survives |
+| `update` on `Message` / `Binary` | Only that topic closes with `phx_error`; other topics survive |
+| `update` on `Info` | The entire socket closes |
+| `update` on `Closed` | Panic is logged and the close completes anyway |
+
+Faults outside these callbacks stop the socket actor (closing only that
+connection), while a router crash triggers supervision and disconnects all
+sockets on that `Sockets` handle. See
 [What closes after a callback crash](/architecture/runtime/#what-closes-after-a-callback-crash)
-for the trade-off.
-
-Channel callbacks get the same isolation, and each channel runs in its own
-worker process. See [When callbacks panic](/guides/channels/#when-callbacks-panic).
-
-## Rate limits and dropped traffic
-
-When a client exceeds a rate limit, beryl **drops** the frame or message. It
-does not send an error. An over-rate join is the exception. It receives an
-error reply with `reason: "rate_limited"`.
-
-If you need to tell the client that it has been rate-limited, track the rate
-in `update` and return an explicit `ReplyError`. To configure the limits, see
-[Choose initial limits](/guides/production-hardening/#choose-initial-limits).
-
-## Group operation errors
-
-Group operations return `Result(_, GroupError)`. `group.broadcast` reports a
-failed lookup as `GroupLookupFailed` and a partial fan-out as
-`BroadcastRejected`. A timed-out group mutation may still complete. See
-[Group errors](/guides/groups/#group-errors) and
-[partial fan-out](/guides/groups/#send-an-event-to-every-topic-in-a-group).
-
-## Presence call errors
-
-Presence mutations report admission failure, timeout, and owner exit. A
-timed-out mutation may still complete. See
-[Presence calls and timeouts](/guides/overload/#presence-calls-and-timeouts).
-
-## PubSub operation errors
-
-PubSub startup, membership operations, broadcasts, and subscriber queries
-return `Result(_, PubsubError)`. Match the error at the call site.
-`pubsub.describe_error` formats the cause for a log message.
-
-```gleam
-case pubsub.join(subscriber, "room:lobby") {
-  Ok(Nil) -> Nil
-  Error(reason) -> io.println_error(pubsub.describe_error(reason))
-}
-```
-
-A successful broadcast does not confirm delivery. A failed or timed-out join
-or leave may still take effect; retrying either operation is idempotent.
-After registry loss, start PubSub again and rejoin with new subscribers.
+for crash-log formatting limits and isolation trade-offs.
 
 ## Startup configuration errors
 
-`beryl.validate_config` checks core configuration without allocating
-registered-name atoms or starting processes. `beryl.supervised` runs the same
-checks before it allocates names or returns a child specification:
+`channel.supervised` validates handler patterns first (`InvalidPattern` and
+`DuplicatePattern`) and then validates core configuration (`InvalidConfig`),
+returning before allocating names or starting processes. Match every
+`topic.TopicError` and `beryl.ConfigError` variant explicitly so compiler
+checks catch future additions:
 
 ```gleam
-case beryl.supervised(config, init: init, update: update) {
+import beryl
+import beryl/topic
+
+case channel.supervised(config, handlers: handlers()) {
   Ok(#(sockets, child_specification)) ->
     add_to_supervisor(sockets, child_specification)
-  Error(beryl.HeartbeatTimeoutTooLow(_minimum)) ->
-    // a heartbeat timeout below 2 would silently disable eviction
-    panic as "fix the heartbeat config"
-  Error(beryl.NegativeConnectionLimit(_limit, _value)) ->
-    panic as "use zero or a positive connection ceiling"
-  Error(beryl.InvalidProtocolConfig(_reason)) ->
-    panic as "use supported protocol limits"
-  Error(beryl.RateLimitTooHigh(_maximum)) ->
-    panic as "reduce the per-second rate"
-  Error(beryl.InvalidRateLimitBurst(_burst)) ->
-    panic as "use a non-negative burst"
-  Error(beryl.InvalidTopicPattern(pattern, topic.EmptyTopic)) ->
+  Error(channel.InvalidPattern(pattern, topic.EmptyTopic)) ->
     panic as { pattern <> " is empty" }
-  Error(beryl.InvalidTopicPattern(pattern, topic.InvalidFormat(detail))) ->
+  Error(channel.InvalidPattern(pattern, topic.InvalidFormat(detail))) ->
     panic as { pattern <> ": " <> detail }
+  Error(channel.DuplicatePattern(pattern)) ->
+    panic as { "duplicate pattern: " <> pattern }
+  Error(channel.InvalidConfig(config_error)) ->
+    handle_config_error(config_error)
+}
+
+fn handle_config_error(error: beryl.ConfigError) -> Nil {
+  case error {
+    beryl.HeartbeatTimeoutTooLow(_minimum) ->
+      panic as "heartbeat timeout must be at least 2 ms"
+    beryl.NegativeConnectionLimit(_limit, _value) ->
+      panic as "use zero (unlimited) or a positive connection limit"
+    beryl.InvalidProtocolConfig(_reason) ->
+      panic as "use supported protocol limits"
+    beryl.RateLimitTooHigh(_maximum) ->
+      panic as "reduce the per-second rate limit"
+    beryl.InvalidRateLimitBurst(_burst) ->
+      panic as "use a non-negative rate-limit burst"
+    beryl.InvalidTopicPattern(pattern, topic.EmptyTopic) ->
+      panic as { pattern <> " is empty" }
+    beryl.InvalidTopicPattern(pattern, topic.InvalidFormat(detail)) ->
+      panic as { pattern <> ": " <> detail }
+  }
 }
 ```
 
-`NegativeConnectionLimit` identifies `PerIpConnections` or `TotalConnections`
-and the rejected value. Zero remains unlimited. Non-positive rates and other
-settings that document a disabled state keep that behavior.
+Use `beryl.validate_config(config)` to check core settings ahead of time
+without starting processes (note that it validates `beryl.Config` only, not a
+channel handler table). `NegativeConnectionLimit` identifies
+`PerIpConnections` or `TotalConnections`, while `InvalidProtocolConfig` wraps
+`beryl_protocol.InvalidConfig(limit, value)` (pass its reason to
+`beryl_protocol.describe_error` for logs). Construct your child specification
+once and reuse it across restarts; see
+[Construct once and reuse](/guides/supervision/#construct-once-and-reuse).
 
-`InvalidProtocolConfig` wraps `beryl_protocol.InvalidConfig(limit, value)`.
-The typed `ConfigLimit` identifies `MaxTopicBytes`, `MaxEventBytes`,
-`MaxChannels`, `MaxPending`, or `HeartbeatTimeoutMilliseconds`. These correspond to
-`with_max_topic_length`, `with_max_event_length`,
-`with_max_joined_topics_per_socket`, the socket queue's item limit, and
-`with_heartbeat`. The runtime uses the same translation at socket admission.
-For log text, pass the nested reason to `beryl_protocol.describe_error`.
+## Admission, rate-limit, and companion-actor errors
 
-`InvalidTopicPattern` contains `beryl/topic.TopicError` instead of a string.
-Match each `TopicError` variant explicitly. If an API update adds a variant,
-the compiler identifies the matches that need an additional branch.
+Other beryl subsystems report failures through typed `Result` values or silent
+drops rather than exceptions. Each subsystem's own guide documents the full
+error types and recovery rules:
 
-`channel.supervised` validates the handler table first and reports
-`InvalidPattern(pattern, reason)`, `DuplicatePattern(pattern)`, or
-`InvalidConfig(beryl.ConfigError)`. `InvalidPattern` nests
-`beryl/topic.TopicError`; handle its variants explicitly in the same way.
-`beryl.validate_config` does not validate this handler table. Construct either
-child specification once per long-lived system and reuse it for supervised
-restarts; see [Construct once and reuse](/guides/supervision/#construct-once-and-reuse).
-
-## Typed sender delivery is not confirmed
-
-`socket.notify` sends a typed message to socket `update` as an `Info` event.
-It returns `Result(Nil, overload.AdmissionError)`. An error means that the
-socket is closed or its queue is full. `Ok(Nil)` means that the runtime
-admitted the message, not that `update` handled it:
-
-```gleam
-case socket.notify(sender, MyMessage) {
-  Ok(Nil) -> Nil
-  // The socket is closed or full. Do not retry without a limit.
-  Error(_admission_error) -> Nil
-}
-```
-
-`channel.notify` returns the same Result. If you need confirmation that the
-message was handled, have the `Info` branch of `update` send an acknowledgment
-to the sending process. See [Handle send results](/guides/overload/#handle-send-results).
+| Subsystem | Behavior on failure | Where to look |
+|---|---|---|
+| Rate limits | Drops over-rate frames and messages silently; over-rate joins get `reason: "rate_limited"` | [Production hardening](/guides/production-hardening/#choose-initial-limits) |
+| Broadcasts & typed senders (`channel.notify`, `socket.notify`) | Returns `Result(Nil, overload.AdmissionError)` (`Ok` confirms admission, not callback completion) | [Overload handling](/guides/overload/#handle-send-results) |
+| Presence calls | Reports admission failure, timeout, or owner exit; timed-out mutations may still complete | [Overload handling](/guides/overload/#presence-calls-and-timeouts) |
+| Groups | Returns `GroupError`; `group.broadcast` reports `GroupLookupFailed` or partial `BroadcastRejected` | [Groups](/guides/groups/#group-errors) |
+| PubSub | Returns `PubsubError` (`pubsub.describe_error` formats logs); timed-out joins/leaves retry idempotently | [PubSub](/guides/pubsub/#restarts-and-recovery) |
 
 ## Client error messages
 
-With `wire.phoenix_codec()`, error responses look like this:
+With `wire.phoenix_codec()`, clients receive standard Phoenix JSON frames:
 
 **Join rejected:**
 ```json
@@ -310,12 +253,13 @@ With `wire.phoenix_codec()`, error responses look like this:
 ["1", "1", "room:lobby", "phx_close", {}]
 ```
 
-Terminal events repeat the topic's join ref in both reference slots. Phoenix
-client libraries handle `phx_error` and `phx_close`. The client marks the
-channel as errored or closed and can try to rejoin.
+Terminal `phx_error` and `phx_close` frames repeat the topic's join reference
+in both reference slots so Phoenix clients mark the channel errored or closed
+and schedule a rejoin.
 
 ## Related guides
 
-- [Troubleshooting](/troubleshooting/): diagnose connection failures, missed messages, and authentication problems
-- [Authentication guide](/guides/authentication/): verify tokens in `on_connect`
-- [Supervision guide](/guides/supervision/): understand runtime restarts and shutdown
+- [Troubleshooting](/troubleshooting/): diagnose connection failures, dropped frames, and authentication errors
+- [Authentication](/guides/authentication/): reject unauthorized connections in `on_connect`
+- [Overload handling](/guides/overload/): handle admission errors, queue pressure, and timeouts
+- [Supervision](/guides/supervision/): runtime restarts and graceful shutdown

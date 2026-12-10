@@ -157,7 +157,7 @@ A callback panicked or the worker stopped. A panic in `on_message`,
 `on_decoded_message`, `on_info`, or `on_presence` closes only that topic;
 other topics on the socket continue. A panic in `join` rejects that join. Find
 the crash description in the logs. See
-[When callbacks panic](/guides/channels/#when-callbacks-panic).
+[When callbacks panic](/guides/error-handling/#when-callbacks-panic).
 
 ---
 
@@ -308,8 +308,8 @@ with `reason: "rate_limited"`.
    messages a client sends after it reconnects.
 
 3. **Tell the client when you drop traffic.** beryl drops over-rate frames
-   and messages without a reply. See
-   [Rate limits and dropped traffic](/guides/error-handling/#rate-limits-and-dropped-traffic).
+   and messages without a reply (only over-rate joins receive a `rate_limited`
+   reply). See [Choose initial limits](/guides/production-hardening/#choose-initial-limits).
 
 ---
 

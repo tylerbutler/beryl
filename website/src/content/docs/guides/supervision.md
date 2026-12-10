@@ -91,9 +91,7 @@ so those WebSockets close and clients reconnect and rejoin normally.
 
 A panic in `init`, `update`, or a channel callback does **not** restart the
 runtime. beryl catches it and closes only the affected join, topic, or socket.
-See [When `init` or `update` panics](/guides/error-handling/#when-init-or-update-panics)
-for raw dispatch and [When callbacks panic](/guides/channels/#when-callbacks-panic)
-for channels.
+See [When callbacks panic](/guides/error-handling/#when-callbacks-panic).
 
 Other faults in a socket actor close only that socket, and the router removes
 its entries. A router fault reaches the supervisor and closes all connections.

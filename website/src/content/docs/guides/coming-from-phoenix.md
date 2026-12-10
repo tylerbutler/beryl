@@ -58,7 +58,7 @@ during startup. The socket actor waits for it, as the Phoenix socket waits for
 beryl catches callback panics and closes only the affected join or topic. A
 worker that stops unexpectedly does not run `on_terminate`, just as a Phoenix
 channel crash skips `terminate/2`. See
-[When callbacks panic](/guides/channels/#when-callbacks-panic).
+[When callbacks panic](/guides/error-handling/#when-callbacks-panic).
 
 ## Phoenix-to-beryl comparison
 

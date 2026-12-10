@@ -3,22 +3,22 @@ title: Publish across nodes with PubSub
 description: Publish typed messages to topic subscribers on one or more connected Erlang nodes.
 ---
 
-beryl's PubSub API uses Erlang `pg` process groups. Publishers send messages
-to a topic, and each process subscribed to that topic receives them, on every
-connected node.
+beryl's PubSub API uses Erlang `pg` process groups so that publishers can send
+messages to a topic and reach every subscribed process across connected nodes.
 
-Most applications need PubSub only so that `beryl.broadcast` reaches sockets
-on other nodes. For that, start a scope and pass it to `beryl.with_pubsub`.
-The rest of this guide covers the PubSub API for your own processes.
+Most applications only need PubSub so that `beryl.broadcast`, channel actions,
+and socket effects reach clients connected to other nodes. Start a PubSub scope
+and pass it to `beryl.with_pubsub`; the rest of this guide covers subscribing
+and publishing from your own application processes.
 
 ## Connect beryl to PubSub
 
-Pass a PubSub handle to `beryl.with_pubsub`. Broadcasts through the `Sockets`
-handle, and broadcasts from socket effects and channel actions, then reach
-subscribed sockets on every node:
+Pass a PubSub handle to `beryl.with_pubsub` when configuring
+`channel.supervised` (or `beryl.supervised` for raw dispatch):
 
 ```gleam
 import beryl
+import beryl/channel
 import beryl/pubsub
 import beryl/wire
 
@@ -26,16 +26,17 @@ let assert Ok(pubsub_handle) = pubsub.start(pubsub.default_config())
 let config =
   beryl.config(wire.phoenix_codec())
   |> beryl.with_pubsub(pubsub_handle)
-let assert Ok(#(sockets, runtime_specification)) =
-  beryl.supervised(config, init: init, update: update)
-// Add `runtime_specification` to your application supervisor before using
+let assert Ok(#(sockets, channel_specification)) =
+  channel.supervised(config, handlers: handlers())
+// Add `channel_specification` to your application supervisor before using
 // `sockets`.
 
 let assert Ok(Nil) = beryl.broadcast(sockets, "room:lobby", "event", payload)
 ```
 
-Start the same scope on every node. Presence replication needs its own scope;
-see [Start the presence actor](/guides/presence/#start-the-presence-actor).
+Start the same scope name on every participating node. Presence replication
+needs its own separate scope; see
+[Start the presence actor](/guides/presence/#start-the-presence-actor).
 
 ## Start PubSub
 
@@ -50,38 +51,26 @@ let assert Ok(pubsub_handle) =
   pubsub.start(pubsub.config_with_scope("my_app_pubsub"))
 ```
 
-The scope maps to a `pg` scope atom and identifies the PubSub instance.
-Different scopes are isolated and cannot communicate.
-
-beryl starts a node-owned supervisor with a separate subtree for each scope.
-The subtree owns a membership registry and the `pg` process. Repeated `start`
-calls share that registry; the service outlives its first caller. Start the
-scope on each participating node rather than sending a handle between nodes.
-
-Startup errors return `Error(StartupFailed(reason))`. beryl rejects a scope
-name already owned by an external `pg` process; it does not adopt or stop that
-process.
+Each scope maps to a `pg` scope atom and runs in its own node-owned
+supervision subtree, so repeated `start` calls share the same registry and the
+service outlives its first caller. Start the scope on each node instead of
+sending a handle across nodes. Startup failures return
+`Error(StartupFailed(reason))`, and beryl rejects any scope name already owned
+by an external `pg` process.
 
 :::danger[Use a fixed scope name]
-The scope name is converted to an Erlang atom. Atoms are never
-garbage-collected; exhausting the BEAM atom table crashes the VM. The scope
-must be a fixed deployment or configuration value. Never use a value from a
-request, tenant, database row, or any other source that can create unlimited
-names. A deployment-controlled value is safe only when you validate it or
-select it from a fixed set.
+The scope name is converted to an Erlang atom, and atoms are never
+garbage-collected; exhausting the BEAM atom table crashes the VM. Always use a
+fixed deployment or configuration constant, never a value derived from a
+request, tenant, or database row.
 :::
 
 ### Same-scope payload contract
 
-Payload compatibility is a **caller obligation**, not a runtime-enforced
-guarantee. All handles and subscribers for one scope on all connected nodes
-must use the same payload type and compatible native term representation.
-Repeated `start` calls for one scope do not create isolated instances.
-Different topics in that scope do not provide type isolation.
-
-Give each payload type its own fixed scope, configured the same on every
-participating node. One process can subscribe in several scopes with
-different payload types:
+All handles and subscribers sharing one scope across a cluster must use the
+same Gleam payload type, because neither repeated `start` calls nor separate
+topic names isolate payload types inside one scope. Give each distinct payload
+type its own fixed scope configured identically on every node:
 
 ```gleam
 let assert Ok(numbers): Result(pubsub.Pubsub(Int), pubsub.PubsubError) =
@@ -90,19 +79,15 @@ let assert Ok(text): Result(pubsub.Pubsub(String), pubsub.PubsubError) =
   pubsub.start(pubsub.config_with_scope("my_app_text"))
 ```
 
-These names are fixed deployment constants. A type annotation does not
-register a schema or check other handles. An incompatible same-scope handle
-can deliver a value of the wrong type or crash a subscriber. Only trusted
-BEAM peers may participate.
-
-For the same reason, use a separate fixed scope for presence replication:
-`presence.with_pubsub` carries presence sync payloads, while
-`beryl.with_pubsub` carries JSON broadcasts.
+A type annotation does not register a runtime schema, so mismatched payload
+types on the same scope can crash a subscriber. For the same reason, keep
+`presence.with_pubsub` (presence sync payloads) on a separate fixed scope from
+`beryl.with_pubsub` (JSON broadcasts).
 
 ## Subscribe to topics
 
-Create one typed subscriber in the process that owns the mailbox. Join the
-required topics. Add PubSub delivery to the process selector:
+Create a typed subscriber in the process that owns the mailbox, join the topics
+you want, and add PubSub delivery to the process selector:
 
 ```gleam
 let subscriber = pubsub.subscriber(pubsub_handle)
@@ -117,22 +102,16 @@ let selector =
 let assert Ok(Nil) = pubsub.leave(subscriber, "room:lobby")
 ```
 
-PubSub records arrive as raw BEAM messages. `selecting` checks only the scope
-tag and tuple arity, not the topic, event, sender, or payload field types.
-Malformed outer tuples do not match the selector and remain in the mailbox.
-
-Repeated or concurrent joins to the same topic create one membership per
-owner process and scope, even when you use multiple subscriber handles.
-The owner receives each broadcast once and counts as one subscriber.
-One `leave` removes that membership; further leaves are harmless. Leaving
-does not affect other owners, scopes, or topics.
+Joining the same topic more than once from the same owner process creates only
+one membership, so the process receives each broadcast once and a single
+`leave` removes it.
 
 ## Send broadcasts
 
 ```gleam
 import gleam/json
 
-// Broadcast to all subscribers (all nodes)
+// Broadcast to all subscribers across all connected nodes
 let assert Ok(Nil) = pubsub.broadcast(
   pubsub_handle,
   "room:lobby",
@@ -140,7 +119,7 @@ let assert Ok(Nil) = pubsub.broadcast(
   json.string("hello"),
 )
 
-// Broadcast to all except the sender process
+// Broadcast to all subscribers except the sender process
 let assert Ok(Nil) = pubsub.broadcast_from(
   pubsub_handle,
   process.self(),
@@ -149,7 +128,7 @@ let assert Ok(Nil) = pubsub.broadcast_from(
   json.string("hello"),
 )
 
-// Broadcast to all except a specific socket ID (clustered "broadcast except this socket")
+// Broadcast to all subscribers except one socket ID (even across nodes)
 let assert Ok(Nil) = pubsub.broadcast_from_socket(
   pubsub_handle,
   process.self(),   // sending runtime process
@@ -159,7 +138,7 @@ let assert Ok(Nil) = pubsub.broadcast_from_socket(
   json.string("hello"),
 )
 
-// Broadcast to local node only
+// Broadcast to subscribers on the local node only
 let assert Ok(Nil) = pubsub.local_broadcast(
   pubsub_handle,
   "room:lobby",
@@ -168,37 +147,11 @@ let assert Ok(Nil) = pubsub.local_broadcast(
 )
 ```
 
-Use `broadcast_from_socket` to send to all cluster subscribers except one
-socket. The socket can be on another node. `beryl.broadcast_from` calls this
-function.
-
-## Message format
-
-Subscribers receive typed `Message(payload)` records:
-
-```gleam
-pub type Message(payload) {
-  Message(
-    topic: String,
-    event: String,
-    payload: payload,
-    from: PubsubFrom,
-  )
-}
-
-pub type PubsubFrom {
-  System                    // Broadcast with no sender
-  FromPid(Pid)              // Broadcast from a specific process
-  FromSocket(Pid, String)   // Broadcast from a process, excluding a socket ID
-}
-```
-
-On the wire, the PubSub scope atom replaces the public record tag and is
-followed by these four fields in order.
-
-`FromSocket` contains the sender PID and a socket ID to exclude. Receiving
-runtimes do not send the message to that socket. Thus,
-`beryl.broadcast_from` excludes the sender across cluster nodes.
+Subscribers receive typed `pubsub.Message(payload)` records with `topic`,
+`event`, `payload`, and `from: pubsub.PubsubFrom` (`System`, `FromPid(Pid)`,
+or `FromSocket(Pid, String)`). `beryl.broadcast_from` uses
+`broadcast_from_socket` so receiving runtimes can exclude the originating
+socket across the cluster.
 
 ## List subscribers
 
@@ -212,47 +165,31 @@ let assert Ok(count) = pubsub.subscriber_count(pubsub_handle, "room:lobby")
 
 ## Use PubSub across Erlang nodes
 
-Erlang `pg` works across connected nodes. After your application establishes
-Erlang distribution between the nodes, `pg` merges their process groups and
-sends messages to subscribers across the cluster. beryl PubSub needs no
-additional configuration, but it does not connect the nodes for you.
+Once your application connects its Erlang nodes via distribution, `pg` merges
+their process groups automatically and broadcasts flow across the cluster with
+no extra beryl configuration.
 
-## Scope recovery
+## Restarts and recovery
 
-After a `pg` process crash, the scope supervisor restarts it. The surviving
-membership registry restores the topics of live local subscriber owners.
-Your handles keep working. New joins and repeated joins use the same
-registry, and one leave removes the owner's membership and recovery intent.
-The registry monitors subscriber owners and drops their topics when they exit.
-An ordinary `pg` crash does not restart another scope.
+If the scope's `pg` process crashes, beryl restarts it and restores local
+memberships automatically while broadcasts and subscriber queries return
+`Error(ScopeRecovering)`. Keep three operational rules in mind:
 
-During local scope recovery, broadcasts and subscriber queries return
-`Error(ScopeRecovering)` until the registry restores local memberships.
-After local recovery, the node can still have a partial cluster membership
-view. A broadcast returns `Ok(Nil)` without confirming delivery. beryl does
-not buffer or replay broadcasts, and local recovery does not wait for
-cluster-wide convergence.
+- **Match every `Result` and log with `pubsub.describe_error`:** broadcasts do
+  not buffer or confirm delivery, and timed-out `join` or `leave` calls (5 s
+  timeout) are safe to retry idempotently.
+- **Recreate handles after registry loss:** if the scope's in-memory membership
+  registry itself exits, old handles return errors rather than silently running
+  without subscriptions; call `pubsub.start` again, create fresh subscribers,
+  and rejoin.
+- **Presence recovers on its own:** supervised presence receives a
+  `PubsubConfig` and restarts its own subscription automatically.
 
-Startup, joins, and leaves return typed errors during recovery or service
-failure. Membership calls use a five-second registry timeout.
-A failed or timed-out join or leave may have recorded its intent; failure does
-not roll it back. Retrying the operation is idempotent. Match the `Result`
-at the call site; use `pubsub.describe_error` for diagnostics.
-
-The registry is in-memory state. If the registry itself is lost, including
-when repeated failures exhaust the supervisor's restart budget, old handles
-become invalid. Their membership, broadcast, and subscriber-query calls return errors
-instead of silently using a replacement with no subscriptions. Call `start`
-again, create new subscribers, and rejoin. Selector-only receivers do not get a
-separate recovery notification. Service and node failures do not preserve
-subscriptions.
-
-Supervised presence handles this step itself: it takes the scope's
-`PubsubConfig` and starts the scope again when its actor restarts. Keep the
-`Presence` handle, and track local entries again after a restart.
+See [PubSub & distribution](/architecture/pubsub-and-distribution/) for wire
+tuple layout and `pg` supervision details.
 
 ## Next steps
 
 - [Supervise beryl](/guides/supervision/): supervised startup and multi-node deployment
-- [Architecture overview](/architecture/overview/): PubSub's place in beryl
-- [Troubleshooting](/troubleshooting/#broadcasts-fail-across-erlang-nodes): diagnose cluster broadcast failures and different presence state across nodes
+- [PubSub & distribution](/architecture/pubsub-and-distribution/): wire contract, `pg` scope supervision, and cluster trust boundaries
+- [Troubleshooting](/troubleshooting/#broadcasts-fail-across-erlang-nodes): diagnose cluster broadcast failures and divergent presence state
