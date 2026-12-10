@@ -1,3 +1,12 @@
+//// Core configuration, supervision, and broadcasting entry point for `beryl`.
+////
+//// Configure a runtime with `config(wire.phoenix_codec())` and `with_*`
+//// builders, then start it under your application's supervisor with either
+//// `supervised` (raw app dispatch with one typed model per socket) or
+//// `beryl/channel.supervised` (per-topic typed channel handlers). Pass the
+//// returned `Sockets` handle to a transport adapter (`beryl_ewe`,
+//// `beryl_mist`, or `beryl/transport/server`) and to `broadcast`,
+//// `broadcast_from`, `broadcast_presence_diff`, or `stop`.
 
 import beryl/app_supervisor
 import beryl/atomic_token
@@ -28,13 +37,23 @@ import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
 
+/// Minimum severity emitted by `beryl`'s internal loggers.
 pub type LogLevel {
+  /// Emit debug, info, warning, and error logs.
   DebugLevel
+  /// Emit info, warning, and error logs.
   InfoLevel
+  /// Emit warning and error logs.
   WarningLevel
+  /// Emit error logs only.
   ErrorLevel
 }
 
+/// Opaque structured logging settings for `beryl` runtime and transport
+/// components.
+///
+/// Construct with `logging_config` and adjust with
+/// `with_payload_preview_graphemes`.
 pub opaque type LoggingConfig {
   LoggingConfig(
     level: LogLevel,
@@ -43,6 +62,11 @@ pub opaque type LoggingConfig {
   )
 }
 
+/// Opaque runtime configuration for `beryl`.
+///
+/// Construct with `config(codec)` and customize with `with_*` builders.
+/// Validate explicitly with `validate_config` or automatically during
+/// `supervised` / `beryl/channel.supervised`.
 pub opaque type Config {
   Config(
     codec: codec.Codec,
@@ -78,6 +102,8 @@ pub opaque type Config {
   )
 }
 
+/// Builds a `LoggingConfig` with `level`, `include_payloads`, and a default
+/// preview limit of `200` grapheme clusters.
 pub fn logging_config(
   level level: LogLevel,
   include_payloads include_payloads: Bool,
@@ -89,6 +115,21 @@ pub fn logging_config(
   )
 }
 
+/// Creates a `Config` using the required wire `codec` (for example
+/// `beryl/wire.phoenix_codec()`) and default limits.
+///
+/// Defaults:
+/// - `heartbeat_timeout_ms`: `60_000`
+/// - `max_topic_length`: `256`, `max_event_length`: `64`
+/// - `max_inbound_frame_bytes`: `1_048_576` (1 MiB)
+/// - `max_joined_topics_per_socket`: `1000`
+/// - `channel_rate_max_keys_per_socket`: `1000`
+/// - Connection, frame, message, join, and channel rate limits: `0` (disabled)
+/// - `pubsub`: `None`, `presence`: `None`, `telemetry`: `False`
+/// - `logging`: `InfoLevel` with payload previews disabled
+/// - Queue limits: `overload.shared_limits()` for router,
+///   `overload.socket_limits()` for sockets, `overload.worker_limits()` for
+///   connection limiter, topic workers, and effects
 pub fn config(codec: codec.Codec) -> Config {
   Config(
     codec: codec,
@@ -124,6 +165,7 @@ pub fn config(codec: codec.Codec) -> Config {
   )
 }
 
+/// Overrides the admission queue limits for the central runtime router actor.
 pub fn with_router_queue_limits(
   config: Config,
   limits: overload.Limits,
@@ -131,6 +173,7 @@ pub fn with_router_queue_limits(
   Config(..config, router_queue_limits: limits)
 }
 
+/// Overrides the admission queue limits for the connection-limiter actor.
 pub fn with_connection_queue_limits(
   config: Config,
   limits: overload.Limits,
@@ -138,6 +181,7 @@ pub fn with_connection_queue_limits(
   Config(..config, connection_queue_limits: limits)
 }
 
+/// Overrides the admission queue limits for each per-socket actor.
 pub fn with_socket_queue_limits(
   config: Config,
   limits: overload.Limits,
@@ -145,6 +189,7 @@ pub fn with_socket_queue_limits(
   Config(..config, socket_queue_limits: limits)
 }
 
+/// Overrides the admission queue limits for each per-topic worker (`beryl/channel`).
 pub fn with_worker_queue_limits(
   config: Config,
   limits: overload.Limits,
@@ -152,10 +197,16 @@ pub fn with_worker_queue_limits(
   Config(..config, worker_queue_limits: limits)
 }
 
+/// Overrides the admission limits applied to effect execution per socket.
 pub fn with_effect_limits(config: Config, limits: overload.Limits) -> Config {
   Config(..config, effect_limits: limits)
 }
 
+/// Appends a per-socket message rate override for topics matching `pattern`.
+///
+/// Setting `rate <= 0` explicitly disables channel rate limiting for topics
+/// matching `pattern`. Patterns are evaluated in registration order and
+/// validated by `validate_config`.
 pub fn with_topic_rate(
   config: Config,
   pattern pattern: String,
@@ -170,10 +221,15 @@ pub fn with_topic_rate(
   )
 }
 
+/// Attaches a `Pubsub(json.Json)` handle so broadcasts replicate across
+/// connected BEAM nodes.
 pub fn with_pubsub(config: Config, pubsub: Pubsub(json.Json)) -> Config {
   Config(..config, pubsub: Some(pubsub))
 }
 
+/// Attaches a supervised `presence.Presence` handle so socket presence effects
+/// (`PresenceTrack`, `PresenceUntrack`, `PushPresence`, `BroadcastPresence`)
+/// and `beryl/channel.on_presence` observers operate against it.
 pub fn with_presence_handle(
   config: Config,
   presence presence: presence.Presence,
@@ -181,15 +237,23 @@ pub fn with_presence_handle(
   Config(..config, presence: Some(presence))
 }
 
+/// Overrides the asynchronous presence operation timeout in milliseconds (used
+/// for tests).
 @internal
 pub fn with_presence_op_timeout(config: Config, timeout_ms: Int) -> Config {
   Config(..config, presence_op_timeout_ms: timeout_ms)
 }
 
+/// Enables `:telemetry` event emission across the runtime, queues, and
+/// transports built from this `Config`.
 pub fn with_telemetry(config: Config) -> Config {
   Config(..config, telemetry: True)
 }
 
+/// Sets the client heartbeat timeout in milliseconds (minimum `2`).
+///
+/// Sockets that fail to send a heartbeat within this window are closed with
+/// `socket.HeartbeatTimeout`.
 pub fn with_heartbeat(
   config: Config,
   timeout_milliseconds timeout_milliseconds: Int,
@@ -197,6 +261,11 @@ pub fn with_heartbeat(
   Config(..config, heartbeat_timeout_ms: timeout_milliseconds)
 }
 
+/// Sets the maximum number of simultaneous WebSocket connections allowed per
+/// client IP (`0` disables the per-IP cap; negative values fail validation).
+///
+/// Enabling a positive limit requires the transport to resolve a client IP on
+/// upgrade.
 pub fn with_max_connections_per_ip(
   config: Config,
   max_connections max_connections: Int,
@@ -204,6 +273,11 @@ pub fn with_max_connections_per_ip(
   Config(..config, max_connections_per_ip: max_connections)
 }
 
+/// Sets the per-IP connection-attempt token bucket (`rate` per second, `burst`
+/// extra tokens).
+///
+/// Setting `rate <= 0` disables the per-IP rate limit. Enabling a positive
+/// rate requires the transport to resolve a client IP on upgrade.
 pub fn with_connection_rate_per_ip(
   config: Config,
   per_second rate: Int,
@@ -212,6 +286,8 @@ pub fn with_connection_rate_per_ip(
   Config(..config, connection_rate_per_ip: rate, connection_burst_per_ip: burst)
 }
 
+/// Sets the global maximum number of simultaneous WebSocket connections across
+/// all IPs (`0` disables the global cap; negative values fail validation).
 pub fn with_max_connections(
   config: Config,
   max_connections max_connections: Int,
@@ -219,10 +295,14 @@ pub fn with_max_connections(
   Config(..config, max_connections: max_connections)
 }
 
+/// Sets the structured `LoggingConfig` used by the runtime and transport
+/// components.
 pub fn with_logging(config: Config, logging: LoggingConfig) -> Config {
   Config(..config, logging: logging)
 }
 
+/// Sets the maximum number of grapheme clusters included in logged payload
+/// previews when `include_payloads` is `True` (negative values clamp to `0`).
 pub fn with_payload_preview_graphemes(
   logging: LoggingConfig,
   graphemes graphemes: Int,
@@ -231,6 +311,7 @@ pub fn with_payload_preview_graphemes(
 }
 
 // nolint: unused_exports -- deprecated compatibility API; tested through its Erlang export
+/// Deprecated alias for `with_payload_preview_graphemes`.
 @deprecated("Use with_payload_preview_graphemes(graphemes:) instead; the limit counts grapheme clusters, not bytes.")
 pub fn with_payload_preview_bytes(
   logging: LoggingConfig,
@@ -239,6 +320,8 @@ pub fn with_payload_preview_bytes(
   with_payload_preview_graphemes(logging, graphemes: bytes)
 }
 
+/// Sets the per-connection inbound WebSocket frame rate limit (`rate` frames
+/// per second, `burst` extra frames; `rate <= 0` disables).
 pub fn with_frame_rate(
   config: Config,
   per_second rate: Int,
@@ -247,6 +330,8 @@ pub fn with_frame_rate(
   Config(..config, frame_rate: rate, frame_burst: burst)
 }
 
+/// Sets the per-socket decoded message rate limit (`rate` messages per second,
+/// `burst` extra messages; `rate <= 0` disables).
 pub fn with_message_rate(
   config: Config,
   per_second rate: Int,
@@ -255,6 +340,8 @@ pub fn with_message_rate(
   Config(..config, message_rate: rate, message_burst: burst)
 }
 
+/// Sets the per-socket channel join rate limit (`rate` joins per second,
+/// `burst` extra joins; `rate <= 0` disables).
 pub fn with_join_rate(
   config: Config,
   per_second rate: Int,
@@ -263,6 +350,8 @@ pub fn with_join_rate(
   Config(..config, join_rate: rate, join_burst: burst)
 }
 
+/// Sets the default per-socket, per-topic message rate limit (`rate` messages
+/// per second, `burst` extra messages; `rate <= 0` disables).
 pub fn with_channel_rate(
   config: Config,
   per_second rate: Int,
@@ -271,6 +360,8 @@ pub fn with_channel_rate(
   Config(..config, channel_rate: rate, channel_burst: burst)
 }
 
+/// Sets the maximum number of per-topic rate-limiter buckets tracked per
+/// socket (`default: 1000`).
 pub fn with_channel_rate_max_keys_per_socket(
   config: Config,
   max_keys max_keys: Int,
@@ -278,6 +369,7 @@ pub fn with_channel_rate_max_keys_per_socket(
   Config(..config, channel_rate_max_keys_per_socket: max_keys)
 }
 
+/// Sets the maximum allowed topic name length in bytes (`default: 256`).
 pub fn with_max_topic_length(
   config: Config,
   max_length max_length: Int,
@@ -285,6 +377,7 @@ pub fn with_max_topic_length(
   Config(..config, max_topic_length: max_length)
 }
 
+/// Sets the maximum allowed event name length in bytes (`default: 64`).
 pub fn with_max_event_length(
   config: Config,
   max_length max_length: Int,
@@ -292,6 +385,8 @@ pub fn with_max_event_length(
   Config(..config, max_event_length: max_length)
 }
 
+/// Sets the maximum allowed inbound WebSocket frame size in bytes
+/// (`default: 1_048_576`; `<= 0` disables the transport size cap).
 pub fn with_max_inbound_frame_bytes(
   config: Config,
   max_bytes max_bytes: Int,
@@ -299,6 +394,8 @@ pub fn with_max_inbound_frame_bytes(
   Config(..config, max_inbound_frame_bytes: max_bytes)
 }
 
+/// Sets the maximum number of simultaneously joined topics allowed per socket
+/// (`default: 1000`).
 pub fn with_max_joined_topics_per_socket(
   config: Config,
   max_topics max_topics: Int,
@@ -306,6 +403,7 @@ pub fn with_max_joined_topics_per_socket(
   Config(..config, max_joined_topics_per_socket: max_topics)
 }
 
+/// Logs a warning when all connection and rate limits in `config` are disabled.
 @internal
 pub fn warn_if_unprotected(config: Config) -> Nil {
   let unprotected =
@@ -335,11 +433,19 @@ fn optional_limits(
   Some(rate_limit.config(per_second: rate, burst: burst))
 }
 
+/// Returns the optional per-connection frame rate limit configured on `sockets`.
 @internal
 pub fn frame_limits(sockets: Sockets) -> Option(rate_limit.RateLimitConfig) {
   optional_limits(sockets.config.frame_rate, sockets.config.frame_burst)
 }
 
+/// Opaque handle to a supervised `beryl` runtime.
+///
+/// Captures the application's typed callbacks in monomorphic closures so
+/// transports (`beryl_ewe`, `beryl_mist`, `beryl/transport/server`) and
+/// callers of `broadcast`, `broadcast_from`, `broadcast_presence_diff`,
+/// `beryl/snapshot`, and `stop` do not need the application's `model` or
+/// `message` type parameters.
 pub opaque type Sockets {
   Sockets(
     origin: process.Pid,
@@ -349,6 +455,8 @@ pub opaque type Sockets {
   )
 }
 
+/// Package-internal closure table bridging `Sockets` to the typed runtime
+/// processes without exposing `model` or `message` type parameters.
 @internal
 pub type AppHandle {
   AppHandle(
@@ -379,30 +487,41 @@ pub type AppHandle {
   )
 }
 
+/// Package-internal errors returned when querying runtime stats for
+/// `beryl/snapshot`.
 @internal
 pub type StatsError {
+  /// The runtime actor exited or was not running.
   StatsRuntimeUnavailable
+  /// The stats request exceeded its 1000 ms timeout.
   StatsRequestTimedOut
+  /// The runtime work queue rejected the stats request.
   StatsAdmissionRejected(overload.AdmissionError)
+  /// The stats call received an invalid timeout value.
   StatsInvalidTimeout(timeout_milliseconds: Int)
 }
 
+/// Returns the default wire codec configured on `sockets`.
 @internal
 pub fn configured_codec(sockets: Sockets) -> codec.Codec {
   sockets.config.codec
 }
 
+/// Returns `True` if telemetry emission is enabled on `sockets`.
 @internal
 pub fn channels_telemetry_enabled(sockets: Sockets) -> Bool {
   sockets.config.telemetry
 }
 
+/// Returns `True` when per-IP connection count or connection rate limits
+/// require transports to supply a valid client IP on upgrade.
 @internal
 pub fn client_ip_required(sockets: Sockets) -> Bool {
   sockets.config.max_connections_per_ip > 0
   || sockets.config.connection_rate_per_ip > 0
 }
 
+/// Returns the optional `ConnectionLimiter` handle owned by `sockets`.
 @internal
 pub fn configured_connection_limiter(
   sockets: Sockets,
@@ -410,31 +529,50 @@ pub fn configured_connection_limiter(
   sockets.connection_limiter
 }
 
+/// Returns the configured maximum inbound frame size in bytes on `sockets`.
 @internal
 pub fn configured_max_inbound_frame_bytes(sockets: Sockets) -> Int {
   sockets.config.max_inbound_frame_bytes
 }
 
+/// Validation errors returned by `validate_config` and `supervised`.
 pub type ConfigError {
+  /// `heartbeat_timeout_ms` was below `minimum` (`2`).
   HeartbeatTimeoutTooLow(minimum: Int)
+  /// A connection limit was negative.
   NegativeConnectionLimit(limit: ConnectionLimit, value: Int)
+  /// Protocol-level limits failed `beryl_protocol.validate_config`.
   InvalidProtocolConfig(reason: protocol.Error)
+  /// A configured rate limit exceeded `maximum` (`1_000_000_000` per second).
   RateLimitTooHigh(maximum: Int)
+  /// A positive rate limit was paired with a negative `burst`.
   InvalidRateLimitBurst(burst: Int)
+  /// A topic rate override used an invalid topic pattern.
   InvalidTopicPattern(pattern: String, reason: topic.TopicError)
 }
 
+/// Identifies which connection limit field failed validation in
+/// `NegativeConnectionLimit`.
 pub type ConnectionLimit {
+  /// The per-IP simultaneous connection limit (`with_max_connections_per_ip`).
   PerIpConnections
+  /// The global simultaneous connection limit (`with_max_connections`).
   TotalConnections
 }
 
+/// Errors returned by `stop`.
 pub type StopError {
+  /// The runtime supervisor was not running, already stopped, or belongs to
+  /// another BEAM node.
   NotRunning
+  /// The runtime did not finish draining and exit within 5000 ms.
   StopTimeout
+  /// The stop request failed due to an invalid timeout value.
   StopInvalidTimeout(timeout_milliseconds: Int)
 }
 
+/// Validates all limits, protocol settings, rate limits, and topic patterns in
+/// `config`.
 pub fn validate_config(config: Config) -> Result(Nil, ConfigError) {
   use <- bool.guard(
     when: config.heartbeat_timeout_ms < 2,
@@ -500,6 +638,13 @@ fn validate_topic_rate(
   |> result.replace(Nil)
 }
 
+/// Gracefully stops the supervised runtime subtree backing `sockets` and waits
+/// up to 5000 ms for it to terminate.
+///
+/// The subtree runs as a `Transient` child so an intentional `stop` does not
+/// trigger a parent supervisor restart. Returns `Error(NotRunning)` if already
+/// stopped or called from another node, or `Error(StopTimeout)` if shutdown
+/// does not finish in time.
 pub fn stop(sockets: Sockets) -> Result(Nil, StopError) {
   sockets.app.stop()
 }
@@ -520,6 +665,14 @@ fn await_down(monitor: process.Monitor) -> Result(Nil, Nil) {
   process.selector_receive(selector, 5000)
 }
 
+/// Validates `config` and builds a supervised app-dispatch runtime returning
+/// `#(Sockets, ChildSpecification)`.
+///
+/// Each admitted WebSocket runs `init` once with `socket.ConnectInfo(message)`
+/// to create its initial `model` and startup effects, then handles subsequent
+/// `socket.Input(message)` events through `update`. Add the returned
+/// `ChildSpecification` to your application supervisor before accepting
+/// transport connections.
 pub fn supervised(
   config: Config,
   init init: fn(socket.ConnectInfo(message)) -> #(model, List(socket.Effect)),
@@ -531,6 +684,8 @@ pub fn supervised(
   child_spec_with(config, init, update, None)
 }
 
+/// Validates `config` and builds a supervised per-topic worker runtime used by
+/// `beryl/channel.supervised`.
 @internal
 pub fn worker_child_spec(
   config: Config,
@@ -982,11 +1137,15 @@ fn send_runtime(
   work_queue.send(queue, message)
 }
 
+/// Returns the current PID of the runtime router actor, or `Error(Nil)` if
+/// stopped or remote.
 @internal
 pub fn app_runtime_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   sockets.app.runtime_owner()
 }
 
+/// Returns the current PID of the connection-limiter actor, or `Error(Nil)` if
+/// disabled, stopped, or remote.
 @internal
 pub fn app_limiter_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   use <- bool.guard(
@@ -996,11 +1155,14 @@ pub fn app_limiter_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   app_limiter_owner(sockets.connection_limiter)
 }
 
+/// Returns `True` if `sockets` was created on the current BEAM node.
 @internal
 pub fn is_local(sockets: Sockets) -> Bool {
   pubsub_native.is_local_pid(sockets.origin)
 }
 
+/// Returns the current PID of the socket factory supervisor, or `Error(Nil)`
+/// if stopped or remote.
 @internal
 pub fn app_socket_factory_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
   sockets.app.socket_factory_owner()
@@ -1045,11 +1207,14 @@ fn internal_logging_config(logging: LoggingConfig) -> internal.LoggingConfig {
   )
 }
 
+/// Constructs a `log.Logger` named `name` configured with `sockets`'s logging
+/// settings.
 @internal
 pub fn configured_logger(sockets: Sockets, name: String) -> log.Logger {
   internal.configured_logger(name, configured_logging(sockets))
 }
 
+/// Returns the internal logging configuration stored in `sockets`.
 @internal
 pub fn configured_logging(sockets: Sockets) -> internal.LoggingConfig {
   internal_logging_config(sockets.config.logging)
@@ -1060,11 +1225,17 @@ pub fn configured_logging(sockets: Sockets) -> internal.LoggingConfig {
 // app runtime closures captured by `supervised`.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Returns the internal `AppHandle` closure table for `sockets`.
 @internal
 pub fn app_dispatch(sockets: Sockets) -> AppHandle {
   sockets.app
 }
 
+/// Broadcasts `event` with `payload` to every socket joined to `topic_name`,
+/// locally and across PubSub when configured.
+///
+/// Returns `Error(overload.AdmissionError)` if the runtime router queue is
+/// unavailable or overloaded.
 pub fn broadcast(
   sockets: Sockets,
   topic_name: String,
@@ -1074,6 +1245,12 @@ pub fn broadcast(
   sockets.app.broadcast(topic_name, event, payload, None)
 }
 
+/// Encodes `diff` for `topic_name` with `beryl/presence/wire.encode_diff` and
+/// broadcasts a `"presence_diff"` event.
+///
+/// Respects `presence.diff_scope(diff)`: `Cluster` diffs broadcast across the
+/// cluster (if PubSub is configured), whereas `LocalNode` diffs deliver only
+/// to sockets on this node to prevent cross-node rebroadcast loops.
 pub fn broadcast_presence_diff(
   sockets: Sockets,
   topic_name: String,
@@ -1087,6 +1264,11 @@ pub fn broadcast_presence_diff(
   }
 }
 
+/// Broadcasts `event` with `payload` to every socket joined to `topic_name`
+/// except `except_socket_id`, locally and across PubSub when configured.
+///
+/// Returns `Error(overload.AdmissionError)` if the runtime router queue is
+/// unavailable or overloaded.
 pub fn broadcast_from(
   sockets: Sockets,
   except_socket_id: String,

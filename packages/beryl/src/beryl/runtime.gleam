@@ -1,3 +1,17 @@
+//// Core app-dispatch runtime implementing the three-tier actor topology:
+////
+//// 1. **Router actor (`start_named`)**: owns the named `RouterQueue`, admits
+////    sockets (`AdmitSocket`), indexes socket-to-topic memberships, fans out
+////    local and PubSub broadcasts, aggregates `StatsSnapshot`, and coordinates
+////    graceful `Stop`.
+//// 2. **Socket actors (`socket_factory_child`, `start_socket_child`)**: one
+////    `Temporary` supervised actor per connection running `beryl_protocol`,
+////    per-socket rate limits, heartbeat timers, and an ordered step-stack
+////    interpreter that suspends/resumes around asynchronous presence
+////    acknowledgments and topic worker teardown.
+//// 3. **Topic workers (`WorkerOpener`)**: optional per-topic actors spawned
+////    under each socket actor (used by `beryl/channel`), running `join` during
+////    init and reporting backpressured `WorkerReport` batches.
 
 import beryl/app_supervisor
 import beryl/atomic_token
@@ -38,6 +52,7 @@ import gleam/set.{type Set}
 import gleam/string
 import rasa/monotonic
 
+/// Internal runtime configuration unpacked from `beryl.Config`.
 pub type Config {
   Config(
     codec: Codec,
@@ -64,9 +79,15 @@ pub type Config {
 @external(erlang, "beryl_ffi", "consume_work_available")
 fn consume_work_available(subject: Subject(Message(message))) -> Nil
 
+/// Internal message protocol shared by the router actor and per-connection
+/// socket actors.
 pub type Message(message) {
+  /// Wakeup sent by `work_queue` when pending work transitions from empty.
   WorkAvailable
+  /// Periodic 100 ms recovery tick reclaiming dead producers' retained leases.
   WorkRecoveryTick
+  /// Socket admission request pairing transport callbacks, `ConnectSeed`,
+  /// one-shot `atomic_token.Token`, and the spawned socket actor's `Inbox`.
   AdmitSocket(
     owner: process.Pid,
     socket_id: String,
@@ -81,12 +102,21 @@ pub type Message(message) {
     actor_pid: process.Pid,
     actor_queue: work_queue.Queue(Message(message)),
   )
+  /// Disconnect notification from the transport layer for `socket_id`.
   SocketDisconnected(socket_id: String)
+  /// Decoded text wire message routed to `socket_id`.
   RouteDecoded(socket_id: String, message: codec.Inbound)
+  /// Decoded binary wire message (e.g. Phoenix V2 binary push) routed to `socket_id`.
   RouteDecodedBinary(socket_id: String, message: codec.Inbound)
+  /// Raw binary frame routed to all joined topics on `socket_id` (when codec
+  /// returns `RawBinary`).
   HandleBinary(socket_id: String, data: BitArray)
+  /// Typed application message sent to `socket_id` via `socket.Sender`.
   AppInfo(socket_id: String, message: message)
+  /// Local + cluster PubSub broadcast request (optionally excluding `except`).
   Broadcast(topic: String, event: String, payload: Json, except: Option(String))
+  /// Broadcast emitted by a socket actor after inline delivery to
+  /// `inline_recipients` local targets.
   SocketBroadcast(
     topic: String,
     event: String,
@@ -94,16 +124,27 @@ pub type Message(message) {
     except: Option(String),
     inline_recipients: Int,
   )
+  /// Local-only broadcast request that skips cluster PubSub publication.
   LocalBroadcast(topic: String, event: String, payload: Json)
+  /// Cluster broadcast received from `beryl/pubsub`.
   RemoteBroadcast(pubsub.Message(Json))
+  /// Periodic per-socket heartbeat timeout check.
   CheckHeartbeats
+  /// Point-in-time router occupancy query backing `beryl/snapshot`.
   GetStats(reply: fn(StatsSnapshot) -> Nil)
+  /// Asynchronous presence mutation acknowledgment matching a suspended step.
   PresenceAcknowledged(acknowledgement: presence.MutationAck)
+  /// Timeout firing if a suspended presence mutation does not acknowledge in time.
   PresenceOperationTimedOut(socket_id: String, operation_id: Int)
+  /// Graceful shutdown request from `app_supervisor`.
   Stop(reply: Subject(app_supervisor.StopCompletion))
+  /// Socket-to-router notification indexing `socket_id` on `topic`.
   IndexJoin(socket_id: String, actor: Pid, topic: String)
+  /// Socket-to-router notification removing `socket_id` from `topic`.
   IndexLeave(socket_id: String, actor: Pid, topic: String)
+  /// Socket-to-router notification emitted after `init` completes admission.
   SocketConnected(socket_id: String, actor: Pid, connected_at: Int)
+  /// Socket-to-router terminal telemetry summary emitted on socket teardown.
   SocketTerminated(
     socket_id: String,
     actor: Pid,
@@ -111,13 +152,21 @@ pub type Message(message) {
     joined_channels: Int,
     reason: telemetry.DisconnectReason,
   )
+  /// Socket-to-router cleanup notification once teardown finishes.
   SocketClosed(socket_id: String, actor: Pid)
+  /// Monitor notification received by a socket actor when its router exits.
   RouterDown
+  /// Monitor notification received by the router when a socket actor exits.
   SocketActorDown(down: process.Down)
+  /// Internal stop signal cancelling an unadmitted or orphaned socket actor.
   StopSocketActor
+  /// Router shutdown deadline timer when socket actors fail to drain in time.
   StopTimedOut
+  /// Router-to-socket command initiating graceful teardown during `Stop`.
   FinalizeForStop
+  /// Socket-to-router acknowledgment that graceful stop completed.
   StopPhaseDone(actor: Pid)
+  /// Result batch reported by a topic worker to its owning socket actor.
   WorkerReport(
     socket_id: String,
     topic: String,
@@ -125,30 +174,48 @@ pub type Message(message) {
     report: WorkerReport,
     reservation: Option(ReportReservation),
   )
+  /// Monitor notification received by a socket actor when a topic worker exits.
   WorkerDown(down: process.Down)
+  /// Timeout firing if a topic worker fails to terminate within its deadline.
   WorkerTerminateTimedOut(socket_id: String, worker: Pid)
+  /// Timeout firing if a newly spawned socket actor is never admitted.
   BootTimedOut
 }
 
+/// Outcome reported by a topic worker to its owning socket actor.
 pub type WorkerReport {
+  /// Worker step completed normally with `effects`, optional `closing` flag,
+  /// telemetry `source`, and optional presence subscription flow-control credit.
   WorkerRan(
     effects: List(Effect),
     closing: Bool,
     source: Source,
     credit: Option(#(presence.Subscription, Int)),
   )
+  /// Worker processed its initial presence snapshot and is ready to unhold
+  /// queued messages.
   WorkerPresenceReady
+  /// Worker's presence observation stream terminated with `reason`.
   WorkerObservationFailed(reason: presence.ObservationError)
+  /// Worker callback raised an exception rescued as `crash`.
   WorkerCrashed(crash: String, source: Source)
+  /// Worker input/output queue or effect batch admission failed.
   WorkerAdmissionFailed(error: overload.AdmissionError, source: Source)
+  /// Worker finished `on_terminate` and is exiting.
   WorkerTerminated(outcome: Result(List(Effect), WorkerTerminationError))
 }
 
+/// Failure encountered while running a topic worker's `on_terminate` callback.
 pub type WorkerTerminationError {
+  /// `on_terminate` raised an exception rescued as `crash`.
   TerminationCrashed(crash: String)
+  /// Termination effects exceeded `effect_limits` or socket output capacity.
   TerminationOutputRejected(error: overload.AdmissionError)
 }
 
+/// Paired queue reservations tracking a worker step's optional `input` lease
+/// (on the worker queue) and `output` lease (on the socket queue) until the
+/// socket actor applies the report.
 pub type ReportReservation {
   ReportReservation(
     input: Option(work_queue.Reservation),
@@ -156,6 +223,7 @@ pub type ReportReservation {
   )
 }
 
+/// Point-in-time router counts returned by `GetStats`.
 pub type StatsSnapshot {
   StatsSnapshot(
     connected_sockets: Int,
@@ -262,8 +330,11 @@ type WorkerObserver {
 
 type Suspension(message) {
   Suspension(
+    // Asynchronous wait condition that paused the socket's effect stack.
     waiting: Waiting,
+    // Deadline timer that resumes the stack if the wait times out.
     timer: process.Timer,
+    // Remaining steps to execute once the wait resolves.
     stack: List(Step(message)),
   )
 }
@@ -415,6 +486,7 @@ type SocketState(model, message) {
   )
 }
 
+/// Telemetry origin describing which callback turn produced a set of effects.
 pub type Source {
   JoinSource(reference: JoinReference, started_at: Int)
   MessageSource(topic: String, kind: telemetry.MessageKind, started_at: Int)
@@ -478,6 +550,11 @@ fn stop_reason_to_disconnect_reason(
   }
 }
 
+/// Starts the named router actor for an application instance.
+///
+/// Publishes its endpoint and `RouterQueue` under `name`, attaches an
+/// `AsyncSubscriber` when `pubsub_option` is `Some(_)`, and monitors every
+/// admitted socket actor via `SocketActorDown`.
 pub fn start_named(
   config: Config,
   name name: process.Name(Message(message)),
@@ -572,9 +649,14 @@ pub fn start_named(
   |> actor.start
 }
 
+/// Message type of the per-app `factory_supervisor` that spawns `Temporary`
+/// socket actors on demand.
 pub type SocketFactoryMessage(message) =
   factory_supervisor.Message(SocketSpawn(message), Inbox(message))
 
+/// Startup arguments passed to `start_socket_child` binding the new socket
+/// actor to a specific `router_pid`, its `router_queue`, and the pre-retained
+/// admission `reservation` (whose cleanup stops the socket actor on failure).
 pub type SocketSpawn(message) {
   SocketSpawn(
     router_pid: process.Pid,
@@ -583,6 +665,8 @@ pub type SocketSpawn(message) {
   )
 }
 
+/// Pair of direct `Subject` and `SocketQueue` returned by a newly spawned
+/// socket actor.
 pub type Inbox(message) {
   Inbox(
     subject: Subject(Message(message)),
@@ -590,6 +674,8 @@ pub type Inbox(message) {
   )
 }
 
+/// Builds the `factory_supervisor` child specification (`Temporary` restart
+/// strategy) that spawns per-connection socket actors for `router`.
 pub fn socket_factory_child(
   config config: Config,
   init init: fn(ConnectInfo(message)) -> #(model, List(Effect)),
@@ -617,6 +703,8 @@ pub fn socket_factory_child(
   |> factory_supervisor.supervised
 }
 
+/// Spawns one socket actor child under `factory` with `spawn`, rescuing
+/// lookup/supervisor exits into `Error(actor.InitFailed(crash))`.
 pub fn start_socket_child(
   factory factory: process.Name(SocketFactoryMessage(message)),
   spawn spawn: SocketSpawn(message),
@@ -2087,6 +2175,10 @@ fn new_protocol(
   protocol.new(limits, epoch, monotonic_time_ms())
 }
 
+/// Translates `runtime.Config` limits into a validated `beryl_protocol.Config`.
+///
+/// Maps non-positive `max_joined_topics_per_socket` to `2^53 - 1` (unlimited)
+/// and sets `max_pending` to `overload.max_items(config.socket_queue_limits)`.
 @internal
 pub fn protocol_config(
   config: Config,
@@ -7169,6 +7261,8 @@ const worker_terminate_timeout_ms = 5000
 
 const stop_worker_terminate_timeout_ms = 1000
 
+/// Hooks supplied by `beryl/channel` to pre-validate topic patterns (`accepts`)
+/// and initialize per-topic worker actors (`open`) inside each socket actor.
 pub type WorkerOpener {
   WorkerOpener(
     accepts: fn(String) -> Result(Nil, Json),

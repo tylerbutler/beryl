@@ -1,3 +1,16 @@
+//// WebSocket transport adapter connecting Ewe servers to `beryl`.
+////
+//// Delegates path matching, origin checks, protocol version validation,
+//// connection limits, `on_connect` authorization, frame sizing, rate limiting,
+//// and outbound write accounting to `beryl/transport/server`.
+////
+//// Supports both HTTP/1.1 WebSocket upgrades and HTTP/2 extended `CONNECT`
+//// streams. For `CONNECT` requests without a `Host` header, populates `host`
+//// from the request authority so origin checks evaluate the same authority.
+//// For admitted `CONNECT` streams, spawns an unlinked watcher that terminates
+//// the connection process if its runtime exits while a write is blocked.
+//// Peer IP extraction supports TCP sockets and returns `Error(Nil)` for Unix
+//// domain sockets.
 
 import beryl/transport.{type Sockets}
 import beryl/transport/server.{type ConnectionState, type SendRequest}
@@ -10,6 +23,17 @@ import gleam/int
 import gleam/option.{None, Some}
 import gleam/result
 
+/// Attempts to upgrade `request` into a `beryl` WebSocket connection on
+/// `sockets` using `config`.
+///
+/// Calls `next` when `request.path` does not match the path configured in
+/// `config`. Returns an empty HTTP error response (`ewe.Empty`) when origin,
+/// protocol version, client IP, connection limit, or `on_connect` checks reject
+/// the upgrade.
+///
+/// For HTTP/2 `CONNECT` requests that omit the `host` header, populates `host`
+/// from `request.host` (and `request.port` when present) before delegating to
+/// `beryl/transport/server.upgrade`.
 pub fn upgrade(
   request: Request(Connection),
   sockets: Sockets,
@@ -65,6 +89,12 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
   }
 }
 
+/// Builds an Ewe request handler that routes WebSocket upgrade and HTTP/2
+/// `CONNECT` requests through `upgrade` and forwards all other requests to
+/// `http_fallback`.
+///
+/// Requests whose path does not match `config` also fall through to
+/// `http_fallback`.
 pub fn handler(
   sockets: Sockets,
   config: server.TransportConfig(Connection),

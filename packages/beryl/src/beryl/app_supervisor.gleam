@@ -1,3 +1,11 @@
+//// Supervision-owner actor that wraps `beryl`'s internal static supervisor
+//// subtree to coordinate graceful shutdown via `beryl.stop`.
+////
+//// By recording an intentional stop before signaling the runtime to drain,
+//// this actor exits normally after both the runtime acknowledgment and
+//// subtree supervisor exit complete (preventing a parent `Transient`
+//// supervisor from restarting `beryl`), while exiting abnormally if the
+//// subtree exhausts its restart intensity without an intentional stop.
 
 import beryl/endpoint
 import beryl/overload
@@ -9,22 +17,37 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/result
 
+/// Immediate synchronous reply from `request_stop` indicating whether a
+/// graceful shutdown sequence was initiated.
 pub type StopAcceptance {
+  /// This actor transitioned to `Stopping` and signaled the runtime to drain.
   StopAccepted
+  /// Shutdown was already in progress or the runtime process was unavailable.
   StopRejected
 }
 
+/// Final outcome sent to the caller's `finished` subject once shutdown
+/// completes or aborts.
 pub type StopCompletion {
+  /// The runtime drained and the subtree supervisor exited cleanly.
   StopCompleted
+  /// The runtime crashed before acknowledging stop completion.
   StopIncomplete
 }
 
+/// Messages handled by the `app_supervisor` owner actor.
 pub type Message {
+  /// Signals that work is queued in the actor's single-slot work queue.
   WorkAvailable
+  /// Periodic 100 ms tick retrying queue drain in case a wakeup was missed.
   RecoverWork
+  /// Runtime acknowledged drain completion with `completion`.
   RuntimeStopped(completion: StopCompletion)
+  /// Monitor notification for the runtime process being stopped.
   RuntimeDown(process.Down)
+  /// Trapped exit signal from the linked subtree supervisor or parent process.
   LinkedExit(process.ExitMessage)
+  /// Graceful stop request enqueued by `request_stop`.
   StopRuntime(
     started: fn(StopAcceptance) -> Nil,
     finished: process.Subject(StopCompletion),
@@ -61,6 +84,12 @@ type State {
   )
 }
 
+/// Starts the owner actor under `name`, traps exits, starts the inner
+/// `static_supervisor` via `start_supervisor`, and publishes a single-slot
+/// work queue (`items: 1, bytes: 256`) for `request_stop`.
+///
+/// If the parent process exits, sends `shutdown` to the inner supervisor and
+/// waits up to 5000 ms before force-killing it.
 pub fn start(
   name: process.Name(Message),
   stop_runtime: fn(process.Subject(StopCompletion)) ->
@@ -125,6 +154,11 @@ pub fn start(
   |> actor.start
 }
 
+/// Synchronously asks the `app_supervisor` registered at `name` to begin a
+/// graceful stop and notify `finished` upon completion.
+///
+/// Returns `#(StopAcceptance, owner_pid)` within 1000 ms so the caller can
+/// monitor `owner_pid` while awaiting `finished`.
 pub fn request_stop(
   name: process.Name(Message),
   finished: process.Subject(StopCompletion),

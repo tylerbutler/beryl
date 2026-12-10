@@ -1,3 +1,17 @@
+//// Typed ETS tables, heirs, and ownership transfers for the Erlang runtime.
+////
+//// Each `Table(key, value)` handle stores the exact opaque ETS table
+//// identifier (TID), even when the table also registers a global name. A stale
+//// handle cannot access a replacement table created later under the same name.
+////
+//// Tables start with restricted access during setup until the TID is captured
+//// and concurrency flags apply. Requested access and heir configuration then
+//// apply in one atomic `ets:setopts` update so external processes cannot write
+//// to a table before setup finishes.
+////
+//// Use `new` and the `with_*` builders to configure a table, `create` to start
+//// it, `set_heir` or `give_away` to transfer ownership, and `select_transfers`
+//// to receive validated `ETS-TRANSFER` messages in a process selector.
 
 import gleam/dynamic/decode
 import gleam/erlang/atom
@@ -5,37 +19,65 @@ import gleam/erlang/process
 import gleam/option.{type Option}
 import gleam/result
 
+/// A typed handle to a specific ETS table instance.
+///
+/// The handle refers to the underlying opaque ETS table identifier rather than
+/// a registered table name, so operations fail with `TableDoesNotExist` after
+/// the instance is deleted even if a new table reuses the same name.
 pub type Table(key, value)
 
+/// Storage semantics for keys and values in an ETS table.
 pub type TableType {
+  /// Stores at most one entry per key with unordered hash lookup.
   Set
+  /// Stores at most one entry per key in Erlang term order.
   OrderedSet
+  /// Allows multiple distinct `{key, value}` entries under the same key.
   Bag
+  /// Allows duplicate `{key, value}` entries under the same key.
   DuplicateBag
 }
 
+/// Process visibility and write permissions for an ETS table.
 pub type Access {
+  /// Only the owner process can read and write entries.
   Private
+  /// Only the owner process can write entries; all local processes can read.
   Protected
+  /// All local processes can read and write entries.
+  ///
+  /// Deleting the table and changing ownership still require the owner process.
   Public
 }
 
+/// Heir configuration used when the table owner exits.
 pub type Heir(data) {
+  /// Deletes the table when the owner process exits.
   NoHeir
+  /// Transfers ownership to `process` with `data` when the owner exits.
   Heir(
+    /// Live local process that inherits the table on owner exit.
     process: process.Pid,
+    /// Payload delivered in the `ETS-TRANSFER` message.
     data: data,
   )
 }
 
+/// A validated ETS table ownership transfer received by the new owner.
 pub type Transfer(key, value, data) {
   Transfer(
+    /// The transferred table instance, now owned by the receiving process.
     table: Table(key, value),
+    /// The process that previously owned the table.
     previous_owner: process.Pid,
+    /// Decoded heir or gift payload supplied by the previous owner.
     data: data,
   )
 }
 
+/// Configuration builder for creating an ETS table.
+///
+/// The type parameter tracks the heir payload type attached with `with_heir`.
 pub opaque type Builder(heir_data) {
   Builder(
     name: String,
@@ -48,34 +90,66 @@ pub opaque type Builder(heir_data) {
   )
 }
 
+/// Errors returned when creating an ETS table fails.
 pub type CreateError {
+  /// A named table with the requested name already exists on this node.
   TableAlreadyExists
+  /// The table name is not valid UTF-8 or exceeds 255 Unicode code points.
   InvalidName
+  /// The configured heir is not a live process on the local node.
   InvalidHeir
+  /// ETS rejected the table options during creation or setup.
   InvalidOptions
 }
 
+/// Errors returned by table read, write, query, and delete operations.
 pub type TableError {
+  /// The referenced table instance no longer exists.
   TableDoesNotExist
+  /// The calling process lacks permission for the operation.
+  ///
+  /// For `delete`, every process other than the current owner receives
+  /// `AccessDenied`, even on a `Public` table.
   AccessDenied
 }
 
+/// Errors returned by ownership transfer and heir update operations.
 pub type OwnershipError {
+  /// The referenced table instance no longer exists.
   OwnershipTableDoesNotExist
+  /// The calling process does not own the table.
   NotOwner
+  /// The target heir is not a live process on the local node.
   InvalidOwnershipHeir
+  /// The `give_away` recipient process is not alive.
   RecipientNotAlive
+  /// The `give_away` recipient runs on a remote BEAM node.
   RecipientNotLocal
+  /// The `give_away` recipient is already the current owner process.
   RecipientIsOwner
 }
 
+/// Errors returned when decoding an `ETS-TRANSFER` message in `select_transfers`.
 pub type TransferDecodeError {
+  /// The selected message did not match the `ETS-TRANSFER` record layout.
   InvalidTransferMessage
+  /// The transferred table is missing, untagged by name, spoofed, or not
+  /// currently owned by the receiving process.
   InvalidTable
+  /// The previous-owner field in the transfer message is not a process ID.
   InvalidPreviousOwner
+  /// Decoding the transfer payload with the caller's decoder failed.
   InvalidHeirData(List(decode.DecodeError))
 }
 
+/// Creates a table builder with default options.
+///
+/// Defaults to `Protected` access, unnamed table mode (no atom interned for
+/// `name`), `read_concurrency` disabled, `write_concurrency` disabled, and
+/// `NoHeir`.
+///
+/// `name` is validated as a UTF-8 string of at most 255 code points during
+/// `create`, even when the table remains unnamed.
 pub fn new(name: String, table_type: TableType) -> Builder(Nil) {
   Builder(
     name: name,
@@ -88,14 +162,21 @@ pub fn new(name: String, table_type: TableType) -> Builder(Nil) {
   )
 }
 
+/// Sets the process access level (`Private`, `Protected`, or `Public`).
 pub fn with_access(builder: Builder(data), access: Access) -> Builder(data) {
   Builder(..builder, access: access)
 }
 
+/// Registers the table under its configured name in the local ETS registry.
+///
+/// Named tables intern `name` as an Erlang atom during `create` and fail with
+/// `TableAlreadyExists` if another live table uses the same name. The returned
+/// `Table` handle still tracks the opaque table identifier.
 pub fn with_named_table(builder: Builder(data)) -> Builder(data) {
   Builder(..builder, named_table: True)
 }
 
+/// Enables or disables the ETS `read_concurrency` tuning option.
 pub fn with_read_concurrency(
   builder: Builder(data),
   enabled: Bool,
@@ -103,6 +184,7 @@ pub fn with_read_concurrency(
   Builder(..builder, read_concurrency: enabled)
 }
 
+/// Enables or disables the ETS `write_concurrency` tuning option.
 pub fn with_write_concurrency(
   builder: Builder(data),
   enabled: Bool,
@@ -110,6 +192,10 @@ pub fn with_write_concurrency(
   Builder(..builder, write_concurrency: enabled)
 }
 
+/// Configures an heir process and payload to inherit the table if the owner
+/// process exits.
+///
+/// `process` must be a live process on the local node when `create` runs.
 pub fn with_heir(
   builder: Builder(previous_data),
   process: process.Pid,
@@ -126,6 +212,7 @@ pub fn with_heir(
   )
 }
 
+/// Clears any heir previously attached to the builder.
 pub fn without_heir(builder: Builder(previous_data)) -> Builder(Nil) {
   Builder(
     name: builder.name,
@@ -138,6 +225,11 @@ pub fn without_heir(builder: Builder(previous_data)) -> Builder(Nil) {
   )
 }
 
+/// Creates the ETS table owned by the calling process.
+///
+/// Validates the table name and heir process before creating the table. If
+/// final option setup fails after allocation, the newly created table instance
+/// is deleted before returning the error.
 pub fn create(
   builder: Builder(heir_data),
 ) -> Result(Table(key, value), CreateError) {
@@ -163,6 +255,11 @@ fn create_ffi(
   heir: Heir(data),
 ) -> Result(Table(key, value), CreateError)
 
+/// Inserts a `{key, value}` entry into the table.
+///
+/// For `Set` and `OrderedSet` tables, this replaces any existing value stored
+/// under `key`. Returns `Error(TableDoesNotExist)` if the table was deleted or
+/// `Error(AccessDenied)` if the calling process cannot write to it.
 @external(erlang, "beryl_heirloom_ffi", "insert")
 pub fn insert(
   table: Table(key, value),
@@ -170,24 +267,41 @@ pub fn insert(
   value: value,
 ) -> Result(Nil, TableError)
 
+/// Looks up `key` in the table.
+///
+/// Returns `Ok(None)` when no entry matches `key` and `Ok(Some(value))` for
+/// the first matching entry. For `Bag` and `DuplicateBag` tables with multiple
+/// values under `key`, only the first entry returned by `ets:lookup/2` is
+/// returned.
 @external(erlang, "beryl_heirloom_ffi", "lookup")
 pub fn lookup(
   table: Table(key, value),
   key: key,
 ) -> Result(Option(value), TableError)
 
+/// Deletes the table instance.
+///
+/// Only the current owner process can delete a table. Non-owners receive
+/// `Error(AccessDenied)`, even on `Public` tables.
 @external(erlang, "beryl_heirloom_ffi", "delete")
 pub fn delete(table: Table(key, value)) -> Result(Nil, TableError)
 
+/// Returns `True` if the table instance still exists on the local node.
 @external(erlang, "beryl_heirloom_ffi", "exists")
 pub fn exists(table: Table(key, value)) -> Bool
 
+/// Returns the process ID of the table's current owner.
 @external(erlang, "beryl_heirloom_ffi", "owner")
 pub fn owner(table: Table(key, value)) -> Result(process.Pid, TableError)
 
+/// Returns the configured heir process ID, or `Ok(None)` when no heir is set.
 @external(erlang, "beryl_heirloom_ffi", "heir")
 pub fn heir(table: Table(key, value)) -> Result(Option(process.Pid), TableError)
 
+/// Replaces or sets the table's heir process and transfer payload.
+///
+/// The caller must own `table`, and `process` must be a live process on the
+/// local node.
 @external(erlang, "beryl_heirloom_ffi", "set_heir")
 pub fn set_heir(
   table: Table(key, value),
@@ -195,9 +309,18 @@ pub fn set_heir(
   data: heir_data,
 ) -> Result(Nil, OwnershipError)
 
+/// Removes any heir configured on the table.
+///
+/// The caller must own `table`.
 @external(erlang, "beryl_heirloom_ffi", "clear_heir")
 pub fn clear_heir(table: Table(key, value)) -> Result(Nil, OwnershipError)
 
+/// Transfers ownership of `table` from the calling process to `process`.
+///
+/// Delivers an `ETS-TRANSFER` message with `data` to `process` while
+/// leaving any configured heir unchanged. Errors are checked in order:
+/// `OwnershipTableDoesNotExist`, `NotOwner`, `RecipientIsOwner`,
+/// `RecipientNotLocal`, and `RecipientNotAlive`.
 @external(erlang, "beryl_heirloom_ffi", "give_away")
 pub fn give_away(
   table: Table(key, value),
@@ -205,6 +328,13 @@ pub fn give_away(
   data data: gift_data,
 ) -> Result(Nil, OwnershipError)
 
+/// Adds a matcher for `ETS-TRANSFER` messages to `selector`.
+///
+/// Incoming transfers are verified against the exact opaque ETS table
+/// identifier and checked to confirm the receiving process currently owns that
+/// instance. Untagged transfers addressed only by table name, transfers for a
+/// deleted or replaced table, and transfers for tables owned by another process
+/// fail with `Error(InvalidTable)` before `data_decoder` runs.
 pub fn select_transfers(
   selector: process.Selector(message),
   data_decoder: decode.Decoder(data),

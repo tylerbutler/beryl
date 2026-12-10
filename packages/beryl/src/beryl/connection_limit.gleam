@@ -1,3 +1,19 @@
+//// Connection admission and per-IP rate limiter with ETS checkpoint recovery
+//// across actor restarts.
+////
+//// Supervised by `supervised` as a `RestForOne` pair:
+//// 1. A checkpoint manager (`start_checkpoint_manager`) that owns a public
+////    cancellation index (`OrderedSet`) and acts as the `beryl_heirloom` heir
+////    for a private checkpoint ETS table storing active reservations and
+////    per-IP rate buckets.
+//// 2. The limiter actor (`start_named`), which claims the checkpoint table on
+////    startup, restores live reservations and rate buckets, monitors permit
+////    holders, and persists changes before replying.
+////
+//// Permits follow a three-step lifecycle: `acquire_optional` (during HTTP
+//// upgrade), `bind_optional` (transferring monitor ownership to the
+//// WebSocket connection process), and `release_optional` (durable
+//// cancellation publication followed by asynchronous slot release).
 
 import beryl/endpoint
 import beryl/log
@@ -55,10 +71,16 @@ fn reservation_token_active(token: ReservationToken) -> Bool {
   atomic.get(token) != cancelled_token
 }
 
+/// Handle referencing a named connection limiter actor and its work queue.
 pub opaque type ConnectionLimiter {
   ConnectionLimiter(subject: Subject(Message), name: process.Name(Message))
 }
 
+/// Held connection capacity permit tying an upgrade reservation reference to
+/// its atomic cancellation token and durable cancellation ETS table.
+///
+/// Must be bound to the WebSocket connection process via `bind_optional` and
+/// released via `release_optional` (or automatically on holder exit).
 pub opaque type Permit {
   Permit(
     limiter: ConnectionLimiter,
@@ -152,6 +174,8 @@ type CheckpointError {
   UnexpectedCheckpointTransfer
 }
 
+/// Internal message protocol for the checkpoint manager actor that retains
+/// ETS table ownership across limiter restarts.
 @internal
 pub opaque type CheckpointMessage {
   ClaimCheckpoint(Pid)
@@ -202,6 +226,7 @@ type State {
   )
 }
 
+/// Internal message protocol for the connection limiter actor.
 pub opaque type Message {
   Acquire(
     reservation: reference.Reference,
@@ -490,6 +515,11 @@ fn handle_checkpoint_message(
   }
 }
 
+/// Starts the checkpoint manager actor registered at `name`.
+///
+/// Creates the private checkpoint `Set` (with itself as `beryl_heirloom` heir)
+/// and the public `OrderedSet` cancellation index, and hands ownership of the
+/// checkpoint table to each restarting limiter upon `claim_checkpoint`.
 @internal
 pub fn start_checkpoint_manager(
   name: process.Name(CheckpointMessage),
@@ -544,6 +574,11 @@ pub fn start_checkpoint_manager(
   |> actor.start
 }
 
+/// Requests transfer of the checkpoint ETS table from `manager` to `claimant`.
+///
+/// If another live limiter still holds the table, `manager` queues at most
+/// one live pending claimant and completes the handoff when the table returns
+/// via ETS heir transfer.
 @internal
 pub fn claim_checkpoint(
   manager: Subject(CheckpointMessage),
@@ -619,6 +654,11 @@ fn receive_cancellations(
   received
 }
 
+/// Builds a `RestForOne` supervisor child specification running the
+/// checkpoint manager ahead of the named connection limiter actor.
+///
+/// Restarting the limiter preserves reservations and rate buckets in the
+/// manager's ETS checkpoint; restarting the manager restarts the limiter.
 @internal
 pub fn supervised(
   max_per_ip: Int,
@@ -1149,6 +1189,9 @@ fn build(
   |> actor.on_message(handle_message)
 }
 
+/// Starts the connection limiter actor under `name`, claiming its checkpoint
+/// table from `manager`, restoring live reservations and rate buckets,
+/// reclaiming durable cancellations, and re-arming `manager` as table heir.
 @internal
 pub fn start_named(
   max_per_ip: Int,
@@ -1172,16 +1215,20 @@ pub fn start_named(
   |> actor.start
 }
 
+/// Wraps a registered limiter process `name` in a `ConnectionLimiter` handle.
 @internal
 pub fn from_name(name: process.Name(Message)) -> ConnectionLimiter {
   ConnectionLimiter(subject: process.named_subject(name), name: name)
 }
 
+/// Returns the live PID currently registered for `limiter`, or `Error(Nil)`.
 @internal
 pub fn pid(limiter: ConnectionLimiter) -> Result(Pid, Nil) {
   process.subject_owner(limiter.subject)
 }
 
+/// Returns a point-in-time `overload.Occupancy` snapshot of `limiter`'s work
+/// queue.
 @internal
 pub fn queue_snapshot(
   limiter: ConnectionLimiter,
@@ -1190,6 +1237,8 @@ pub fn queue_snapshot(
   work_queue.snapshot(inbox)
 }
 
+/// Returns `True` when any connection limit (`max_per_ip`, `max_total`, or
+/// `connection_rate`) is positive, indicating a limiter actor should start.
 @internal
 pub fn enabled(max_per_ip: Int, max_total: Int, connection_rate: Int) -> Bool {
   max_per_ip > 0 || max_total > 0 || connection_rate > 0
@@ -1199,6 +1248,11 @@ fn acquire(limiter: ConnectionLimiter, ip: String) -> Result(Permit, Nil) {
   request(limiter, ip)
 }
 
+/// Acquires a `Permit` for `ip` when `limiter` is `Some(_)`, or succeeds with
+/// `Ok(None)` when connection limiting is disabled.
+///
+/// Fails with `Error(Nil)` if per-IP count, total count, connection rate, or
+/// queue admission rejects the request, or if the 100 ms call times out.
 pub fn acquire_optional(
   limiter: Option(ConnectionLimiter),
   ip: String,
@@ -1234,10 +1288,14 @@ fn bind_request(permit: Permit) -> Result(Nil, Nil) {
   }
 }
 
+/// Transfers permit monitor ownership to `process.self()` when `permit` is
+/// `Some(_)`, releasing the permit automatically if binding fails.
 pub fn bind_optional(permit: Option(Permit)) -> Result(Nil, Nil) {
   bind_optional_with_cancel_hook(permit, fn() { Nil })
 }
 
+/// Test-hooked variant of `bind_optional` that invokes `after_cancel` between
+/// durable cancellation publication and sending `Release` on bind failure.
 @internal
 pub fn bind_optional_with_cancel_hook(
   permit: Option(Permit),
@@ -1249,6 +1307,9 @@ pub fn bind_optional_with_cancel_hook(
   }
 }
 
+/// Releases `permit` idempotently by publishing its reservation to the
+/// durable cancellation ETS table, revoking its atomic token, invoking
+/// `after_cancel`, and sending `Release` to the live limiter process.
 @internal
 pub fn release_with_cancel_hook(
   permit: Permit,
@@ -1283,6 +1344,7 @@ fn notify_release(permit: Permit, after_cancel: fn() -> Nil) -> Nil {
   }
 }
 
+/// Releases `permit` when `Some(_)`; no-op on `None` or repeated calls.
 pub fn release_optional(permit: Option(Permit)) -> Nil {
   case permit {
     Some(permit) -> release_with_cancel_hook(permit, fn() { Nil })

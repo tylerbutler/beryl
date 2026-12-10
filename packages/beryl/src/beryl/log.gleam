@@ -1,3 +1,9 @@
+//// Structured logging wrapper over `palabres` with level filtering, lazy
+//// debug gating, and metadata sanitization.
+////
+//// Metadata values (except `"frame_preview"` and `"crash"`) pass through
+//// `field`, which replaces C0/C1 control characters with `"?"` and truncates
+//// values over 256 UTF-8 bytes to 253 bytes plus `"..."`.
 
 import gleam/bit_array
 import gleam/bool
@@ -8,6 +14,7 @@ import palabres
 @external(erlang, "beryl_ffi", "logging_debug_enabled")
 fn host_debug_enabled() -> Bool
 
+/// Internal log severity ordered `Debug < Info < Warn < ErrorLevel`.
 pub type Level {
   Debug
   Info
@@ -15,14 +22,17 @@ pub type Level {
   ErrorLevel
 }
 
+/// Opaque named logger storing its component `name` and minimum `Level`.
 pub opaque type Logger {
   Logger(name: String, minimum: Level)
 }
 
+/// Creates a `Logger` named `name` with `Debug` minimum level.
 pub fn new(name: String) -> Logger {
   Logger(name, Debug)
 }
 
+/// Returns `logger` with its minimum emitted severity set to `minimum`.
 pub fn with_level(logger: Logger, minimum: Level) -> Logger {
   Logger(..logger, minimum:)
 }
@@ -67,10 +77,14 @@ fn apply_metadata(builder: palabres.Log, metadata: Metadata) -> palabres.Log {
   palabres.string(builder, key, value)
 }
 
+/// Logs `message` at `Debug` level when both `logger`'s minimum level and the
+/// host OTP `:logger` configuration enable debug logs.
 pub fn debug(logger: Logger, message: String, metadata: Metadata) -> Nil {
   debug_lazy(logger, message, fn() { metadata })
 }
 
+/// Lazily builds `metadata` and logs at `Debug` level only when both
+/// `logger.minimum == Debug` and OTP `:logger` allows debug events.
 pub fn debug_lazy(
   logger: Logger,
   message: String,
@@ -81,6 +95,8 @@ pub fn debug_lazy(
   emit(logger, Debug, message, metadata())
 }
 
+/// Alias for `debug_lazy` used on hot rejection paths (rate limits, decode
+/// errors) to avoid formatting metadata when debug logging is off.
 pub fn rejection(
   logger: Logger,
   message: String,
@@ -89,6 +105,9 @@ pub fn rejection(
   debug_lazy(logger, message, metadata)
 }
 
+/// Sanitizes an untrusted string for log metadata by replacing ASCII/C1
+/// control codepoints (`< 32` or `127..159`) with `"?"` and truncating strings
+/// exceeding 256 UTF-8 bytes to at most 253 valid UTF-8 bytes plus `"..."`.
 pub fn field(text: String) -> String {
   let limit = case string.byte_size(text) > 256 {
     True -> 253
@@ -120,14 +139,17 @@ fn field_prefix(
   }
 }
 
+/// Logs `message` at `Info` level when permitted by `logger`'s minimum level.
 pub fn info(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, Info, message, metadata)
 }
 
+/// Logs `message` at `Warn` level when permitted by `logger`'s minimum level.
 pub fn warn(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, Warn, message, metadata)
 }
 
+/// Logs `message` at `ErrorLevel` when permitted by `logger`'s minimum level.
 pub fn error(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, ErrorLevel, message, metadata)
 }

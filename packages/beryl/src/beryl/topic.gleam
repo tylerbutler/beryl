@@ -1,3 +1,8 @@
+//// Topic pattern parsing, wildcard extraction, segment utilities, and
+//// topic/event validation for `beryl` channels.
+////
+//// Topics use `:`-delimited segments such as `"room:lobby"` or
+//// `"org:acme:room:42"`.
 
 import beryl_protocol
 import gleam/bool
@@ -5,12 +10,28 @@ import gleam/list
 import gleam/result
 import gleam/string
 
+/// Parsed representation of a topic pattern.
 pub type TopicPattern {
+  /// Matches only the exact topic string.
   Exact(String)
+  /// Matches any topic starting with `prefix` (for example `"room:*"` parses
+  /// to `Wildcard("room:")`, and `"*"` parses to `Wildcard("")`).
   Wildcard(prefix: String)
+  /// Matches topics with the same number of `:`-delimited segments, where `"*"`
+  /// segments match any single segment (for example `"org:*:room"` or
+  /// `"org:*:*"`).
   SegmentWildcard(segments: List(String))
 }
 
+/// Parses a topic pattern string into a `TopicPattern`.
+///
+/// Rules:
+/// - Patterns containing `"*"` as one or more whole `:`-delimited segments
+///   (and no partial-segment `"*"` characters) become `SegmentWildcard` when
+///   they either do not end with `"*"` or contain multiple `"*"` segments.
+/// - Other patterns ending with a single trailing `"*"` become `Wildcard` with
+///   the trailing `"*"` stripped.
+/// - All remaining strings become `Exact`.
 pub fn parse_pattern(pattern: String) -> TopicPattern {
   use <- bool.guard(
     when: should_parse_segment_wildcard(pattern),
@@ -24,6 +45,10 @@ pub fn parse_pattern(pattern: String) -> TopicPattern {
   Wildcard(string.drop_end(pattern, 1))
 }
 
+/// Returns `True` if `topic` matches `pattern`.
+///
+/// `Wildcard` matches any suffix after its prefix, including additional `:`
+/// segments. `SegmentWildcard` requires an exact segment count match.
 pub fn matches(pattern: TopicPattern, topic: String) -> Bool {
   case pattern {
     Exact(exact_topic) -> exact_topic == topic
@@ -69,13 +94,27 @@ fn segment_parts_match(
   }
 }
 
+/// Errors returned when extracting wildcards or a namespace from a topic.
 pub type ExtractError {
+  /// The pattern contains no wildcard segment or suffix to extract.
   NoWildcard
+  /// The topic did not match the pattern.
   TopicMismatch
+  /// `extract_id` matched a `SegmentWildcard` with more than one wildcard.
+  /// Contains the number of captured wildcard values.
   ExpectedOneWildcard(Int)
+  /// The topic string was empty when extracting a namespace.
   EmptyNamespace
 }
 
+/// Extracts the single wildcard value matched by `pattern` in `topic`.
+///
+/// For `Wildcard(prefix)`, returns the substring after `prefix`. For
+/// `SegmentWildcard`, returns the captured segment when the pattern contains
+/// exactly one `"*"` segment, `Error(NoWildcard)` when it contains none, or
+/// `Error(ExpectedOneWildcard(count))` when it captures multiple values.
+/// Returns `Error(NoWildcard)` for `Exact` patterns and `Error(TopicMismatch)`
+/// when `topic` does not match.
 pub fn extract_id(
   pattern: TopicPattern,
   topic: String,
@@ -102,6 +141,12 @@ pub fn extract_id(
   }
 }
 
+/// Extracts all wildcard values matched by `pattern` in `topic`, in order.
+///
+/// Returns `Ok([])` for a matching `Exact` pattern, `Ok([suffix])` for a
+/// matching `Wildcard`, or the list of values corresponding to each `"*"`
+/// segment for a matching `SegmentWildcard`. Returns `Error(TopicMismatch)`
+/// when `topic` does not match.
 pub fn extract_wildcards(
   pattern: TopicPattern,
   topic: String,
@@ -143,10 +188,13 @@ fn collect_wildcard_values(
   })
 }
 
+/// Splits `topic` on `":"` into its segment list.
 pub fn segments(topic: String) -> List(String) {
   string.split(topic, ":")
 }
 
+/// Returns the first `":"`-delimited segment of `topic`, or
+/// `Error(EmptyNamespace)` when `topic` is empty.
 pub fn namespace(topic: String) -> Result(String, ExtractError) {
   use <- bool.guard(when: string.is_empty(topic), return: Error(EmptyNamespace))
   topic
@@ -155,25 +203,38 @@ pub fn namespace(topic: String) -> Result(String, ExtractError) {
   |> result.replace_error(EmptyNamespace)
 }
 
+/// Joins `parts` with `":"` to construct a topic string.
 pub fn from_segments(parts: List(String)) -> String {
   string.join(parts, ":")
 }
 
+/// Validates a concrete channel topic name.
+///
+/// Rejects empty strings, leading or trailing `":"` characters, and C0/DEL/C1
+/// control characters.
 pub fn validate(topic: String) -> Result(String, TopicError) {
   beryl_protocol.validate_topic(topic)
   |> result.map_error(validation_error)
 }
 
+/// Validates a topic pattern string.
+///
+/// Rejects empty strings and C0/DEL/C1 control characters.
 pub fn validate_pattern(pattern: String) -> Result(String, TopicError) {
   beryl_protocol.validate_pattern(pattern)
   |> result.map_error(validation_error)
 }
 
+/// Validates an event name.
+///
+/// Rejects empty strings and C0/DEL/C1 control characters.
 pub fn validate_event(event: String) -> Result(String, TopicError) {
   beryl_protocol.validate_event(event)
   |> result.map_error(validation_error)
 }
 
+/// Replaces C0 (`< 32`) and DEL/C1 (`127..159`) control characters with `"?"`
+/// before writing untrusted strings to logs.
 @internal
 pub fn sanitize_for_log(value: String) -> String {
   string.to_utf_codepoints(value)
@@ -194,7 +255,11 @@ fn validation_error(error: beryl_protocol.ValidationError) -> TopicError {
   }
 }
 
+/// Validation errors returned by `validate`, `validate_pattern`, and
+/// `validate_event`.
 pub type TopicError {
+  /// The topic or pattern string was empty.
   EmptyTopic
+  /// The topic, pattern, or event name failed format or character validation.
   InvalidFormat(String)
 }

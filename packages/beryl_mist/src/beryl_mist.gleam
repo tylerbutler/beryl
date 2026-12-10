@@ -1,3 +1,10 @@
+//// WebSocket transport adapter connecting Mist servers to `beryl`.
+////
+//// Delegates path matching, origin checks, protocol version validation,
+//// connection limits, `on_connect` authorization, frame sizing, rate limiting,
+//// and outbound write accounting to `beryl/transport/server`. Closes the
+//// underlying Glisten socket on runtime-initiated force close and extracts
+//// peer IP addresses from `mist.get_connection_info`.
 
 import beryl/transport.{type Sockets}
 import beryl/transport/server.{type ConnectionState, type SendRequest}
@@ -11,6 +18,13 @@ import glisten/socket as glisten_socket
 import glisten/transport as glisten_transport
 import mist.{type Connection, type ResponseData, type WebsocketConnection}
 
+/// Attempts to upgrade `request` into a `beryl` WebSocket connection on
+/// `sockets` using `config`.
+///
+/// Calls `next` when `request.path` does not match the path configured in
+/// `config`. Returns an empty HTTP error response (`mist.Bytes` with an empty
+/// body) when origin, protocol version, client IP, connection limit, or
+/// `on_connect` checks reject the upgrade.
 pub fn upgrade(
   request: Request(Connection),
   sockets: Sockets,
@@ -49,6 +63,11 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
   |> result.map(fn(info) { mist.ip_address_to_string(info.ip_address) })
 }
 
+/// Builds a Mist request handler that routes WebSocket upgrade requests
+/// through `upgrade` and forwards all other requests to `http_fallback`.
+///
+/// Requests whose path does not match `config` also fall through to
+/// `http_fallback`.
 pub fn handler(
   sockets: Sockets,
   config: server.TransportConfig(Connection),

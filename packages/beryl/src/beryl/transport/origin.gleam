@@ -1,15 +1,30 @@
+//// Origin policies and protocol-version checks for WebSocket upgrade requests.
 
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 
+/// Policy controlling which HTTP `Origin` headers are admitted during a
+/// WebSocket upgrade.
 pub type OriginPolicy {
+  /// Admits requests without an `Origin` header (non-browser clients) and
+  /// browser requests whose `http` or `https` origin authority (`host[:port]`)
+  /// matches the request's `Host` header case-insensitively. Fails closed when
+  /// `Origin` is present and `Host` is missing.
   SameAuthority
+  /// Admits only requests with an `Origin` header matching an exact entry in
+  /// the list. Rejects requests with no `Origin` header.
   AllowList(List(String))
+  /// Admits every request regardless of `Origin` or `Host` headers.
   AllowAll
 }
 
+/// Evaluates whether an upgrade request with `origin` and `host` headers is
+/// admitted under `policy`.
+///
+/// Under `SameAuthority`, rejects origins with non-`http`/`https` schemes,
+/// empty authorities, or authorities containing `@`, `/`, `?`, or `#`.
 pub fn allowed(
   policy policy: OriginPolicy,
   origin origin: Option(String),
@@ -60,6 +75,8 @@ fn origin_authority(origin: String) -> Result(String, Nil) {
   }
 }
 
+/// Returns `True` when the Phoenix wire protocol `vsn` query parameter is
+/// omitted (`None`) or starts with `"2."`.
 pub fn version_supported(version version: Option(String)) -> Bool {
   case version {
     Some(version) -> string.starts_with(version, "2.")

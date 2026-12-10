@@ -1,3 +1,12 @@
+//// Named channel groups for fanning out broadcasts across sets of topics.
+////
+//// Start a group registry under an OTP supervisor with `supervised` or
+//// `supervised_with_config`, manage memberships with `create`, `delete`,
+//// `add`, `remove`, `topics`, and `list_groups`, and broadcast to all topics
+//// in a group with `broadcast`.
+////
+//// `Groups` handles are bound to the BEAM node where they were created; calls
+//// made from another node return `Error(GroupCallFailed(CallUnavailable))`.
 
 import beryl
 import beryl/error
@@ -13,30 +22,48 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/set.{type Set}
 
+/// Handle to a supervised channel group registry actor on the local node.
 pub opaque type Groups {
   Groups(origin: process.Pid, subject: Subject(Message), call_timeout_ms: Int)
 }
 
+/// Opaque configuration for a `Groups` registry handle.
+///
+/// Construct with `default_config` and adjust with `with_call_timeout`.
 pub opaque type Config {
   Config(call_timeout_ms: Int)
 }
 
+/// Errors returned by group registry management operations.
 pub type GroupError {
+  /// A group with `name` already exists.
   GroupAlreadyExists(name: String)
+  /// No group with `name` exists.
   GroupNotFound(name: String)
+  /// The synchronous call to the groups actor failed or timed out.
   GroupCallFailed(error.CallError)
 }
 
+/// Errors returned by `broadcast`.
 pub type BroadcastError {
+  /// Fetching the group's topics failed before broadcasting began.
   GroupLookupFailed(GroupError)
+  /// `beryl.broadcast` rejected one of the group's topics.
+  ///
+  /// Broadcasting stops at the first rejected topic.
   BroadcastRejected(
+    /// Number of topics admitted before the rejection.
     admitted_topics: Int,
+    /// Topic whose broadcast was rejected.
     rejected_topic: String,
+    /// Topics not yet attempted after `rejected_topic`.
     remaining_topics: List(String),
+    /// Admission error returned by `beryl.broadcast`.
     reason: overload.AdmissionError,
   )
 }
 
+/// Opaque message type handled by the supervised `Groups` actor.
 pub opaque type Message {
   Create(name: String, reply: Subject(Result(Nil, GroupError)))
   Delete(name: String, reply: Subject(Result(Nil, GroupError)))
@@ -58,10 +85,12 @@ type State {
   State(groups: Dict(String, Set(String)))
 }
 
+/// Returns the default `Groups` configuration with a `5000` ms call timeout.
 pub fn default_config() -> Config {
   Config(call_timeout_ms: 5000)
 }
 
+/// Sets the synchronous actor call timeout in milliseconds on `config`.
 pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   // Exhaustive destructuring makes new fields a compile-time obligation;
   // record update warns when Config has only one field.
@@ -69,6 +98,8 @@ pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   Config(call_timeout_ms: timeout_milliseconds)
 }
 
+/// Builds a `Groups` handle and OTP worker child specification using
+/// `default_config()`.
 pub fn supervised() -> #(
   Groups,
   supervision.ChildSpecification(Subject(Message)),
@@ -76,6 +107,10 @@ pub fn supervised() -> #(
   supervised_with_config(default_config())
 }
 
+/// Builds a `Groups` handle and OTP worker child specification using `config`.
+///
+/// The handle resolves the actor by a freshly generated process name, so it
+/// remains valid across supervisor restarts on the same node.
 pub fn supervised_with_config(
   config: Config,
 ) -> #(Groups, supervision.ChildSpecification(Subject(Message))) {
@@ -90,6 +125,8 @@ pub fn supervised_with_config(
   )
 }
 
+/// Starts an unsupervised `Groups` actor with `default_config()` for tests and
+/// internal callers.
 @internal
 pub fn start() -> Result(Groups, actor.StartError) {
   let name = process.new_name("beryl_groups")
@@ -111,6 +148,7 @@ fn start_named(
   |> actor.start
 }
 
+/// Returns the named `Subject(Message)` backing `groups`.
 @internal
 pub fn subject(groups: Groups) -> Subject(Message) {
   groups.subject
@@ -141,14 +179,24 @@ fn call_operation(
   |> result.flatten
 }
 
+/// Creates a new empty group named `name`.
+///
+/// Returns `Error(GroupAlreadyExists(name))` if a group with `name` exists.
 pub fn create(groups: Groups, name: String) -> Result(Nil, GroupError) {
   call_operation(groups, fn(reply) { Create(name, reply) })
 }
 
+/// Deletes the group named `name` and its topic memberships.
+///
+/// Returns `Error(GroupNotFound(name))` if no group with `name` exists.
 pub fn delete(groups: Groups, name: String) -> Result(Nil, GroupError) {
   call_operation(groups, fn(reply) { Delete(name, reply) })
 }
 
+/// Adds `topic` to `group_name`.
+///
+/// Adding a topic that is already in the group succeeds without duplicating
+/// it. Returns `Error(GroupNotFound(group_name))` if the group does not exist.
 pub fn add(
   groups: Groups,
   group_name: String,
@@ -157,6 +205,10 @@ pub fn add(
   call_operation(groups, fn(reply) { Add(group_name, topic, reply) })
 }
 
+/// Removes `topic` from `group_name`.
+///
+/// Removing a topic that is not in the group succeeds as a no-op. Returns
+/// `Error(GroupNotFound(group_name))` if the group does not exist.
 pub fn remove(
   groups: Groups,
   group_name: String,
@@ -165,6 +217,9 @@ pub fn remove(
   call_operation(groups, fn(reply) { Remove(group_name, topic, reply) })
 }
 
+/// Returns the set of topics currently belonging to `group_name`.
+///
+/// Returns `Error(GroupNotFound(group_name))` if the group does not exist.
 pub fn topics(
   groups: Groups,
   group_name: String,
@@ -172,6 +227,7 @@ pub fn topics(
   call_operation(groups, fn(reply) { GetTopics(group_name, reply) })
 }
 
+/// Returns all registered group names in unspecified dictionary key order.
 pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
   use <- bool.guard(
     when: !pubsub_native.is_local_pid(groups.origin),
@@ -181,6 +237,12 @@ pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
   |> result.map_error(GroupCallFailed)
 }
 
+/// Broadcasts `event` with `payload` to every topic in `group_name` through
+/// `channels`.
+///
+/// Stops at the first topic rejected by `beryl.broadcast` and returns
+/// `Error(BroadcastRejected(..))` reporting how many topics were admitted and
+/// which topics remain.
 pub fn broadcast(
   groups: Groups,
   channels: beryl.Sockets,
