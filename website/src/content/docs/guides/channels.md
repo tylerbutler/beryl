@@ -49,13 +49,21 @@ pub fn room() -> channel.Handler {
 
     channel.accept(state)
     |> channel.on_message(fn(state: State, message: channel.Message) {
-      channel.next(
-        State(..state, sent: state.sent + 1),
-        [
-          channel.discard_reply(message.reply),
-          channel.broadcast_from(message.event, json.int(state.sent + 1)),
-        ],
-      )
+      case message.event {
+        "ping" ->
+          channel.next(
+            State(..state, sent: state.sent + 1),
+            [
+              channel.reply_ok(
+                message.reply,
+                json.object([#("sent", json.int(state.sent + 1))]),
+              ),
+              channel.broadcast_from("pinged", json.string(state.username)),
+            ],
+          )
+
+        _ -> channel.next(state, [channel.discard_reply(message.reply)])
+      }
     })
     |> channel.on_info(fn(state: State, note: Note) {
       let Tick(at) = note
@@ -64,6 +72,7 @@ pub fn room() -> channel.Handler {
     |> channel.on_terminate(fn(state: State, _reason) {
       [channel.broadcast("left", json.string(state.username))]
     })
+    // Optional join reply and post-join actions (see "Run actions after a join").
     |> channel.with_reply(
       json.object([#("room", json.string(context.topic))]),
     )
@@ -234,7 +243,10 @@ the channel's current state:
 | `on_terminate` | A live worker handling this channel's close | `fn(state, socket.StopReason) -> List(Action(Closing))` |
 
 Without callbacks, an accepted channel stays joined, discards incoming reply
-references by default, and ignores notifications. Raw binary frames require
+references by default, and ignores notifications. Attaching a custom
+`on_message` or `on_decoded_message` callback replaces that default reply
+disposal, so every branch (including catch-all `_` branches) must reply to or
+discard `message.reply`. Raw binary frames require
 [raw dispatch](/guides/dispatch/), though binary frames that your codec decodes
 into standard events still reach `on_message`.
 
@@ -243,6 +255,7 @@ Each `channel.Message` provides `event`, the raw `Dynamic` `payload`, and
 a reply). Store `context.topic` in state if later callbacks need it:
 
 ```gleam
+channel.accept(initial_state)
 |> channel.on_message(fn(state: State, message: channel.Message) {
   case message.event {
     "new_msg" ->
@@ -268,7 +281,7 @@ Every active callback returns a `channel.Next(state)`:
 |---|---|
 | `next(state, actions)` | Stay joined and apply active-phase actions in list order |
 | `stay(state)` | Stay joined with no actions |
-| `close(actions)` | Apply active-phase actions, then close this topic |
+| `close(actions)` | Apply active-phase actions, run `on_terminate` with `socket.Normal`, and close only this topic (sibling channels and the socket stay open) |
 
 Pending reply references count against socket capacity until you reply, discard
 them with `channel.discard_reply(message.reply)`, or close the topic, because
@@ -405,8 +418,10 @@ A sender targets only the exact join that created it and never delivers to a
 later rejoin of the same topic. `channel.notify` returns an admission `Result`
 (`Ok(Nil)` means queued in the worker, not finished); when the worker is full,
 closed, or gone, handle the `overload.AdmissionError` rather than building an
-unlimited retry queue. See [Overload handling](/guides/overload/) for worker
-queue limits and admission errors.
+unlimited retry queue. Call `channel.queue_snapshot(sender)` to read the
+worker's current queue occupancy without waiting for it, and see
+[Overload handling](/guides/overload/) for worker queue limits and admission
+errors.
 
 ## Handle channel termination
 
@@ -419,6 +434,7 @@ active-only actions such as `push`, `reply_ok`, and `presence_track` do not
 type-check.
 
 ```gleam
+channel.accept(initial_state)
 |> channel.on_terminate(fn(state: State, _reason) {
   [
     channel.broadcast("new_msg", departure(state)),
@@ -430,7 +446,9 @@ type-check.
 
 Put `presence_untrack` ahead of `broadcast_presence` so the encoded snapshot
 reflects the removal; the runtime's own automatic presence cleanup runs after
-your termination actions.
+your termination actions. Termination actions still go through callback and
+socket queue admission limits, so if admission fails, beryl logs the rejection
+and finishes closing without applying them.
 
 `on_terminate` cannot run if the worker dies abruptly, exceeds its cleanup
 timeout (five seconds on normal close, one second per worker on graceful stop),
@@ -475,8 +493,10 @@ frames (`socket.Binary`), a single socket-wide model, or whole-socket
 
 Because each joined topic runs in its own worker process, slow message or info
 callbacks delay only that topic while sibling topics on the same socket keep
-running. The socket actor still waits up to five seconds for `join` to return,
-so keep `join` fast and deliver slow database or HTTP results later through
+running. The socket actor still waits up to five seconds for `join` to return;
+if `join` exceeds that timeout, beryl rejects the join with
+`{"reason": "join crashed"}` while keeping the WebSocket connection open. Keep
+`join` fast and deliver slow database or HTTP results later through
 `channel.notify`. Actions within one topic keep their exact list order, while
 frames from different topics on the same socket can interleave; see
 [Socket processes & restarts](/architecture/runtime/) for runtime concurrency
