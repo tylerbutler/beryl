@@ -324,8 +324,9 @@ socket.Next(model, [
 ])
 ```
 
-- **Join before push:** ordering `AcceptJoin` before `Push` guarantees the
-  client receives the join reply first and `ready` second. beryl drops `Push`
+- **Join before push:** ordering `AcceptJoin` before `Push` writes the join
+  reply onto that WebSocket connection ahead of `ready`, so on an intact
+  connection the client receives the join reply first. beryl drops `Push`
   frames for unjoined topics and logs a warning.
 - **`KickTopic` runs last:** returning `[socket.KickTopic(topic_name), socket.Push(topic_name, "last", payload)]`
   on a joined topic sends `last` before delivering `Closed(topic_name, Shutdown)`

@@ -233,8 +233,10 @@ Both beryl APIs differ from Phoenix in four key ways:
   reply (the default channel message callback discards references).
 - **Side effects are ordered values.** Instead of calling imperative `push`
   and `broadcast_from!` functions, a beryl callback returns a list that the
-  runtime applies sequentially after the turn, so list order matches wire order
-  and an acknowledgment always reaches the client ahead of a follow-up push.
+  runtime applies in order after the turn. Because one socket actor writes
+  every frame for that WebSocket connection in list order, a join
+  acknowledgment goes out on the wire ahead of any follow-up push (and arrives
+  first on an intact connection).
 - **Join acknowledgments are explicit and fail closed.** Rather than inferring
   an acknowledgment from `join/3`, you return `channel.accept` or
   `channel.reject` (or `AcceptJoin` / `RejectJoin` in raw dispatch); an
@@ -266,7 +268,7 @@ still checks every field access.
 ## Replace the `:after_join` self-send
 
 A common Phoenix idiom sends `:after_join` to `self()` so presence tracking
-runs after the join reply reaches the client:
+runs after Phoenix sends the join reply:
 
 ```elixir
 def handle_info(:after_join, socket) do
@@ -277,8 +279,8 @@ end
 ```
 
 In beryl, you can skip the self-send altogether by attaching follow-up actions
-with `channel.with_actions`, which the runtime applies sequentially right after
-sending the join acknowledgment:
+with `channel.with_actions`, which the runtime applies in list order right
+after sending the join acknowledgment:
 
 ```gleam
 channel.accept(state)
