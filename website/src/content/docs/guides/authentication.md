@@ -92,21 +92,18 @@ pub fn websocket_config(
     case extract_token(http_request) {
       Ok(token) ->
         case verify_token(token) {
-          Ok(claims) -> Ok(claims_metadata(claims))
+          // ConnectSeed.metadata holds string pairs, so encode lists into one value.
+          Ok(claims) ->
+            Ok([
+              #("user_id", claims.user_id),
+              #("username", claims.username),
+              #("roles", string.join(claims.roles, ",")),
+            ])
           Error(_) -> Error(server.ConnectRejected)
         }
       Error(_) -> Error(server.ConnectRejected)
     }
   })
-}
-
-/// ConnectSeed.metadata holds string pairs, so encode lists into one value.
-fn claims_metadata(claims: Claims) -> List(#(String, String)) {
-  [
-    #("user_id", claims.user_id),
-    #("username", claims.username),
-    #("roles", string.join(claims.roles, ",")),
-  ]
 }
 ```
 
@@ -155,14 +152,11 @@ pub fn room_handler() -> channel.Handler {
 fn claims_from_metadata(metadata: List(#(String, String))) -> Result(Claims, Nil) {
   use user_id <- result.try(list.key_find(metadata, "user_id"))
   use username <- result.try(list.key_find(metadata, "username"))
-  Ok(Claims(user_id:, username:, roles: decode_roles(metadata)))
-}
-
-fn decode_roles(metadata: List(#(String, String))) -> List(String) {
-  case list.key_find(metadata, "roles") {
+  let roles = case list.key_find(metadata, "roles") {
     Ok("") | Error(_) -> []
-    Ok(roles) -> string.split(roles, ",")
+    Ok(raw_roles) -> string.split(raw_roles, ",")
   }
+  Ok(Claims(user_id:, username:, roles:))
 }
 
 /// Shared policy across handlers (such as "lobby" and "room:*"): any signed-in
@@ -171,13 +165,10 @@ fn decode_roles(metadata: List(#(String, String))) -> List(String) {
 fn authorized_for_topic(claims: Claims, topic: String) -> Bool {
   case string.split(topic, ":") {
     ["lobby"] -> True
-    ["room", owner, ..] -> owner == claims.user_id || has_role(claims, "admin")
+    ["room", owner, ..] ->
+      owner == claims.user_id || list.contains(claims.roles, "admin")
     _ -> False
   }
-}
-
-fn has_role(claims: Claims, role: String) -> Bool {
-  list.contains(claims.roles, role)
 }
 
 fn forbidden() -> json.Json {
@@ -192,53 +183,12 @@ serialize `roles` with JSON instead of `string.join(..., ",")`. See
 [Read `JoinContext`](/guides/channels/#read-joincontext-and-use-its-typed-sender)
 for all fields available during join.
 
-### Authorize joins with raw dispatch
-
-When using `beryl.supervised`, decode `info.seed.metadata` once in `init` into
-an `Authenticated(Claims) | Anonymous` socket model, then check
-`authorized_for_topic` inside the `socket.Join` branch of `update`. Match
-`socket.Message` as well so unhandled client messages discard their reply
-reference instead of leaving pending operations open:
-
-```gleam
-import beryl/socket
-import gleam/option
-
-pub type AuthModel {
-  Authenticated(claims: Claims)
-  Anonymous
-}
-
-fn init_auth(
-  info: socket.ConnectInfo(message),
-) -> #(AuthModel, List(socket.Effect)) {
-  case claims_from_metadata(info.seed.metadata) {
-    Ok(claims) -> #(Authenticated(claims), [])
-    Error(_) -> #(Anonymous, [])
-  }
-}
-
-fn update_auth(
-  model: AuthModel,
-  input: socket.Input(message),
-) -> socket.Next(AuthModel) {
-  case input {
-    socket.Join(topic, _payload, reference) ->
-      case model {
-        Authenticated(claims) ->
-          case authorized_for_topic(claims, topic) {
-            True -> socket.Next(model, [socket.AcceptJoin(reference, option.None)])
-            False -> socket.Next(model, [socket.RejectJoin(reference, forbidden())])
-          }
-        Anonymous -> socket.Next(model, [socket.RejectJoin(reference, forbidden())])
-      }
-    socket.Message(_topic, _event, _payload, reference) ->
-      socket.Next(model, socket.discard_reply(reference))
-    socket.Binary(..) | socket.Closed(..) | socket.Info(..) ->
-      socket.Next(model, [])
-  }
-}
-```
+With [raw dispatch](/guides/dispatch/) (`beryl.supervised`), decode
+`info.seed.metadata` once inside `init` into an `Authenticated(Claims) | Anonymous`
+socket model, check `authorized_for_topic` in the `socket.Join` branch of
+`update` (returning `socket.AcceptJoin` or `socket.RejectJoin`), and call
+`socket.discard_reply` on unhandled `socket.Message` frames so pending-reply
+capacity stays free.
 
 ## Block cross-site WebSocket hijacking (CSWSH)
 

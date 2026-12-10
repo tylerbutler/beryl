@@ -304,28 +304,18 @@ application-owned process; see
 [Overload handling](/guides/overload/#handle-send-results) and
 [Backend integration](/guides/backend-integration/#send-typed-updates-to-one-socket).
 
-## Available effects and ordering
+## Effect ordering
 
-Every `socket.Next(model, effects)` returns a `List(socket.Effect)`:
+Every `socket.Next(model, effects)` returns a `List(socket.Effect)` covering
+join decisions (`AcceptJoin`, `RejectJoin`), replies (`ReplyOk`, `ReplyError`,
+`DiscardReply`), topic delivery (`Push`, `Broadcast`, `BroadcastFrom`),
+presence (`PresenceTrack`, `PresenceUntrack`, `PushPresence`,
+`BroadcastPresence`), and topic teardown (`KickTopic`). See the
+[`beryl/socket` API reference](/reference/api/beryl-socket/) for every variant
+and signature.
 
-| Effect | Behavior |
-|---|---|
-| `AcceptJoin(reference, reply)` | Subscribe this socket to the topic and send the join reply (`Option(Json)`). |
-| `RejectJoin(reference, reason)` | Reject the pending join with an error JSON payload. |
-| `ReplyOk(reference, payload)` | Reply with `status: "ok"` (or use `socket.reply_ok` for `Option(ReplyReference)`). |
-| `ReplyError(reference, payload)` | Reply with `status: "error"` (or use `socket.reply_error` for `Option(ReplyReference)`). |
-| `DiscardReply(reference)` | Release a reply reference without sending a reply (or use `socket.discard_reply`). |
-| `Push(topic, event, payload)` | Send a frame to this socket on a joined topic; dropped with a warning if unjoined. |
-| `Broadcast(topic, event, payload)` | Send to every subscriber of `topic`, including this socket (and across PubSub if configured). |
-| `BroadcastFrom(topic, event, payload)` | Send to every subscriber of `topic` except this socket. |
-| `PresenceTrack(topic, key, metadata)` | Track presence under `key` (replaces an existing key atomically); requires `with_presence_handle`. |
-| `PresenceUntrack(topic, key)` | Remove presence tracked under `key`; requires `with_presence_handle`. |
-| `PushPresence(topic, event, encode)` | Push an apply-time presence snapshot to this socket; dropped if unjoined or without a presence handle. |
-| `BroadcastPresence(topic, event, encode)` | Broadcast an apply-time presence snapshot to all subscribers; requires `with_presence_handle`. |
-| `KickTopic(topic)` | Close this socket's subscription to `topic` after the remaining effects run, delivering `Closed(topic, Shutdown)`. |
-
-The socket actor applies returned effects strictly in list order, except that
-`KickTopic` closes its topic after the rest of the list runs:
+The socket actor applies returned effects in list order, with three rules that
+affect wire output:
 
 ```gleam
 socket.Next(model, [
@@ -334,13 +324,17 @@ socket.Next(model, [
 ])
 ```
 
-Ordering `AcceptJoin` before `Push` guarantees the client receives the join
-acknowledgment first and `ready` second. Likewise, returning
-`[socket.KickTopic(topic_name), socket.Push(topic_name, "last", payload)]` on a
-joined topic sends `last` before delivering `Closed` and the terminal close
-frame. Presence effects wait for their mutation acknowledgement before later
-effects on the same socket run, so `PushPresence` or `BroadcastPresence` placed
-after `PresenceTrack` or `PresenceUntrack` always encodes the updated roster.
+- **Join before push:** ordering `AcceptJoin` before `Push` guarantees the
+  client receives the join reply first and `ready` second. beryl drops `Push`
+  frames for unjoined topics and logs a warning.
+- **`KickTopic` runs last:** returning `[socket.KickTopic(topic_name), socket.Push(topic_name, "last", payload)]`
+  on a joined topic sends `last` before delivering `Closed(topic_name, Shutdown)`
+  and the terminal close frame.
+- **Presence mutations complete in order:** `PresenceTrack` and
+  `PresenceUntrack` wait for their mutation acknowledgement before later
+  effects on the same socket run, so `PushPresence` or `BroadcastPresence`
+  placed after them encodes the updated roster (and requires
+  `with_presence_handle`).
 
 ## Next steps
 

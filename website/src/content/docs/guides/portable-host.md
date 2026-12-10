@@ -43,14 +43,6 @@ pub fn open_connection(
   protocol.new(config, epoch, now_milliseconds)
 }
 
-pub fn handle_frame(
-  state: protocol.State,
-  decoded: protocol.Decoded,
-  now_milliseconds: Int,
-) -> Result(#(protocol.State, List(protocol.Action)), protocol.Error) {
-  protocol.step(state, protocol.Receive(decoded), now_milliseconds)
-}
-
 pub fn accept_and_admit(
   state: protocol.State,
   operation: protocol.Operation(protocol.JoinKind),
@@ -115,37 +107,23 @@ framing.
 
 ## Configure limits and handle errors
 
-`protocol.config()` starts with these defaults:
-
-| Limit | Builder | Default | Valid range |
-| --- | --- | --- | --- |
-| Topic size | `with_max_topic_bytes` | `256` bytes | `0..9_007_199_254_740_991` |
-| Event size | `with_max_event_bytes` | `64` bytes | `0..9_007_199_254_740_991` |
-| Channels | `with_max_channels` | `1000` | `1..9_007_199_254_740_991` |
-| Pending ops | `with_max_pending` | `1024` | `1..9_007_199_254_740_991` |
-| Heartbeat | `with_heartbeat_timeout` | `60_000` ms | `1..9_007_199_254_740_990` |
-| Topicless events | `with_topicless_events` | `False` | `Bool` |
-
-The upper bound matches JavaScript's safe integer limit (`2^53 - 1`) so limits
-and clocks behave the same on Erlang and JavaScript. Use individual builders
-to adjust one setting while preserving earlier overrides, or `with_limits` to
-set all five numeric limits together. All numeric builders return
-`Result(Config, Error)` with `InvalidConfig(limit, value)` on out-of-range
-inputs, while `with_topicless_events(config, enabled)` returns `Config` with
-no `Result` wrapper.
+`protocol.config()` starts with default ceilings for topic bytes (`256`),
+event bytes (`64`), joined channels (`1000`), pending operations (`1024`),
+heartbeat timeout (`60_000` ms), and topicless events (`False`). All numeric
+builders (and `with_limits`, which sets all five numeric limits together)
+cap values at JavaScript's safe integer limit (`2^53 - 1`, or `2^53 - 2` for
+heartbeat timeout) and return `Result(Config, Error)` with `InvalidConfig` on
+out-of-range inputs, so limits and clocks match across Erlang and JavaScript.
+Unlike the numeric builders, `with_topicless_events(config, enabled)` returns
+`Config` with no `Result` wrapper.
 
 Rejected transitions commit no state or actions and return a typed
-`protocol.Error` (format any variant for logs with `protocol.describe_error`):
-
-- `InvalidConfig(limit, value)`: a numeric limit is outside its valid range.
-- `InvalidIdentity`: the connection `epoch` is empty or exceeds 256 UTF-8 bytes.
-- `InvalidClock`: a timestamp falls outside the safe range or moves backward
-  relative to the last heartbeat or checkpoint.
-- `CounterExhausted`: allocating another channel or operation would overflow
-  the safe-integer counter.
-- `InvalidSnapshot`, `UnsupportedVersion(version)`, `SnapshotTooLarge`:
-  snapshot export or restore failed validation, used an unknown format
-  version, or exceeded the 1 MiB snapshot ceiling (`1_048_576` bytes).
+`protocol.Error` covering out-of-range limits, invalid epochs, backward or
+out-of-range clocks, counter overflow, and invalid or oversized snapshots
+(over the 1 MiB ceiling). Format any variant for logs with
+`protocol.describe_error`, and see the
+[`beryl_protocol` API reference](/reference/api/beryl_protocol/) for every
+builder, default, and error variant.
 
 ## Reply capabilities and close modes
 
@@ -193,31 +171,7 @@ When hibernating or persisting state, export the core's versioned JSON with
 `protocol.export(state, now_milliseconds)` (capped at 1 MiB) and store it
 alongside a trusted host wall-clock save timestamp. On wake-up, compute the
 non-negative `elapsed_milliseconds` from that wall-clock timestamp and call
-`protocol.restore(snapshot, elapsed_milliseconds, now_milliseconds)`:
-
-```gleam
-pub fn checkpoint(
-  state: protocol.State,
-  now_milliseconds: Int,
-) -> Result(String, protocol.Error) {
-  protocol.export(state, now_milliseconds)
-}
-
-pub fn wake_up(
-  snapshot: String,
-  elapsed_milliseconds: Int,
-  now_milliseconds: Int,
-) -> Result(#(protocol.State, List(protocol.Action)), protocol.Error) {
-  protocol.restore(snapshot, elapsed_milliseconds, now_milliseconds)
-}
-
-pub fn on_alarm(
-  state: protocol.State,
-  now_milliseconds: Int,
-) -> Result(#(protocol.State, List(protocol.Action)), protocol.Error) {
-  protocol.step(state, protocol.CheckDeadline, now_milliseconds)
-}
-```
+`protocol.restore(snapshot, elapsed_milliseconds, now_milliseconds)`.
 
 `restore` keeps clean `Established` channels with their original generations
 and counters, while rebasing the heartbeat deadline onto `now_milliseconds`

@@ -72,19 +72,6 @@ gleam run
 | **Shared session presence** | One `session_presence` tracker serves cursors and chat, publishing snapshots asynchronously |
 | **Single WebSocket endpoint** | Every demo connects to `/socket/websocket` |
 
-### How it fits together
-
-```text
-Browser (Phoenix JS clients across /cursors and /chat)
-  │  WebSocket (Phoenix wire protocol)
-Server (Gleam)
-  ├── Ewe HTTP: serves the landing page and demo UIs
-  ├── beryl/channel: handler table owning lobby, cursor:*, room:*, document:*
-  ├── per-channel state: private to each joined topic
-  ├── session presence: shared across cursors and chat
-  └── groups + doc store: example-specific state
-```
-
 ---
 
 ## Collaborative cursors
@@ -111,17 +98,6 @@ gleam run
 | **Rate limiting** | `beryl.with_frame_rate` and `beryl.with_message_rate` throttle high-frequency cursor events |
 | **WebSocket transport** | `beryl_ewe.upgrade` handles `/socket/websocket` and passes other requests to the cursor router |
 | **Phoenix JS client** | Frontend uses the official `phoenix` package over the standard wire protocol |
-
-### How it fits together
-
-```text
-Browser (vanilla JS + Phoenix JS client)
-  │  WebSocket (Phoenix wire protocol)
-Server (Gleam)
-  ├── Ewe HTTP: serves HTML + static files
-  ├── beryl raw dispatch: cursor:* topics, BroadcastFrom for positions and reactions
-  └── session_presence: ETS-backed user tracking
-```
 
 ---
 
@@ -171,19 +147,6 @@ alongside `beryl/channel`:
 | **Multiple topics** | `lobby` and `room:*` handlers compose in one `channel.supervised` table |
 | **Rate limiting** | `with_frame_rate`, `with_message_rate`, `with_join_rate` (5/sec), and `with_channel_rate` (10/sec/channel) |
 
-### How it fits together
-
-```text
-Browser (vanilla JS + Phoenix JS client, token auth)
-  │  WebSocket (Phoenix wire protocol, ?token=beryl-demo)
-Server (Gleam)
-  ├── Ewe HTTP: static files, /api/rooms
-  ├── Ewe WebSocket transport: on_connect validates token
-  ├── beryl/channel: lobby + room:* handlers
-  ├── beryl groups: "public" group → general, random, help
-  └── session_presence: ETS-backed online users + typing indicators
-```
-
 ### Channel events
 
 | Direction | Event | Purpose |
@@ -223,18 +186,6 @@ gleam run
 | **Late joiner cache** | Server returns cached merged state in the join reply for new clients |
 | **Conflict resolution UI** | Concurrent edits to the same block render explicit conflict cards with every version |
 
-### How it fits together
-
-```text
-Browser (vanilla JS + Phoenix JS client + lattice CRDT packages)
-  │  WebSocket (Phoenix wire protocol)
-Server (Gleam)
-  ├── Ewe HTTP: serves HTML + static files
-  ├── beryl/channel: document:* handler with tenant/document validation and HMAC token check
-  ├── document cache: merged state for late joiners
-  └── broadcast_from: sends CRDT updates to other subscribers
-```
-
 ---
 
 ## Lustre session authentication
@@ -265,17 +216,6 @@ pnpm start
 | **Origin check** | The default origin policy rejects cross-origin WebSocket handshakes |
 | **Lustre client** | A JavaScript-target Gleam package renders the dashboard |
 
-### How it fits together
-
-```text
-Browser (Lustre JS client + Phoenix JS client + HTTP-only session cookie)
-  │  WebSocket (same-origin handshake sends cookie)
-Server (Gleam)
-  ├── Ewe HTTP: /login, /logout, and dashboard HTML
-  ├── Ewe WebSocket transport: on_connect verifies HMAC cookie into ConnectSeed.metadata
-  └── beryl/channel: page:dashboard reads verified user metadata and replies on join
-```
-
 ---
 
 ## Durable Object channels
@@ -302,17 +242,6 @@ pnpm -C examples/portable_channels dev
 | **Hibernation** | The host saves protocol state in each WebSocket attachment and restores it on wake-up |
 | **Command IDs** | A counter change and its command ID commit in one transaction, so a retry returns the recorded response |
 | **Rejoin recovery** | Work that cannot be restored requires a rejoin, which returns a fresh snapshot |
-
-### How it fits together
-
-```text
-Client (official Phoenix JS client)
-  │  WebSocket (/matches/{code}/socket/websocket)
-Cloudflare Worker + Match Durable Object (JavaScript + Gleam JS target)
-  ├── Roost framing: Phoenix text and binary wire encoding
-  ├── beryl_protocol: pure join, reply, heartbeat, and close transitions
-  └── Durable Object storage + alarms: checkpoints, command deduplication, and roster state
-```
 
 See [Host the channel protocol yourself](/guides/portable-host/) for the host's
 responsibilities, and the
