@@ -199,7 +199,7 @@ examples-list:
 
 # Build all examples
 examples-build: examples-client-build
-    trellis run build chatroom collab_document cursor example_helper showcase load_test live_poll collab_docs_client lustre_presence_client
+    trellis run build chatroom collab_document cursor example_helper firmware_stream showcase load_test live_poll collab_docs_client lustre_presence_client
 
 # Build JavaScript clients used by examples
 examples-client-build:
@@ -215,6 +215,7 @@ examples-test: examples-build
     pnpm -C examples/cursors test
     pnpm -C examples/chatrooms test
     pnpm -C examples/collab_docs test
+    pnpm -C examples/firmware_stream test
     pnpm -C examples/lustre_presence test
     pnpm -C examples/showcase test
     cd examples/live_poll && LIVE_POLL_STEP=4 node ../node_modules/@playwright/test/cli.js test

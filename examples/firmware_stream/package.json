@@ -1,0 +1,11 @@
+{
+  "name": "firmware_stream",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "phoenix": "1.8.16"
+  }
+}

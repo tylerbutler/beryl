@@ -2,6 +2,7 @@ packages:
   - cursors
   - chatrooms
   - collab_docs
+  - firmware_stream
   - lustre_presence
   - showcase
   - portable_channels
