@@ -1,3 +1,11 @@
+//// Origin policy tests for `beryl/transport/origin`.
+////
+//// The `SameAuthority` policy strips the scheme from the `Origin` header value
+//// and compares the resulting authority (host + optional port) against the
+//// request `Host` authority. These live here rather than in a transport
+//// package because the policy is beryl-core logic that every transport
+//// shares.
+
 import beryl/transport/origin
 import gleam/list
 import gleam/option.{None, Some}

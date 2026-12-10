@@ -1,3 +1,12 @@
+//// Static-file and HTTP-response helpers shared by the beryl example apps.
+////
+//// Example apps each serve a few HTML pages, a JSON API or two, and a small
+//// directory of CSS/JS assets from their `priv/static` folder. The router
+//// boilerplate was identical across `chatroom`, `cursor`, and
+//// `collab_document`;
+//// this module extracts it so each example's router shrinks to its
+//// app-specific routes.
+
 import ewe.{type Body, type Connection}
 import gleam/erlang/application
 import gleam/http
@@ -9,6 +18,8 @@ import gleam/result
 import gleam/string
 import gleam/uri
 
+/// Serve files from `directory` under the URL prefix `prefix`. Falls through
+/// to `handler` for non-GET requests and for paths that don't match.
 pub fn serve_static(
   http_request: Request(Connection),
   under prefix: String,
@@ -78,23 +89,27 @@ pub fn serve_static(
   }
 }
 
+/// Build a 200 HTML response from a string body.
 pub fn html_response(html: String) -> Response(Body) {
   response.new(200)
   |> response.set_header("content-type", "text/html; charset=utf-8")
   |> response.set_body(ewe.Text(html))
 }
 
+/// Build a 200 JSON response from an already-serialized JSON string body.
 pub fn json_response(json: String) -> Response(Body) {
   response.new(200)
   |> response.set_header("content-type", "application/json; charset=utf-8")
   |> response.set_body(ewe.Text(json))
 }
 
+/// Build a plain `404 Not found` response.
 pub fn not_found() -> Response(Body) {
   response.new(404)
   |> response.set_body(ewe.Text("Not found"))
 }
 
+/// Strip consecutive leading slashes from a path.
 pub fn drop_leading_slashes(path: String) -> String {
   case path {
     "/" <> rest -> drop_leading_slashes(rest)
@@ -102,6 +117,9 @@ pub fn drop_leading_slashes(path: String) -> String {
   }
 }
 
+/// If `http_request`'s path begins with `prefix` (matched on whole path segments),
+/// return the remaining segments after the prefix; otherwise Error(Nil).
+/// An empty `prefix` matches everything and returns all path segments.
 pub fn match_prefix(
   http_request: Request(Connection),
   prefix: String,
@@ -128,6 +146,8 @@ fn strip_prefix(
   }
 }
 
+/// Guess a content-type for a path by its extension. Defaults to
+/// `application/octet-stream` for unknown extensions.
 pub fn mime_type_for(path: String) -> String {
   case string.split(path, ".") |> list.last {
     Ok("css") -> "text/css; charset=utf-8"
@@ -139,6 +159,10 @@ pub fn mime_type_for(path: String) -> String {
   }
 }
 
+/// Resolve `<priv>/static` for an OTP application.
+///
+/// Returns `Error(Nil)` if the application is not loaded. Resolve this once
+/// at application startup and pass the directory to the request handler.
 pub fn priv_static(app_name: String) -> Result(String, Nil) {
   application.priv_directory(app_name)
   |> result.map(fn(private_directory) { private_directory <> "/static" })

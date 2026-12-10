@@ -1,3 +1,5 @@
+//// Pending work bounds are independent of the global and per-IP holder limits.
+
 import app_test_helper
 import beryl
 import beryl/connection_limit

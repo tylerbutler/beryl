@@ -1,3 +1,7 @@
+//// Tests for the public channel API: handler sealing, join accept/reject,
+//// typed callback dispatch, ordered actions, close results,
+//// and typed server-side sends through the layer-owned `Sender`.
+
 import beryl/channel
 import beryl/internal
 import beryl/overload
@@ -28,6 +32,8 @@ pub fn main() -> Nil {
   unitest.main()
 }
 
+/// A channel-local server-side message type, used to prove typed `info`
+/// values survive a `Sender` round trip without erasure.
 pub type Note {
   Note(text: String)
   Bye
@@ -98,6 +104,8 @@ fn accepted_channel(outcome: socket.WorkerOutcome) -> socket.Worker {
   worker
 }
 
+/// A minimal counting channel: every `"bump"` message adds one and pushes
+/// the running total; `"quit"` closes the channel.
 fn counter_handler(pattern: String) -> channel.Handler {
   channel.handler(pattern, fn(context) {
     channel.accept(0)

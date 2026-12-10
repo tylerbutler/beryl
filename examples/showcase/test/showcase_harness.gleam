@@ -1,3 +1,11 @@
+//// Shared helpers for the showcase channel tests.
+////
+//// Every test runs the **deployed** handler table — `showcase.handlers`,
+//// the same list the server registers — on a real socket system, and
+//// drives it through beryl's public transport SPI (`beryl/transport`):
+//// connect, decode a Phoenix frame in the caller, route it, disconnect.
+//// So these assertions are made on the frames a browser would receive.
+
 import beryl
 import beryl/channel
 import beryl/socket
@@ -16,6 +24,8 @@ import gleam/string
 import gleeunit/should
 import showcase
 
+/// A running showcase system plus the tenant secret its document channel
+/// verifies join tokens against.
 pub type System {
   System(
     sockets: beryl.Sockets,
@@ -24,13 +34,21 @@ pub type System {
   )
 }
 
+/// The captured outbound text frames of one connected socket.
 pub type Frames =
   process.Subject(String)
 
+/// Start a showcase system: the deployed handler table over a fresh
+/// session-presence tracker, room group, document store, and broadcast hub.
+///
+/// Rate limits are deliberately left off: the deployed limits exist to
+/// throttle a public demo, and a test that tripped them would be asserting
+/// the limiter rather than the channels.
 pub fn start(_replica: String) -> System {
   start_with_config(beryl.config(wire.phoenix_codec()))
 }
 
+/// Start the deployed handlers with test-specific runtime limits.
 pub fn start_with_config(config: beryl.Config) -> System {
   let assert Ok(presence_tracker) = session_presence.start()
   let #(groups, groups_specification) = showcase.public_rooms()
@@ -69,20 +87,25 @@ pub fn start_with_config(config: beryl.Config) -> System {
   System(sockets: sockets, secret: secret, presence: presence_tracker)
 }
 
+/// Stop the socket runtime and test-only presence publisher.
 pub fn stop(system: System) -> Nil {
   let assert Ok(Nil) = beryl.stop(system.sockets)
   let assert Ok(Nil) = session_presence.stop(system.presence)
   Nil
 }
 
+/// Whether the test-only presence publisher is still running.
 pub fn presence_is_running(system: System) -> Bool {
   session_presence.is_running(system.presence)
 }
 
+/// A tenant token the document channel accepts.
 pub fn token(system: System, tenant: String) -> String {
   auth.sign_tenant(tenant, system.secret)
 }
 
+/// Connect a socket, returning the subject that captures its outbound text
+/// frames.
 pub fn connect(system: System, socket_id: String) -> Frames {
   let sent = process.new_subject()
   let assert Ok(owner) = transport.runtime_pid(system.sockets)
@@ -103,10 +126,13 @@ pub fn connect(system: System, socket_id: String) -> Frames {
   sent
 }
 
+/// Announce that a socket's connection closed.
 pub fn disconnect(system: System, socket_id: String) -> Nil {
   transport.socket_disconnected(system.sockets, socket_id)
 }
 
+/// Route a raw text frame the way a transport does: decode in the caller,
+/// then hand the decoded message to the runtime.
 pub fn route(system: System, socket_id: String, raw: String) -> Nil {
   let assert Ok(decoded) =
     codec.decode_text(transport.active_codec(system.sockets))(raw)
@@ -116,6 +142,7 @@ pub fn route(system: System, socket_id: String, raw: String) -> Nil {
   Nil
 }
 
+/// Send a `phx_join` carrying a raw JSON payload.
 pub fn join(
   system: System,
   socket_id: String,
@@ -126,6 +153,7 @@ pub fn join(
   frame(system, socket_id, ref, ref, topic, "phx_join", payload)
 }
 
+/// Send a `phx_leave` for a topic.
 pub fn leave(
   system: System,
   socket_id: String,
@@ -136,6 +164,7 @@ pub fn leave(
   frame(system, socket_id, join_reference, ref, topic, "phx_leave", "{}")
 }
 
+/// Send a client event that asks for a reply.
 pub fn push(
   system: System,
   socket_id: String,
@@ -147,6 +176,7 @@ pub fn push(
   frame(system, socket_id, "1", ref, topic, event, payload)
 }
 
+/// Send a client event with no ref, so no reply is expected.
 pub fn push_refless(
   system: System,
   socket_id: String,
@@ -187,21 +217,27 @@ fn frame(
   )
 }
 
+/// Receive the next frame, failing after 500ms.
 pub fn receive(frames: Frames) -> String {
   let assert Ok(sent) = process.receive(frames, 500) as "a frame was sent"
   sent
 }
 
+/// Receive frames until one contains every fragment, returning the frames
+/// consumed on the way (the match last).
 pub fn receive_until(frames: Frames, fragments: List(String)) -> List(String) {
   drain(frames, fragments, [])
 }
 
+/// Receive frames until one contains every fragment, returning that frame.
 pub fn expect(frames: Frames, fragments: List(String)) -> String {
   let assert Ok(matched) = list.last(receive_until(frames, fragments))
     as "a matching frame was sent"
   matched
 }
 
+/// Collect every frame that arrives until the socket goes quiet for
+/// 200ms. Use it when what matters is the *last* frame of a sequence.
 pub fn drain_all(frames: Frames) -> List(String) {
   collect(frames, [])
 }
@@ -213,11 +249,13 @@ fn collect(frames: Frames, seen: List(String)) -> List(String) {
   }
 }
 
+/// Assert no frame arrives within 100ms.
 pub fn expect_silence(frames: Frames) -> Nil {
   process.receive(frames, 100) |> should.be_error
   Nil
 }
 
+/// Whether a frame contains every fragment.
 pub fn contains(frame: String, fragments: List(String)) -> Bool {
   list.all(fragments, string.contains(frame, _))
 }

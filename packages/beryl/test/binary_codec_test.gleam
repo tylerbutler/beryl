@@ -1,3 +1,8 @@
+//// A custom binary codec driven through the app runtime: decoded binary
+//// frames become `Join`/`Message` events, replies and broadcasts are
+//// encoded back through the codec's binary frames, and codecs without a
+//// binary decoder fan raw frames out as `Binary` events.
+
 import app_test_helper
 import beryl
 import beryl/socket.{
@@ -14,6 +19,7 @@ import gleam/json
 import gleam/option.{None, Some}
 import gleeunit/should
 
+/// Connect a socket capturing both text and binary outbound frames.
 fn connect_binary(
   channels: beryl.Sockets,
   socket_id: String,

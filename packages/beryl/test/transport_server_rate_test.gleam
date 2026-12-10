@@ -1,3 +1,18 @@
+//// Frame-rate vs. message-rate accounting at the transport edge.
+////
+//// `beryl/transport/server` carries the inbound frame pipeline (size caps,
+//// frame-rate limiting, decode, routing) that a real transport such as
+//// `beryl_mist`/`beryl_ewe` drives from a live socket. These tests drive
+//// that same pipeline directly — `server.init_connection` plus
+//// `server.handle_text_frame` — without a network round trip, so the edge
+//// admission logic is exercised exactly as a transport would use it.
+////
+//// `with_frame_rate` governs the edge bucket here (every complete frame,
+//// pre-decode); `with_message_rate` governs the runtime's post-decode
+//// bucket (see `app_abuse_test.gleam`). The two are independent: this file
+//// proves neither setting alone does the other's job, and that configuring
+//// both makes valid traffic pay both costs.
+
 import app_test_helper
 import beryl
 import beryl/socket
@@ -45,6 +60,8 @@ fn connect(channels: beryl.Sockets, ip: String) -> Connection {
   Connection(state, selector)
 }
 
+/// Feed one text frame through the edge pipeline, returning the updated
+/// connection (state carries the frame limiter's bucket forward).
 fn send_text(connection: Connection, text: String) -> Connection {
   case server.handle_text_frame(connection.state, text) {
     server.Continue(state) -> Connection(..connection, state: state)
@@ -56,6 +73,8 @@ fn heartbeat(ref: String) -> String {
   "[null,\"" <> ref <> "\",\"phoenix\",\"heartbeat\",{}]"
 }
 
+/// Receive the next frame the runtime/edge sent back, `Error(Nil)` if none
+/// arrives within the timeout.
 fn receive_text(connection: Connection) -> Result(String, Nil) {
   case process.selector_receive(from: connection.selector, within: 300) {
     Ok(server.SendText(text, _)) -> Ok(text)

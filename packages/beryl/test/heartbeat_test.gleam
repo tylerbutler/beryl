@@ -1,3 +1,8 @@
+//// Heartbeat behavior on the app runtime: replies, staleness eviction at
+//// the server-derived check interval (`heartbeat_timeout_ms / 2`), closer
+//// invocation on eviction, `Closed(HeartbeatTimeout)` delivery, and
+//// `supervised` config validation.
+
 import app_test_helper
 import beryl
 import beryl/socket.{AcceptJoin, Binary, Closed, Info, Join, Message, Next}
@@ -9,6 +14,9 @@ import gleam/string
 import gleeunit/should
 import test_helper
 
+/// Start an app system that accepts every join and forwards every event to
+/// the observer, with the given heartbeat timeout (server checks at half
+/// that interval).
 fn start_heartbeat_app(
   timeout_ms: Int,
   events: process.Subject(socket.Input(Nil)),
@@ -42,6 +50,7 @@ fn send_heartbeat(
   )
 }
 
+/// Drain all pending frames from a subject.
 fn drain(frames: process.Subject(String)) -> Nil {
   case process.receive(frames, 0) {
     Ok(_) -> drain(frames)
@@ -49,6 +58,8 @@ fn drain(frames: process.Subject(String)) -> Nil {
   }
 }
 
+/// Probe liveness: a heartbeat from a registered socket gets a reply; a
+/// heartbeat from an evicted socket does not.
 fn socket_is_connected(
   channels: beryl.Sockets,
   socket_id: String,

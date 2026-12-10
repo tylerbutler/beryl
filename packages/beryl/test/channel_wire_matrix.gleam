@@ -1,3 +1,24 @@
+//// One Phoenix wire-contract harness, run against two dispatch systems.
+////
+//// The point of this module is that there is exactly **one** copy of every
+//// moving part a contract scenario needs — the public transport SPI, the
+//// wire codec, the frame builders, the frame decoder — and exactly **two**
+//// ways to build the system under test:
+////
+////   * `beryl.supervised` with a hand-written `update`, and
+////   * `channel.supervised` with a handler table.
+////
+//// Both implement the same application contract (see "The contract app"
+//// below), both are driven through `beryl/transport`, and both are
+//// configured with the same `beryl.Config`.
+//// [`compare`](#compare) runs one scenario body against both and fails if
+//// the two systems are observably different, so no scenario has to be
+//// written twice.
+////
+//// Nothing here imports a beryl internal module or re-implements the
+//// runtime or codec. The same public SPI used by transport packages admits
+//// sockets, routes decoded frames, and captures encoded outbound frames.
+
 import beryl
 import beryl/channel
 import beryl/presence
@@ -18,6 +39,7 @@ import gleam/otp/static_supervisor
 import gleeunit/should
 import phoenix_channel_fixtures/frame as fixtures
 
+/// The only topic pattern the contract app answers to.
 pub const room_pattern = "room:*"
 
 // ---------------------------------------------------------------------------
@@ -37,6 +59,7 @@ pub const room_pattern = "room:*"
 //   "blob"          a codec-decoded binary payload: push its byte size
 // ---------------------------------------------------------------------------
 
+/// The hand-written `update` half of the matrix.
 pub fn raw_update() -> fn(Nil, socket.Input(Nil)) -> socket.Next(Nil) {
   let pattern = topic.parse_pattern(room_pattern)
   fn(model, input) { socket.Next(model, raw_effects(pattern, input)) }
@@ -103,6 +126,7 @@ fn guard_reject(
   }
 }
 
+/// The handler-table half of the matrix.
 pub fn handlers() -> List(channel.Handler) {
   [
     channel.handler(room_pattern, fn(context) {
@@ -203,6 +227,13 @@ fn binary_size_payload(kind: String, size: Int) -> json.Json {
   json.object([#("kind", json.string(kind)), #("bytes", json.int(size))])
 }
 
+/// Presence snapshots are encoded as the tracked keys alone.
+///
+/// A snapshot that echoed `entry.meta` could not be compared across the
+/// two systems: beryl stamps every tracked entry with a random `phx_ref`,
+/// so the two runs would differ on a value neither dispatch layer
+/// controls. The metadata round-trip is still observed — the
+/// `presence_diff` the core broadcasts carries it verbatim.
 fn encode_presence(entries: List(presence.PresenceEntry)) -> json.Json {
   json.preprocessed_array(
     list.map(entries, fn(entry) { json.string(entry.key) }),
@@ -224,10 +255,12 @@ fn denied(payload: dynamic.Dynamic) -> Bool {
 // System factory
 // ---------------------------------------------------------------------------
 
+/// One way of building a system that implements the contract app.
 pub type Variant {
   Variant(name: String, start: fn(beryl.Config) -> beryl.Sockets)
 }
 
+/// A started system driven through the public transport SPI.
 pub type System {
   System(
     variant: String,
@@ -236,6 +269,7 @@ pub type System {
   )
 }
 
+/// The two systems every scenario is run against.
 pub fn variants() -> List(Variant) {
   [
     Variant(name: "beryl.supervised", start: fn(config) {
@@ -267,10 +301,21 @@ pub fn variants() -> List(Variant) {
   ]
 }
 
+/// The default config both variants share: the stock Phoenix codec, which
+/// decodes binary frames into ordinary events.
 pub fn default_config() -> beryl.Config {
   beryl.config(wire.phoenix_codec())
 }
 
+/// Run one scenario against both variants and require them to observe the
+/// same thing.
+///
+/// `setup` is called once per variant, so each run gets its own config and
+/// its own context value (a fresh presence actor, for example). The
+/// scenario's return value is the observation that is compared across the
+/// two systems; it is also returned, so a scenario can additionally assert
+/// what that shared observation must *be* rather than only that the two
+/// agree.
 pub fn compare(
   setup setup: fn() -> #(beryl.Config, context),
   scenario scenario: fn(System, context) -> observation,
@@ -293,6 +338,7 @@ pub fn compare(
   raw
 }
 
+/// `compare` for scenarios that need no extra context.
 pub fn compare_with(
   config config: fn() -> beryl.Config,
   scenario scenario: fn(System) -> observation,
@@ -306,6 +352,7 @@ pub fn compare_with(
 // In-memory transport client
 // ---------------------------------------------------------------------------
 
+/// A socket admitted through the public transport SPI.
 pub opaque type Client {
   Client(
     sockets: beryl.Sockets,
@@ -314,6 +361,7 @@ pub opaque type Client {
   )
 }
 
+/// Connect a client to a running system.
 pub fn connect(system: System) -> Client {
   let assert Ok(client_id) = process.receive(system.next_client_id, 0)
     as "the client id counter is available"
@@ -338,6 +386,7 @@ pub fn connect(system: System) -> Client {
   Client(sockets: system.sockets, socket_id: socket_id, frames: frames)
 }
 
+/// Send a raw text frame.
 pub fn send(client: Client, raw: String) -> Nil {
   let assert Ok(decoded) =
     codec.decode_text(transport.active_codec(client.sockets))(raw)
@@ -346,17 +395,20 @@ pub fn send(client: Client, raw: String) -> Nil {
   |> should.equal(Ok(Nil))
 }
 
+/// Send a raw binary frame.
 pub fn send_binary(client: Client, data: BitArray) -> Nil {
   transport.route_binary(client.sockets, client.socket_id, data)
   |> should.equal(Ok(Nil))
 }
 
+/// Receive and decode the next server frame, failing if none arrives.
 pub fn next(client: Client) -> Frame {
   let assert Ok(raw) = process.receive(client.frames, 500)
     as "a server text frame arrives"
   decode_frame(raw)
 }
 
+/// Receive and decode exactly `count` server frames, in order.
 pub fn take(client: Client, count: Int) -> List(Frame) {
   case count {
     0 -> []
@@ -367,12 +419,23 @@ pub fn take(client: Client, count: Int) -> List(Frame) {
   }
 }
 
+/// Receive exactly `count` frames and prove the server sent no more.
+///
+/// The proof is a fence rather than a timeout: a heartbeat travels the same
+/// path as the frames just read — one client connection into one runtime
+/// actor — so anything the server had already queued for this socket
+/// arrives *before* the heartbeat reply. An extra frame therefore fails
+/// the fence and is printed, instead of being silently discarded when the
+/// scenario ends. Absence that has to outlast a *different* path (a
+/// PubSub broadcast, say) still needs [`expect_silence`](#expect_silence).
 pub fn take_exactly(client: Client, count: Int) -> List(Frame) {
   let frames = take(client, count)
   fence(client)
   frames
 }
 
+/// Assert that nothing is queued for this socket. See
+/// [`take_exactly`](#take_exactly).
 pub fn fence(client: Client) -> Nil {
   send(client, heartbeat_frame(fence_ref))
   next(client)
@@ -387,11 +450,13 @@ pub fn fence(client: Client) -> Nil {
 
 const fence_ref = "fence"
 
+/// Assert the server sends nothing more.
 pub fn expect_silence(client: Client) -> Nil {
   process.receive(client.frames, 100) |> should.be_error
   Nil
 }
 
+/// Close a client connection.
 pub fn close(client: Client) -> Nil {
   transport.socket_disconnected(client.sockets, client.socket_id)
 }
@@ -400,6 +465,8 @@ pub fn close(client: Client) -> Nil {
 // Frames
 // ---------------------------------------------------------------------------
 
+/// A decoded server frame, with its payload canonicalised to JSON text so
+/// that two systems' observations compare structurally.
 pub type Frame {
   Frame(
     join_reference: Option(String),
@@ -410,6 +477,7 @@ pub type Frame {
   )
 }
 
+/// A `phx_join` frame carrying `payload`.
 pub fn join_frame(
   join_reference: String,
   ref: String,
@@ -425,6 +493,7 @@ pub fn join_frame(
   )
 }
 
+/// A `phx_leave` frame.
 pub fn leave_frame(
   join_reference: String,
   ref: String,
@@ -439,6 +508,7 @@ pub fn leave_frame(
   )
 }
 
+/// An application event frame that asks for a reply.
 pub fn event_frame(
   join_reference: String,
   ref: String,
@@ -449,6 +519,7 @@ pub fn event_frame(
   encode_frame(Some(join_reference), Some(ref), name, event, payload)
 }
 
+/// An application event frame with no reply ref.
 pub fn unrefed_event_frame(
   join_reference: String,
   name: String,
@@ -458,6 +529,7 @@ pub fn unrefed_event_frame(
   encode_frame(Some(join_reference), None, name, event, payload)
 }
 
+/// A client heartbeat on the reserved `phoenix` topic.
 pub fn heartbeat_frame(ref: String) -> String {
   encode_frame(
     None,
@@ -468,6 +540,8 @@ pub fn heartbeat_frame(ref: String) -> String {
   )
 }
 
+/// A Phoenix V2 binary frame: `push` tag, then ref/topic/event lengths,
+/// then the bytes.
 pub fn binary_frame(
   join_reference: String,
   ref: String,
@@ -536,6 +610,7 @@ fn decode_frame(raw: String) -> Frame {
   frame
 }
 
+/// The `phx_reply` event name, from the shared Phoenix fixtures.
 pub fn reply_event() -> String {
   fixtures.reply_event
 }

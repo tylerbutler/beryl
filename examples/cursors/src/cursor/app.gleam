@@ -1,3 +1,20 @@
+//// Cursor-channel logic for app-side dispatch.
+////
+//// This example deliberately uses raw dispatch. It shows
+//// `beryl.supervised` driven by direct `socket.Input` matching, with
+//// `beryl/topic` matching topics and the app owning its own model.
+//// Applications composing several channels should prefer `beryl/channel`
+//// (see the showcase example), which keeps each channel's state and
+//// server-side message type private and needs no hand-written dispatch.
+////
+//// Two layers share one source of truth:
+////
+//// - A topic-scoped `Model`/`join`/`update`/`closed` surface holding the
+////   actual cursor logic.
+//// - A socket-wide `CursorRooms` model plus `cursor_rooms_init`/
+////   `cursor_rooms_update` wrappers that drive the standalone cursors server
+////   through a `beryl.supervised` runtime, reusing that per-topic surface.
+
 import beryl/overload
 import beryl/socket.{type Effect, type JoinReference}
 import beryl/topic
@@ -12,6 +29,7 @@ import gleam/list
 import gleam/option.{Some}
 import gleam/result
 
+/// Per-topic state for one socket in a cursor room.
 pub type Model {
   Model(username: String, color: String)
 }
@@ -26,6 +44,7 @@ pub type Note {
 
 const supported_reactions = ["👍", "❤️", "😂", "🎉", "🔥"]
 
+/// Handle a join for a `cursor:*` topic.
 pub fn join(
   context: Context,
   socket_id: String,
@@ -58,6 +77,7 @@ pub fn join(
   ])
 }
 
+/// Handle a client message on a joined `cursor:*` topic.
 pub fn update(
   _context: Context,
   socket_id: String,
@@ -97,6 +117,7 @@ pub fn update(
   }
 }
 
+/// Handle the topic closing (leave, kick, crash, or disconnect).
 pub fn closed(
   context: Context,
   socket_id: String,
@@ -109,6 +130,8 @@ pub fn closed(
 
 // --- Socket-wide model and dispatch ---
 
+/// Socket-wide model for the standalone cursors server: the socket id plus
+/// one per-topic `Model` per joined `cursor:*` topic.
 pub type CursorRooms {
   CursorRooms(
     socket_id: String,
@@ -117,6 +140,7 @@ pub type CursorRooms {
   )
 }
 
+/// `init` for the `beryl.supervised` runtime.
 pub fn cursor_rooms_init(
   info: socket.ConnectInfo(Note),
 ) -> #(CursorRooms, List(Effect)) {
@@ -126,6 +150,8 @@ pub fn cursor_rooms_init(
   )
 }
 
+/// Build the raw socket update. A join's model is committed only when the
+/// join is accepted.
 pub fn cursor_rooms_update(
   context: Context,
 ) -> fn(CursorRooms, socket.Input(Note)) -> socket.Next(CursorRooms) {

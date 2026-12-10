@@ -5,6 +5,8 @@ import gleam/list
 import gleeunit/should
 import unitest
 
+/// Opaque handle to an attached :telemetry handler, produced and consumed
+/// only by the test FFI — never inspected from Gleam.
 type TelemetryHandle
 
 @external(erlang, "beryl_telemetry_test_ffi", "attach_socket_connected")

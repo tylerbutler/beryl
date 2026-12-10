@@ -1,3 +1,8 @@
+//// Distributed broadcast for app-side dispatch: a `Broadcast` effect on one
+//// runtime reaches a topic's subscribers on another runtime sharing the same
+//// PubSub scope, and a `BroadcastFrom` effect excludes the sending socket
+//// while still fanning out locally and across runtimes.
+
 import app_test_helper
 import beryl
 import beryl/overload

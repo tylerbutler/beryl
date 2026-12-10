@@ -1,3 +1,8 @@
+//// Crash blast radius under app-side dispatch (ADR 0002 open question 3):
+//// a crashing `Join` rejects only that join; a crashing `Message` closes
+//// only that topic; a crashing `Info` tears down the socket; a crashing
+//// `Closed` or `init` is logged and processing continues.
+
 import app_test_helper
 import beryl
 import beryl/socket.{AcceptJoin, Closed, Info, Join, Message, Next}
@@ -12,6 +17,9 @@ pub type AppMessage {
   Boom
 }
 
+/// Joins to `room:*` are accepted; `crash:*` joins crash. A "boom" message
+/// crashes the update; `Info(Boom)` crashes; `Closed` for topics under
+/// `room:closed-crash` crashes.
 fn start_system(
   events: process.Subject(socket.Input(AppMessage)),
   senders: process.Subject(socket.Sender(AppMessage)),

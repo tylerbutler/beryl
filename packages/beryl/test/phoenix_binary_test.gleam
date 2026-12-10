@@ -1,3 +1,7 @@
+//// Phoenix V2 binary framing tests: byte-exact spec vectors for the
+//// encoders/decoder. End-to-end binary dispatch through the app runtime is
+//// covered by `app_binary_codec_test`.
+
 import beryl/wire
 import beryl/wire/codec
 import gleam/dynamic/decode

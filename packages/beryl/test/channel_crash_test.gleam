@@ -1,3 +1,23 @@
+//// The crash boundaries a channel system inherits from beryl's core.
+////
+//// App code that panics must never take the runtime down. Each accepted
+//// topic runs in its own worker process, and the core's policy is
+//// attributed by *where* the panic happened:
+////
+//// | Panic in | Effect |
+//// |---|---|
+//// | `join` | that join is rejected; the socket survives |
+//// | `on_message` | that topic closes; other topics survive |
+//// | `on_info` | that topic closes; other topics survive |
+//// | `on_terminate` | teardown still completes; sibling channels still run their termination actions |
+////
+//// A panic in `on_terminate` ends the channel like any other close: its
+//// worker stops, so a sender for that join delivers nothing afterwards.
+//// That is pinned below so it cannot drift silently.
+////
+//// Every assertion runs against a real system through beryl's public
+//// transport SPI.
+
 import beryl
 import beryl/channel
 import beryl/wire
@@ -7,12 +27,14 @@ import gleam/json
 import gleam/string
 import gleeunit/should
 
+/// The crashing channels' server-side message type.
 pub type Poke {
   Poke
 }
 
 // --- test channels ---------------------------------------------------------
 
+/// A channel that works: it answers `"ping"` and traces its termination.
 fn ok_handler(trace: process.Subject(String)) -> channel.Handler {
   channel.handler("room:*", fn(context) {
     channel.accept(Nil)
@@ -32,10 +54,12 @@ fn ok_handler(trace: process.Subject(String)) -> channel.Handler {
   })
 }
 
+/// A channel whose `join` callback panics before it can accept or reject.
 fn join_panics() -> channel.Handler {
   channel.handler("crash_join:*", fn(_context) { panic as "join exploded" })
 }
 
+/// A channel whose `on_message` callback panics.
 fn callback_panics(trace: process.Subject(String)) -> channel.Handler {
   channel.handler("crash_msg:*", fn(context) {
     channel.accept(Nil)
@@ -50,6 +74,7 @@ fn callback_panics(trace: process.Subject(String)) -> channel.Handler {
   })
 }
 
+/// A channel whose `on_info` callback panics.
 fn info_panics(
   trace: process.Subject(String),
   senders: process.Subject(channel.Sender(Poke)),
@@ -68,6 +93,7 @@ fn info_panics(
   })
 }
 
+/// A channel that closes itself and then panics while terminating.
 fn terminate_panics(trace: process.Subject(String)) -> channel.Handler {
   channel.handler("crash_term:*", fn(context) {
     channel.accept(Nil)
@@ -81,6 +107,12 @@ fn terminate_panics(trace: process.Subject(String)) -> channel.Handler {
   })
 }
 
+/// A channel that closes itself and then panics while terminating, and
+/// that reports its typed sender and every `on_info` it receives.
+///
+/// The `on_info` handler broadcasts rather than pushes: after the topic
+/// has closed the socket is no longer subscribed, so a push would be
+/// dropped by core and prove nothing.
 fn terminate_panics_with_sender(
   trace: process.Subject(String),
   senders: process.Subject(channel.Sender(Poke)),

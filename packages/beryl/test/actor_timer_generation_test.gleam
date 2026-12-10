@@ -67,12 +67,14 @@ fn await_exit(monitor: process.Monitor) -> Nil {
   process.demonitor_process(monitor)
 }
 
+/// A timed-out isolated caller leaves no tracing state for the next test.
 pub fn killed_timer_tracer_cleans_its_session_test() -> Nil {
   use <- unitest.tag("serial")
   use <- test_helper.with_isolated_caller(5000)
   trace_caller_exit_cleanup()
 }
 
+/// The successor finishes teardown after its predecessor's real deadline.
 pub fn replacement_router_gets_its_own_drain_deadline_test() -> Nil {
   use <- unitest.tag("serial")
   use <- test_helper.with_isolated_caller(10_000)
@@ -173,16 +175,19 @@ pub fn replacement_router_gets_its_own_drain_deadline_test() -> Nil {
   await_exit(root_monitor)
 }
 
+/// Snapshot requests do not acquire a second chain after restart.
 pub fn presence_restart_does_not_inherit_broadcast_chain_test() -> Nil {
   use <- unitest.tag("serial")
   check_presence_timer("broadcast")
 }
 
+/// Retention checks do not acquire a second chain after restart.
 pub fn presence_restart_does_not_inherit_retirement_chain_test() -> Nil {
   use <- unitest.tag("serial")
   check_presence_timer("retirement")
 }
 
+/// Queue recovery keeps its own schedule after restart.
 pub fn presence_restart_does_not_inherit_recovery_chain_test() -> Nil {
   use <- unitest.tag("serial")
   check_presence_timer("recovery")

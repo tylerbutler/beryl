@@ -1,3 +1,5 @@
+//// Tests for the pluggable wire codec abstraction.
+
 import beryl/wire
 import beryl/wire/codec
 import envoy

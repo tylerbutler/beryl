@@ -1,3 +1,9 @@
+//// Compile-level checks that `beryl/transport/server`'s config builders
+//// instantiate against Mist's connection body type.
+////
+//// The builders' behavior and the origin policy are covered once in
+//// `packages/beryl`; only the Mist-specific instantiation belongs here.
+
 import beryl/transport/server
 import gleam/http/request.{type Request}
 import gleeunit/should

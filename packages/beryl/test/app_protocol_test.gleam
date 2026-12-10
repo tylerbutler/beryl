@@ -1,3 +1,8 @@
+//// Protocol hardening for app-side dispatch: reserved `beryl:` topics are
+//// rejected, client-forged reserved `phx_*` events never reach the app,
+//// messages/leaves carrying a stale `join_ref` after a rejoin are dropped,
+//// and unjoined events without a reply ref are dropped silently.
+
 import app_test_helper
 import beryl
 import beryl/socket.{Closed, Join, Message}

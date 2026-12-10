@@ -1,3 +1,7 @@
+//// Broadcast semantics on the app runtime handle: `broadcast_from`
+//// exclusion (local and across PubSub), and Phoenix `presence_diff`
+//// broadcasts (local and across PubSub).
+
 import app_test_helper
 import beryl
 import beryl/presence
@@ -11,6 +15,7 @@ import gleam/string
 import gleeunit/should
 import test_helper
 
+/// Start an app system that accepts every join.
 fn start_accepting_app(config: beryl.Config) -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start_app(

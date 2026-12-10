@@ -1,3 +1,17 @@
+//// The Phoenix wire-contract parity matrix.
+////
+//// Every scenario in this module is written **once** and run by
+//// [`wire_matrix.compare`](./wire_matrix.html) against two systems that
+//// implement the same application contract: a raw `beryl.supervised`
+//// with a hand-written `update`, and a `channel.supervised` with a
+//// handler table. Both are driven through the same public transport SPI and
+//// share one `beryl.Config`, so the only variable is the dispatch layer.
+////
+//// `compare` fails if the two systems observe different frames, and
+//// returns the shared observation so each scenario can also pin what that
+//// observation must be. A scenario therefore proves two things at once:
+//// the contract holds, and the channel layer is invisible on the wire.
+
 import beryl
 import beryl/presence
 import channel_wire_matrix as matrix
@@ -9,6 +23,7 @@ import gleeunit/should
 
 const lobby = "room:lobby"
 
+/// Connect, join `room:lobby`, and return the join reply.
 fn join(system: matrix.System) -> #(matrix.Client, matrix.Frame) {
   let client = matrix.connect(system)
   matrix.send(client, matrix.join_frame("jr-1", "r-1", lobby, json.object([])))

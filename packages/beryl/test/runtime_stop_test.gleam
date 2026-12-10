@@ -1,3 +1,6 @@
+//// Shutdown acknowledgement regressions and an opt-in native workload.
+//// Run the workload with `gleam run -m runtime_stop_test`.
+
 import app_test_helper
 import beryl/runtime
 import beryl/socket
@@ -171,6 +174,8 @@ fn sample(population: Int) -> Int {
   used
 }
 
+/// Measure real router turns, including the single phase-two fan-out.
+/// Setup, initial Stop, actor teardown, and state assertions are excluded.
 pub fn main() -> Nil {
   let samples =
     list.map([16, 64, 256, 1024], fn(population) {

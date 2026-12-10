@@ -1,3 +1,6 @@
+//// Checked, untimed teaching extension for chapter 4. The runnable
+//// checkpoints keep their original raw and channel handlers.
+
 import beryl/channel
 import beryl/socket
 import gleam/dict.{type Dict}
@@ -35,12 +38,14 @@ pub type GuideInfo {
   Ready(String)
 }
 
+/// Create private state for one raw socket.
 pub fn init(
   info: socket.ConnectInfo(Message),
 ) -> #(Model, List(socket.Effect)) {
   #(Model(info.self, set.new(), dict.new(), 0, 0), [])
 }
 
+/// Route poll and guide events in the application-owned socket model.
 pub fn update(
   polls: store.Store,
   model: Model,
@@ -173,6 +178,7 @@ fn raw_command(
   }
 }
 
+/// Register two typed handlers; expose the guide sender to the test's actor.
 pub fn handlers(
   polls: store.Store,
   guide_sender: fn(channel.Sender(GuideInfo)) -> Nil,

@@ -1,3 +1,10 @@
+//// Shared helpers for supervised app-side dispatch (`beryl.supervised`) tests.
+////
+//// Sockets are driven through the public transport SPI so the tests
+//// exercise the same path a real transport uses. Outbound frames are
+//// captured in a subject per socket; the app's `update` can additionally
+//// forward every event to an observer subject to make delivery visible.
+
 import beryl
 import beryl/socket
 import beryl/transport
@@ -9,12 +16,14 @@ import gleam/result
 import gleam/string
 import gleeunit/should
 
+/// A minimal app `init` that carries no model and produces no effects.
 pub fn accepting_init(
   _info: socket.ConnectInfo(Nil),
 ) -> #(Nil, List(socket.Effect)) {
   #(Nil, [])
 }
 
+/// A minimal app `update` that accepts every join and ignores other inputs.
 pub fn accepting_update(
   model: Nil,
   input: socket.Input(Nil),
@@ -28,6 +37,7 @@ pub fn accepting_update(
   }
 }
 
+/// Build and start an app-side dispatch subtree for tests.
 pub fn start_app(
   config: beryl.Config,
   init init: fn(socket.ConnectInfo(message)) -> #(model, List(socket.Effect)),
@@ -41,6 +51,8 @@ pub fn start_app(
   Ok(sockets)
 }
 
+/// Start a supervised app that accepts joins and forwards every input to
+/// the observer subject.
 pub fn start_observed(
   config: beryl.Config,
   inputs: process.Subject(socket.Input(Nil)),
@@ -53,11 +65,14 @@ pub fn start_observed(
   sockets
 }
 
+/// Return the live runtime pid backing a supervised sockets handle.
 pub fn runtime_pid(sockets: beryl.Sockets) -> process.Pid {
   let assert Ok(pid) = beryl.app_runtime_pid(sockets)
   pid
 }
 
+/// Connect a socket, returning the subject that captures its outbound
+/// text frames.
 pub fn connect(
   channels: beryl.Sockets,
   socket_id: String,
@@ -100,6 +115,8 @@ fn connect_with_seed_and_close(
   sent
 }
 
+/// Route a raw text frame the way a transport does: decode in the caller,
+/// then hand the decoded message to the runtime.
 pub fn route(channels: beryl.Sockets, socket_id: String, raw: String) -> Nil {
   let assert Ok(message) =
     codec.decode_text(transport.active_codec(channels))(raw)
@@ -107,6 +124,7 @@ pub fn route(channels: beryl.Sockets, socket_id: String, raw: String) -> Nil {
   |> should.equal(Ok(Nil))
 }
 
+/// Send a `phx_join` for a topic with the given join_ref/ref.
 pub fn join(
   channels: beryl.Sockets,
   socket_id: String,
@@ -127,6 +145,7 @@ pub fn join(
   )
 }
 
+/// Send a user event on a topic with a reply ref.
 pub fn push(
   channels: beryl.Sockets,
   socket_id: String,
@@ -147,6 +166,7 @@ pub fn push(
   )
 }
 
+/// Send a join and assert its reply has status `"ok"`.
 pub fn join_ok(
   channels: beryl.Sockets,
   frames: process.Subject(String),
@@ -159,17 +179,20 @@ pub fn join_ok(
   recv(frames) |> string.contains("\"status\":\"ok\"") |> should.be_true
 }
 
+/// Receive the next captured frame, failing after 500ms.
 pub fn recv(frames: process.Subject(String)) -> String {
   let assert Ok(frame) = process.receive(frames, 500)
   frame
 }
 
+/// Assert no frame arrives within 100ms.
 pub fn recv_none(frames: process.Subject(String)) -> Nil {
   process.receive(frames, 100)
   |> should.be_error
   Nil
 }
 
+/// Receive the next observed event, failing after 500ms.
 pub fn next_event(
   events: process.Subject(socket.Input(message)),
 ) -> socket.Input(message) {

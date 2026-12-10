@@ -1,3 +1,9 @@
+//// Logging contracts for app-side dispatch, observed through the palabres
+//// capture handler: `start` warns once when no abuse controls are
+//// configured and stays quiet when a limit is set, and the runtime's inbound
+//// routing log records socket/topic/event metadata without ever logging the
+//// message payload by default.
+
 import app_test_helper
 import beryl
 import beryl/socket.{AcceptJoin, Join, Next}
@@ -149,6 +155,7 @@ pub fn inbound_routing_log_omits_payload_by_default_test() -> Nil {
   test_helper.stop_capture()
 }
 
+/// A non-panic callback failure reaches the error log and preserves recovery.
 pub fn erlang_update_failure_logs_call_site_and_recovers_test() -> Nil {
   use <- unitest.tag("serial")
   use selector <- test_helper.with_capture()

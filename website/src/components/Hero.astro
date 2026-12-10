@@ -2,6 +2,14 @@
 import { Image } from "astro:assets";
 import { Code, LinkButton } from "@astrojs/starlight/components";
 
+/**
+ * Custom splash hero for beryl. Overrides Starlight's default Hero so the
+ * first fold can carry one dominant idea — "this is what beryl code feels
+ * like" — with a real channel handler shown in real Gleam.
+ *
+ * It still reads the frontmatter `hero:` contract (title / tagline / image /
+ * actions), so editing the splash stays a content edit in `index.mdx`.
+ */
 
 const { data } = Astro.locals.starlightRoute.entry;
 const { title = data.title, tagline, image, actions = [] } = data.hero || {};

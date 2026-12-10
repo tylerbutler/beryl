@@ -1,3 +1,7 @@
+//// Coverage for the channel entry point: handler validation runs before
+//// anything is started, core errors are nested verbatim, and a
+//// `supervised` system really dispatches once its supervisor is running.
+
 import beryl
 import beryl/channel
 import beryl/topic
@@ -83,6 +87,8 @@ pub fn child_spec_dispatches_once_its_supervisor_runs_test() -> Nil {
   |> should.be_true
 }
 
+/// The explicit child-spec path and the shared supervised test helper must
+/// produce the same channel lifecycle.
 pub fn child_spec_runs_the_same_lifecycle_through_both_supervised_paths_test() -> Nil {
   let helper_started = process.new_subject()
   let supervised = process.new_subject()
@@ -110,6 +116,8 @@ pub fn child_spec_runs_the_same_lifecycle_through_both_supervised_paths_test() -
   collect(supervised) |> should.equal(collect(helper_started))
 }
 
+/// Join, exchange a message, then disconnect — the whole lifecycle, as a
+/// list of the frame formats it produced.
 fn drive_lifecycle(channels: beryl.Sockets) -> List(String) {
   let frames = helper.connect(channels, "s1")
   helper.join(channels, "s1", "room:a", "jr-1", "r-1")
@@ -122,6 +130,7 @@ fn drive_lifecycle(channels: beryl.Sockets) -> List(String) {
   [join_reply, pong, close]
 }
 
+/// A channel that traces its whole lifecycle.
 fn lifecycle_handler(trace: process.Subject(String)) -> channel.Handler {
   channel.handler("room:*", fn(context) {
     let result =

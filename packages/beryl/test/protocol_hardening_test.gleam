@@ -1,3 +1,6 @@
+//// Protocol hardening tests on the app runtime: reserved names and
+//// rate-limit coverage for protocol frames.
+
 import app_test_helper
 import beryl
 import beryl/socket.{AcceptJoin, Binary, Closed, Info, Join, Message, Next}
@@ -7,6 +10,7 @@ import gleam/option
 import gleam/string
 import gleeunit/should
 
+/// Accepts every join and forwards every event to the observer.
 fn start_observed(
   events: process.Subject(socket.Input(Nil)),
   config: beryl.Config,

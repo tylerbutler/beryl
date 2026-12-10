@@ -1,3 +1,5 @@
+//// Tests for the pure token-bucket rate limiter.
+
 import beryl/rate_limit
 import gleam/erlang/process
 import gleam/list

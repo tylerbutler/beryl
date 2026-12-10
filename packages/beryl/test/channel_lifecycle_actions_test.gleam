@@ -1,3 +1,17 @@
+//// Accept-time and termination-time actions: the two points where a
+//// channel's effects have to share an update turn with a lifecycle
+//// transition.
+////
+//// | Property | Why it matters |
+//// |---|---|
+//// | `AcceptJoin` is lowered before the join's actions | a push to a topic the socket has not joined yet is dropped by core |
+//// | join actions retain declared order | async presence may yield, but later actions resume only after it completes |
+//// | termination actions apply in order, once | leave announcements and post-leave rosters are ordinary features |
+//// | termination actions are phase-safe | active-only pushes, replies, and presence tracking cannot be returned |
+////
+//// Everything runs against a real system through beryl's public transport
+//// SPI, so these are assertions about frames on the wire.
+
 import beryl
 import beryl/channel
 import beryl/presence
@@ -35,6 +49,8 @@ fn start_presence(replica: String) -> presence.Presence {
 
 // --- accept-time actions ---------------------------------------------------
 
+/// A channel that pushes to its own topic as part of accepting the join.
+/// The push is only deliverable if the accept was lowered first.
 fn welcoming_handler() -> channel.Handler {
   channel.handler("room:*", fn(context) {
     channel.accept(Nil)
@@ -68,6 +84,9 @@ pub fn the_join_acknowledgment_precedes_the_joins_own_actions_test() -> Nil {
   helper.recv_none(frames)
 }
 
+/// A room that holds one member, checked against presence in `join` and
+/// tracked with an accept-time action. The check and the track have to
+/// land in the same turn or the capacity is not a capacity.
 fn capacity_handler(handle: presence.Presence) -> channel.Handler {
   channel.handler("room:*", fn(context) {
     let assert Ok(entries) = presence.list(handle, context.topic)
@@ -129,6 +148,8 @@ pub fn a_capacity_check_observes_a_completed_join_time_track_test() -> Nil {
 
 // --- termination actions ---------------------------------------------------
 
+/// A channel that says goodbye on the way out: two broadcasts in a fixed
+/// order and a presence untrack followed by an apply-time roster snapshot.
 fn departing_handler(trace: process.Subject(String)) -> channel.Handler {
   channel.handler("room:*", fn(context) {
     channel.accept(Nil)

@@ -6,6 +6,8 @@ import example_helper/static
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 
+/// Tenant the demo will issue tokens for. In a real app this comes from
+/// a session, IdP claim, or other auth context.
 const demo_tenant = "demo"
 
 pub type Context {

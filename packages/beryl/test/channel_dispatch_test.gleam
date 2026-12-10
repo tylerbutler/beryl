@@ -1,3 +1,8 @@
+//// Integration coverage for the dispatch adapter: `supervised` compiles
+//// a handler table into beryl's `init`/`update` pair, and every
+//// assertion below is made through beryl's public transport SPI, on real
+//// wire frames, against a real running system.
+
 import beryl
 import beryl/channel
 import beryl/socket
@@ -14,16 +19,24 @@ import gleam/string
 import gleeunit/should
 import test_helper
 
+/// The room channel's private server-side message type. It is never named
+/// by the router, the socket model, or the wire.
 pub type Note {
   Announce(String)
   Farewell
+  /// Report the process the `on_info` callback runs in.
   WhereAmI(process.Subject(process.Pid))
 }
 
+/// Everything a test channel reports back to the test process.
 pub type Wiring {
   Wiring(
+    /// Ordered lifecycle trace: `"join:<topic>"` and
+    /// `"terminate:<topic>:<reason>:<state>"`.
     trace: process.Subject(String),
+    /// The typed sender of each accepted join, in join order.
     senders: process.Subject(channel.Sender(Note)),
+    /// The process each `join` callback ran in.
     pids: process.Subject(process.Pid),
   )
 }
@@ -38,6 +51,7 @@ pub fn new_wiring() -> Wiring {
 
 // --- test channels ---------------------------------------------------------
 
+/// A channel that reports which handler owns the topic and nothing else.
 fn labelled_handler(pattern: String, label: String) -> channel.Handler {
   channel.handler(pattern, fn(_context) {
     channel.accept(Nil)
@@ -68,6 +82,7 @@ fn optional_reply_handler() -> channel.Handler {
   })
 }
 
+/// The main test channel: an `Int` counter with every callback wired up.
 fn room_handler(wiring: Wiring) -> channel.Handler {
   channel.handler("room:*", fn(context) {
     process.send(wiring.trace, "join:" <> context.topic)
@@ -718,6 +733,9 @@ pub fn a_stale_generations_send_is_never_delivered_test() -> Nil {
   helper.recv(frames) |> string.contains("\"fresh#1\"") |> should.be_true
 }
 
+/// A rejected join still consumes a generation. If it did not, the next
+/// join on the same topic would reuse the rejected join's generation and
+/// its `Sender` would deliver into a channel that never admitted it.
 pub fn a_rejected_joins_sender_cannot_reach_a_later_accepted_join_test() -> Nil {
   let senders = process.new_subject()
   let channels =
@@ -791,6 +809,13 @@ pub fn an_info_result_can_close_the_channel_test() -> Nil {
   |> should.equal("terminate:room:a:shutdown:0")
 }
 
+/// The join callback and `on_info` must run in the *same* process: the
+/// typed hand-off `channel.handler` creates is owned by whichever process
+/// ran the join, and only that process may read from it. This pins the
+/// process affinity the layer depends on — and pins that the process
+/// is the topic's own worker, not the runtime's router, so one socket's
+/// callbacks can never stall another's (#334). `channel_worker_test` pins
+/// that different topics get different workers (#337).
 pub fn join_and_info_run_in_the_topics_own_process_test() -> Nil {
   let #(channels, wiring, _frames) = joined_room("room:a")
   let sender = next_sender(wiring)

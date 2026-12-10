@@ -22,15 +22,28 @@ type State {
   State(documents: Dict(String, Document))
 }
 
+/// One stored document. The encoded JSON is cached so concurrent joins for
+/// the same document don't each pay a full `or_map.to_json |> json.to_string`
+/// inside the document store actor (which would serialise unrelated documents
+/// too).
+/// The cache is invalidated on every merge.
 type Document {
   Document(or_map: ORMap, encoded: Option(String))
 }
 
+/// Failure modes for `get_state`.
+///
+/// - `NotFound`: the store has no entry for the key (a normal miss).
+/// - `Timeout`: the store actor did not reply within `receive_timeout_ms`
+///   — typically an availability incident worth surfacing.
 pub type GetError {
   NotFound
   Timeout
 }
 
+/// Starts the document store actor.
+///
+/// Returns `Error(actor.StartError)` if the OTP actor fails to initialise.
 pub fn start() -> Result(Store, actor.StartError) {
   actor.new(State(documents: dict.new()))
   |> actor.on_message(handle_message)
@@ -38,6 +51,11 @@ pub fn start() -> Result(Store, actor.StartError) {
   |> result.map(fn(started) { Store(subject: started.data) })
 }
 
+/// Gets the encoded document state for a key.
+///
+/// Distinguishes a normal miss (`NotFound`) from an actor receive timeout
+/// (`Timeout`) so callers can alert/log the latter without conflating it
+/// with the absence of the document.
 pub fn get_state(store: Store, key: String) -> Result(String, GetError) {
   let reply = process.new_subject()
   process.send(store.subject, GetState(key: key, reply: reply))
@@ -49,6 +67,13 @@ pub fn get_state(store: Store, key: String) -> Result(String, GetError) {
   }
 }
 
+/// Sends an encoded document state to the store for merging.
+///
+/// This is fire-and-forget: the function returns after enqueueing the message
+/// and does not wait for the merge to be processed. Store actors handle messages
+/// sequentially, and ORMap merges are commutative and idempotent, so concurrent
+/// merge order should converge to the same state. Callers should not assume this
+/// merge has completed before an immediate `get_state` from another process.
 pub fn merge_state(store: Store, key: String, encoded: String) -> Nil {
   process.send(store.subject, MergeState(key: key, encoded: encoded))
 }

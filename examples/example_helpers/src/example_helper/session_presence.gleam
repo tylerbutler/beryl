@@ -1,3 +1,12 @@
+//// Example-local, ETS-backed session snapshots.
+////
+//// A small tracker process serializes mutations and monitors each session's
+//// owner. Counts read ETS directly. Roster publication uses normal beryl
+//// broadcasts and can be deferred until a join has committed.
+////
+//// Counts and snapshots scan keys across all topics. Snapshots filter and
+//// project inside ETS, so only the requested topic's payloads are copied.
+
 import beryl
 import beryl/overload
 import gleam/dict.{type Dict}
@@ -95,10 +104,16 @@ fn store_snapshot(table: Store, topic: String) -> List(#(String, json.Json))
 @external(erlang, "example_session_presence_ffi", "exists")
 fn store_exists(table: Store) -> Bool
 
+/// Start a snapshot publisher whose lifetime belongs to the calling process.
+///
+/// Return an error if the publisher exits or does not become ready within
+/// five seconds. On timeout, terminate it and wait for its ETS store to be
+/// released before returning.
 pub fn start() -> Result(Tracker, StartError) {
   start_with_initialiser(start_timeout_ms, fn(_) { Nil })
 }
 
+/// Start with a pre-readiness callback and a time-limited wait for lifecycle tests.
 @internal
 pub fn start_with_initialiser(
   timeout_ms: Int,
@@ -156,10 +171,21 @@ pub fn configure(tracker: Tracker, sockets: beryl.Sockets) -> Nil {
   })
 }
 
+/// Stop the snapshot publisher and wait for it to terminate.
+///
+/// The publisher also monitors the process that called [`start`](#start), so
+/// it cannot outlive an owner that exits without an explicit stop.
+///
+/// On success, the publisher has terminated and its ETS store is released.
+/// Do not use the tracker after requesting a stop, including after a timeout:
+/// the request remains queued and the publisher can terminate later.
+///
+/// Return the exit reason if the publisher is unavailable or exits abnormally.
 pub fn stop(tracker: Tracker) -> Result(Nil, StopError) {
   stop_with_timeout(tracker, call_timeout_ms)
 }
 
+/// Request shutdown with a time-limited wait for lifecycle tests.
 @internal
 pub fn stop_with_timeout(
   tracker: Tracker,
@@ -181,6 +207,7 @@ pub fn stop_with_timeout(
   }
 }
 
+/// Whether the snapshot publisher is still running.
 pub fn is_running(tracker: Tracker) -> Bool {
   process.is_alive(tracker.pid)
 }
@@ -195,6 +222,9 @@ pub fn store_is_alive(tracker: Tracker) -> Bool {
   store_exists(tracker.table)
 }
 
+/// Track a session owned by the calling process and publish its roster.
+///
+/// The tracker removes the session automatically if its owner exits.
 pub fn track(
   tracker: Tracker,
   topic: String,
@@ -205,6 +235,11 @@ pub fn track(
   publish(tracker, topic)
 }
 
+/// Track a session owned by the calling process without publishing a roster.
+///
+/// Use [`publish`](#publish) from a later socket turn, after the join has
+/// committed, so concurrent joins cannot deliver captured snapshots out of
+/// order.
 pub fn track_without_publish(
   tracker: Tracker,
   topic: String,
@@ -217,6 +252,14 @@ pub fn track_without_publish(
   })
 }
 
+/// Atomically track a session when the topic is below `maximum`.
+///
+/// An existing session can be updated or assigned to a new owner even when
+/// the topic is at or above `maximum`.
+///
+/// The tracker actor serializes the count and insert so concurrent socket
+/// joins cannot oversubscribe a room with a size limit. It also monitors the calling
+/// process and removes the session if that owner exits.
 pub fn track_if_below(
   tracker: Tracker,
   topic: String,
@@ -230,10 +273,16 @@ pub fn track_if_below(
   })
 }
 
+/// Publish the topic's current roster through the tracker actor.
+///
+/// The snapshot is read when the actor handles this request, so cross-socket
+/// message ordering can produce duplicate current rosters but never a stale
+/// captured roster after a newer one.
 pub fn publish(tracker: Tracker, topic: String) -> Nil {
   process.send(tracker.subject, Publish(topic))
 }
 
+/// Remove a session and its owner monitor, then publish the current roster.
 pub fn untrack(tracker: Tracker, topic: String, session_id: String) -> Nil {
   process.call(tracker.subject, call_timeout_ms, fn(reply) {
     Untrack(topic, session_id, reply)

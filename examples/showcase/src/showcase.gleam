@@ -1,3 +1,16 @@
+//// Showcase: all three example channels on one socket, composed with
+//// `beryl/channel`.
+////
+//// Each example's topic namespace is a channel handler here — `cursor:*`,
+//// `room:*`, and `document:` — and the layer routes every socket event
+//// to the handler that owns its topic. There is no socket-wide model, no
+//// message union, and no hand-written router: a channel keeps its own
+//// private state per joined topic and the layer prunes it when the topic
+//// closes.
+////
+//// Chat and documents use the standalone apps' handlers. The cursor handler
+//// adapts the standalone cursor example's raw dispatch to this channel table.
+
 import beryl
 import beryl/channel
 import beryl/group
@@ -30,6 +43,9 @@ import relay_supervisor as relay
 import showcase/channel/cursor as cursor_channel
 import showcase/router
 
+/// Everything the showcase channels read. Assembled at startup and passed
+/// to `handlers`, which is also what the tests register, so the deployed
+/// table and the tested table cannot drift.
 pub type Dependencies {
   Dependencies(
     presence: session_presence.Tracker,
@@ -40,6 +56,12 @@ pub type Dependencies {
   )
 }
 
+/// The showcase's channel table: one handler per topic namespace plus the
+/// read-only lobby mounted by the standalone chat app.
+///
+/// Handlers are consulted in list order and the first matching pattern
+/// owns the topic; these patterns do not overlap, so the order is
+/// documentation rather than resolution.
 pub fn handlers(dependencies: Dependencies) -> List(channel.Handler) {
   [
     chat_app.lobby(),
@@ -70,6 +92,8 @@ fn room_display_name(topic: String) -> String {
   }
 }
 
+/// Start the service under its OTP application. Other entrypoints, including
+/// `gleam test`, start the application but do not open a listening port.
 pub fn main() -> Nil {
   let entrypoint = entrypoint_name()
   let assert Ok(Nil) = process.register(process.self(), entrypoint)
@@ -98,6 +122,7 @@ fn entrypoint_name() -> process.Name(Nil) {
   registered_name("showcase_entrypoint")
 }
 
+/// OTP application callback. Only the server entrypoint starts a child.
 pub fn start(
   _type: application.StartType,
   _arguments: List(Nil),
@@ -108,6 +133,7 @@ pub fn start(
   |> result.map(fn(started) { started.pid })
 }
 
+/// Notify the deployment before OTP starts shutting down its supervisor.
 pub fn prep_stop(state: a) -> a {
   let entrypoint = entrypoint_name()
   // OTP also calls prep_stop after an unexpected exit of the root supervisor.
@@ -118,6 +144,7 @@ pub fn prep_stop(state: a) -> a {
   state
 }
 
+/// OTP stops the server tree before it calls `stop`.
 pub fn stop(_state: a) -> Nil {
   Nil
 }
@@ -257,6 +284,7 @@ fn server_tree() -> static_supervisor.Builder {
   |> static_supervisor.add(listener)
 }
 
+/// Seed the public rooms each time the groups actor starts.
 @internal
 pub fn public_rooms() -> #(
   group.Groups,

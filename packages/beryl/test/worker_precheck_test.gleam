@@ -1,3 +1,7 @@
+//// The runtime consults the worker contract's `accepts` before it starts a
+//// topic worker. A refused topic gets a `RejectJoin` with the contract's
+//// reason, and `open` never runs — no worker process is spawned.
+
 import beryl
 import beryl/socket
 import beryl/wire

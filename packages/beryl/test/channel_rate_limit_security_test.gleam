@@ -1,3 +1,7 @@
+//// Behavioural tests for per-channel rate-limit bucket accounting on the
+//// app runtime: buckets are only created for joined topics, are capped per
+//// socket, survive topic leave/rejoin, and are released on socket teardown.
+
 import app_test_helper
 import beryl
 import beryl/snapshot
@@ -9,6 +13,8 @@ import gleam/option
 import gleeunit/should
 import test_helper
 
+/// Start an app that accepts every join and forwards events to the
+/// observer, with a generous channel rate but a small bucket cap.
 fn start_capped_app(
   max_keys: Int,
   events: process.Subject(socket.Input(Nil)),
@@ -38,6 +44,7 @@ fn start_capped_app_with(
   channels
 }
 
+/// Wait for a `Message` event on the given topic, skipping other events.
 fn expect_handled(
   events: process.Subject(socket.Input(Nil)),
   topic: String,
@@ -49,6 +56,7 @@ fn expect_handled(
   }
 }
 
+/// Assert that no `Message` event for the topic arrives.
 fn expect_dropped(
   events: process.Subject(socket.Input(Nil)),
   topic: String,
@@ -61,6 +69,7 @@ fn expect_dropped(
   }
 }
 
+/// Discard everything currently queued on the observer.
 fn drain_events(events: process.Subject(socket.Input(Nil))) -> Nil {
   case process.receive(events, 0) {
     Ok(_) -> drain_events(events)

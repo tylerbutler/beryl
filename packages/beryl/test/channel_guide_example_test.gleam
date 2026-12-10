@@ -1,3 +1,15 @@
+//// Compiles the flagship channel-layer guide example from
+//// `website/src/content/docs/guides/channels.md` — the room channel from
+//// "Define a channel handler", the `supervised` from "Start a channel
+//// system", and the handler-table check from "Match topics in registration
+//// order" —
+//// so the guide's supervised start code cannot drift from the real API.
+////
+//// Two deliberate deviations from the published text: the guide splits the
+//// two snippets across `src/my_app/room_channel.gleam` and
+//// `src/my_app.gleam`, which are one module here, and transport wiring is
+//// covered by the transport packages.
+
 import beryl
 import beryl/channel
 import beryl/wire
@@ -14,10 +26,12 @@ pub fn main() -> Nil {
 // guides/channels.md — "Define a channel handler" (src/my_app/room_channel.gleam)
 // ---------------------------------------------------------------------------
 
+/// This channel's private state — one value per joined topic.
 type State {
   State(room_id: String, username: String, sent: Int)
 }
 
+/// This channel's server-side message type.
 type Note {
   Tick(Int)
 }
@@ -56,6 +70,7 @@ pub fn handlers() -> List(channel.Handler) {
   [room()]
 }
 
+/// The guide's `supervised` call and config, compiled and run.
 pub fn documented_guide_child_spec_example_compiles_and_starts_test() -> Nil {
   let config =
     beryl.config(wire.phoenix_codec())

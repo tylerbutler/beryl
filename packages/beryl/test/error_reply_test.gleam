@@ -1,3 +1,8 @@
+//// Error replies on the app runtime: `ReplyError` must reach the client as
+//// a `phx_reply` with `"status": "error"` correlated to the client's ref
+//// (Phoenix `push.receive("error", ...)`), unjoined-topic pushes get an
+//// `unmatched topic` error, and refless errors are dropped.
+
 import app_test_helper
 import beryl
 import beryl/socket.{
@@ -9,6 +14,8 @@ import gleam/option.{Some}
 import gleam/string
 import gleeunit/should
 
+/// Accepts every join; replies with an error to "fail" when the client
+/// sent a ref (refless "fail" messages are unanswerable by construction).
 fn start_with_error_app() -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start_app(

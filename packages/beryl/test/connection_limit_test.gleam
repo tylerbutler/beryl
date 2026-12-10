@@ -1,3 +1,10 @@
+//// Per-IP connection limit enforcement tests.
+////
+//// These exercise the public transport-facing API
+//// (`transport.acquire_connection_slot` / `transport.release_connection_slot`)
+//// which transports use to admit or reject WebSocket upgrades based on the
+//// real socket peer IP.
+
 import app_test_helper
 import beryl
 import beryl/connection_limit

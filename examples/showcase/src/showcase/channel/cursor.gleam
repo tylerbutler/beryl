@@ -1,3 +1,12 @@
+//// The `cursor:*` channel: one live cursor room per joined topic.
+////
+//// The same behavior the standalone cursor server implements with raw
+//// app-side dispatch (`cursor/app`), written as a `beryl/channel`
+//// channel: the per-topic state is this channel's own private state
+//// instead of an entry in a socket-wide `Dict`, and every effect is an
+//// action on this channel's topic. Session presence remains the
+//// example-local ETS tracker used by the standalone app.
+
 import beryl/channel
 import beryl/overload
 import example_helper/color
@@ -9,20 +18,26 @@ import gleam/json.{type Json}
 import gleam/list
 import gleam/result
 
+/// Private state of one joined cursor room.
 type State {
   State(socket_id: String, username: String, color: String)
 }
 
+/// This channel schedules no server-side messages for itself, so its
+/// `info` type is `Nil`: joining, moving, and leaving are each handled in
+/// the turn that carries them.
 type Note {
   PublishRoster
 }
 
 const supported_reactions = ["👍", "❤️", "😂", "🎉", "🔥"]
 
+/// Dependencies shared with the standalone cursor app.
 pub type Context {
   Context(presence: session_presence.Tracker)
 }
 
+/// The `cursor:*` channel.
 pub fn channel(application_context: Context) -> channel.Handler {
   channel.handler("cursor:*", fn(join_context) {
     let username =

@@ -1,3 +1,8 @@
+//// Collaborative-document channel logic.
+////
+//// Each `document:<tenant>:<document>` join gets private state. Join-level
+//// tenant-token auth requires a `token` HMAC-signed for the topic's tenant.
+
 import beryl/channel
 import collab_document/auth
 import collab_document/document_store
@@ -8,27 +13,33 @@ import gleam/json
 import gleam/result
 import gleam/string
 
+/// Maximum byte size of a `sync_state` payload's `state` field.
 const max_state_bytes = 65_536
 
 const log_prefix = "[collab_document.app]"
 
+/// Private state for one joined document.
 pub type Model {
   Model(document_key: String)
 }
 
+/// Dependencies the document channel needs.
 pub type Context {
   Context(store: document_store.Store, secret: BitArray)
 }
 
+/// Build a collision-resistant key for a tenant/document pair.
 pub fn build_document_key(tenant: String, document: String) -> String {
   json.array([tenant, document], json.string)
   |> json.to_string
 }
 
+/// Build the collaborative-document channel.
 pub fn handler(application_context: Context) -> channel.Handler {
   handler_with_log_prefix(application_context, log_prefix)
 }
 
+/// Build the same channel with a host-specific label for store timeouts.
 pub fn handler_with_log_prefix(
   application_context: Context,
   prefix: String,
@@ -59,6 +70,10 @@ pub fn handler_with_log_prefix(
   })
 }
 
+/// Validate one document join and return its initial state and reply.
+///
+/// The handler claims the whole `document:` prefix so malformed document
+/// topics receive the same `invalid_topic` reason as any other unowned topic.
 pub fn authorize_join(
   context: Context,
   parameters: List(String),

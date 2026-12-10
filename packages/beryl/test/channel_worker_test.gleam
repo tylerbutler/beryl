@@ -1,3 +1,11 @@
+//// One process per accepted topic (#337).
+////
+//// Every joined channel runs in its own worker under a per-socket
+//// supervisor, so the isolation boundaries match Phoenix's: a slow or
+//// crashing callback affects one topic, a leave still delivers the replies
+//// computed before it, and a socket's workers die with the socket. These
+//// tests pin that topology through beryl's public transport SPI.
+
 import beryl
 import beryl/app_supervisor
 import beryl/channel
@@ -96,11 +104,16 @@ fn worker_report_pending(
 @external(erlang, "beryl_test_process_ffi", "with_suspended")
 fn with_suspended(pid: process.Pid, action: fn() -> Nil) -> Nil
 
+/// What a test channel reports as it runs.
 type Report {
+  /// The process a callback ran in.
   Ran(topic: String, callback: String, pid: process.Pid)
+  /// `on_terminate` ran with this reason.
   Terminated(topic: String, reason: String)
 }
 
+/// A channel whose `on_message` sleeps for `slow_ms` before replying, and
+/// whose `on_terminate` sleeps for `terminate_ms`.
 fn sleepy(
   pattern: String,
   reports: process.Subject(Report),

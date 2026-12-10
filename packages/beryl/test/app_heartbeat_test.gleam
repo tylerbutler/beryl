@@ -1,3 +1,9 @@
+//// Heartbeat eviction for app-side dispatch: a socket that stops sending
+//// heartbeats is evicted after the configured timeout — every joined topic
+//// receives `Closed(HeartbeatTimeout)`, a terminal frame is sent, and the
+//// transport connection is force-closed via its registered closer. Sockets
+//// that keep heartbeating survive while stale peers are evicted.
+
 import app_test_helper
 import beryl
 import beryl/channel

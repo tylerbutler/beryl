@@ -35,6 +35,7 @@ pub type TextRejection {
   TextRejection(label: String, frame: String, kind: RejectionKind)
 }
 
+/// Build text inputs before measurements, including payload depth boundaries.
 pub fn text() -> Result(List(TextFixture), Failure) {
   let sized =
     list.map([128, 4096, 65_536], fn(size) {
@@ -80,6 +81,7 @@ pub fn text() -> Result(List(TextFixture), Failure) {
   })
 }
 
+/// Build client-push frames, not the different server-push layout.
 pub fn binary() -> List(BinaryFixture) {
   list.map([128, 4096, 65_536], fn(size) {
     let payload = bit_array.from_string(string.repeat("a", size))
@@ -98,6 +100,7 @@ pub fn binary() -> List(BinaryFixture) {
   })
 }
 
+/// Representative failures are separate from the successful input matrix.
 pub fn rejected_text() -> List(TextRejection) {
   [
     TextRejection("malformed_json", "[", JsonError),
@@ -119,6 +122,7 @@ pub fn rejected_text() -> List(TextRejection) {
   ]
 }
 
+/// Invalid metadata exercises binary validation without a payload workload.
 pub fn rejected_binary() -> List(#(String, BitArray)) {
   [
     #("truncated_metadata", <<0, 0, 0, 11, 4, "short":utf8>>),
@@ -127,6 +131,7 @@ pub fn rejected_binary() -> List(#(String, BitArray)) {
   ]
 }
 
+/// Check all fixtures and encoder results without running measurements.
 pub fn preflight(
   texts: List(TextFixture),
   binaries: List(BinaryFixture),

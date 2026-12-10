@@ -1,3 +1,5 @@
+//// JavaScript host boundary for the portable protocol and Roost.
+
 import beryl_protocol as protocol
 import gleam/dynamic.{type Dynamic}
 import gleam/json
@@ -7,10 +9,12 @@ import gleam/result
 import portable_channels/phoenix
 import roost/frame
 
+/// A state change and ordered host work.
 pub type Transition {
   Transition(state: protocol.State, actions: List(Action))
 }
 
+/// Work that the Durable Object executes in order.
 pub type Action {
   Authorize(
     operation: protocol.Operation(protocol.JoinKind),
@@ -30,6 +34,7 @@ pub type Action {
   Schedule(deadline: Option(Int))
 }
 
+/// A failure at the host's protocol or framing boundary.
 pub type HostError {
   Protocol(protocol.Error)
   Decode(frame.DecodeError)
@@ -40,6 +45,7 @@ pub type HostError {
 @external(javascript, "./portable_channels_ffi.mjs", "parse")
 fn parse_payload(value: String) -> Result(json.Json, Nil)
 
+/// Create one connection with host-issued identity and protocol limits.
 pub fn new_connection(
   epoch: String,
   heartbeat_timeout_ms: Int,
@@ -60,6 +66,7 @@ pub fn new_connection(
   |> result.map_error(Protocol)
 }
 
+/// Decode and dispatch a Phoenix text frame through Roost.
 pub fn receive_text(
   state: protocol.State,
   data: String,
@@ -68,6 +75,7 @@ pub fn receive_text(
   receive(state, frame.TextData(data), now)
 }
 
+/// Decode and dispatch a Phoenix binary frame through Roost.
 pub fn receive_binary(
   state: protocol.State,
   data: BitArray,
@@ -105,6 +113,7 @@ fn receive(
   advance(state, protocol.Receive(decoded), now)
 }
 
+/// Accept authorization and admit the topic before sending its join reply.
 pub fn join_accepted(
   state: protocol.State,
   operation: protocol.Operation(protocol.JoinKind),
@@ -121,6 +130,7 @@ pub fn join_accepted(
   )
 }
 
+/// Reject authorization without retaining credentials.
 pub fn join_rejected(
   state: protocol.State,
   operation: protocol.Operation(protocol.JoinKind),
@@ -136,6 +146,7 @@ pub fn join_rejected(
   )
 }
 
+/// Consume an application's reply operation when the client supplied a ref.
 pub fn reply(
   state: protocol.State,
   operation: Option(protocol.Operation(protocol.ReplyKind)),
@@ -158,6 +169,7 @@ pub fn reply(
   }
 }
 
+/// Push only to an established channel instance.
 pub fn push(
   state: protocol.State,
   topic: String,
@@ -176,6 +188,7 @@ pub fn push(
   }
 }
 
+/// Complete host cleanup before terminal frames or replacement authorization.
 pub fn cleaned_up(
   state: protocol.State,
   operation: protocol.Operation(protocol.CleanupKind),
@@ -184,6 +197,7 @@ pub fn cleaned_up(
   advance(state, protocol.CleanupFinished(operation), now)
 }
 
+/// Check the current deadline, including after a delayed alarm.
 pub fn expire(
   state: protocol.State,
   now: Int,
@@ -191,6 +205,7 @@ pub fn expire(
   advance(state, protocol.CheckDeadline, now)
 }
 
+/// Run connection cleanup when the transport closes.
 pub fn disconnect(
   state: protocol.State,
   now: Int,
@@ -198,11 +213,13 @@ pub fn disconnect(
   advance(state, protocol.Disconnect(protocol.Normal), now)
 }
 
+/// Export validated protocol state without host objects or credentials.
 pub fn snapshot(state: protocol.State, now: Int) -> Result(String, HostError) {
   protocol.export(state, now)
   |> result.map_error(Protocol)
 }
 
+/// Restore state and turn unrecoverable work into ordered recovery actions.
 pub fn restore(
   snapshot: String,
   now: Int,
@@ -215,6 +232,7 @@ pub fn restore(
   convert(restored.0, restored.1, [], now)
 }
 
+/// Return the wall-clock alarm time, or -1 when no deadline remains.
 pub fn next_deadline(state: protocol.State) -> Int {
   protocol.next_deadline(state)
   |> option.unwrap(-1)

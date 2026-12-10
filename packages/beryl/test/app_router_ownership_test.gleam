@@ -1,3 +1,6 @@
+//// Exact-router ownership through the transport SPI. Gates are created by
+//// the callback, and only their unique subject can release the callback.
+
 import app_test_helper
 import beryl
 import beryl/channel
@@ -224,6 +227,7 @@ fn replacement(sockets: beryl.Sockets, old: process.Pid) -> process.Pid {
   app_test_helper.runtime_pid(sockets)
 }
 
+/// Regression: the gate stays closed until fixture cleanup, after assertions.
 pub fn blocked_update_router_death_test() -> Nil {
   use <- unitest.tag("serial")
   use fixture <- with_fixture(False)
@@ -279,6 +283,7 @@ fn find_guardian(router: process.Pid, socket: process.Pid) -> process.Pid {
   pid
 }
 
+/// A delayed guardian owns a PID, never a socket ID or replacement router.
 pub fn delayed_guardian_preserves_same_id_replacement_test() -> Nil {
   use <- unitest.tag("serial")
   use fixture <- with_fixture(False)
@@ -327,6 +332,7 @@ fn await_baseline(router: process.Pid, baseline: #(Int, Int)) -> Nil {
   monitor_baseline(router) |> should.equal(baseline)
 }
 
+/// Socket-first exits must release the guardian's remaining router monitor.
 pub fn disconnect_and_callback_failure_release_guardians_test() -> Nil {
   use <- unitest.tag("serial")
   use fixture <- with_fixture(False)
@@ -362,6 +368,7 @@ fn admit(fixture: Fixture, owner: process.Pid) -> Result(Nil, Nil) {
   )
 }
 
+/// The guardian exists while init is blocked, before registration completes.
 pub fn blocked_init_router_death_releases_guardian_test() -> Nil {
   use <- unitest.tag("serial")
   use fixture <- with_fixture(True)
@@ -391,6 +398,8 @@ pub fn blocked_init_router_death_releases_guardian_test() -> Nil {
   test_helper.wait_until(fn() { active_child_count(factory) == 0 }, 2000, 5)
 }
 
+/// Admission cancellation is cooperative once init returns, with no watcher
+/// left behind and no extra monitor on the still-live router.
 pub fn cancelled_blocked_init_releases_guardian_test() -> Nil {
   use <- unitest.tag("serial")
   use fixture <- with_fixture(True)
@@ -443,6 +452,8 @@ fn await_presence_refs(
   presence_refs(handle) |> should.equal(references)
 }
 
+/// RouterDown gets a cooperative turn and invokes the runtime-owned sweep,
+/// rather than relying solely on presence's independent owner-death cleanup.
 pub fn cooperative_router_death_sweeps_presence_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(handle) = presence.start(presence.default_config("cooperative"))
@@ -478,6 +489,8 @@ pub fn cooperative_router_death_sweeps_presence_test() -> Nil {
   await_presence_refs(handle, [public_ref])
 }
 
+/// Old runtime-owned refs disappear independently of the blocked callback;
+/// neither a public ref nor a new owner's same-ID/key ref is swept.
 pub fn delayed_guardian_preserves_replacement_presence_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(handle) = presence.start(presence.default_config("ownership"))
@@ -567,6 +580,8 @@ pub fn delayed_guardian_preserves_replacement_presence_test() -> Nil {
   )
 }
 
+/// Reuse the README channel fixture to exercise the existing linked worker
+/// topology. Suspending the socket makes cooperative RouterDown impossible.
 pub fn router_death_reclaims_linked_topic_factory_and_worker_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(#(sockets, spec)) =

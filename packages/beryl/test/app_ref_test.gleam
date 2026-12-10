@@ -1,3 +1,10 @@
+//// `ReplyReference` validity and single-use semantics for app-side dispatch. A
+//// reply reference is single-use (a second reply against it is dropped) and stops
+//// being valid once its topic closes — a stored reference replied to after the
+//// topic left, or after a leave+rejoin, is dropped rather than sent as a
+//// stale/duplicate reply. A reference stored while its topic stays open can still
+//// be answered from a later turn (deferred reply).
+
 import app_test_helper
 import beryl
 import beryl/socket.{
@@ -24,6 +31,12 @@ type Model {
   Model(stashed: Option(ReplyReference), previous: Option(ReplyReference))
 }
 
+/// - "double": reply to the same reference twice in one effects list (single-use).
+/// - "stash": store the reference without replying (deferred reply).
+/// - `Info(DiscardStashed)`: discard the stored ref without a wire reply.
+/// - `Info(DiscardPrevious)`: attempt to discard the previous reference.
+/// - `Info(ReplyStashed)`: reply with the stored reference later.
+/// - `Info(ReplyPrevious)`: attempt both reply effects with the previous reference.
 fn start_system(
   senders: process.Subject(socket.Sender(AppMessage)),
 ) -> beryl.Sockets {

@@ -155,6 +155,9 @@ fn reply_error(
   }
 }
 
+/// Define `beryl/channel` handlers for the same topics, events, and replies
+/// as `update`. Thus, a run against either API compares only the process
+/// topology. `message_effects` defines the behavior of each event.
 pub fn handlers(
   presence: session_presence.Tracker,
   callback_elapsed_us: Int,
@@ -173,6 +176,7 @@ pub fn handlers(
   ]
 }
 
+/// Lower the raw target's effect list onto channel actions.
 fn actions(
   presence: session_presence.Tracker,
   topic: String,

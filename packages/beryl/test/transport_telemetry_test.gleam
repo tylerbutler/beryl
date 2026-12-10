@@ -1,3 +1,7 @@
+//// Downstream-style transport coverage: only public beryl APIs are imported.
+//// Transport events are synchronous in this owner; runtime events are excluded
+//// by both the event names and the emitting-process filter in the capture.
+
 import app_test_helper
 import beryl
 import beryl/socket

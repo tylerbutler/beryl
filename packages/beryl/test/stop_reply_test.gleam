@@ -1,3 +1,5 @@
+//// Regression tests for the private, caller-owned stop reply scope.
+
 import beryl/app_supervisor
 import beryl/internal
 import beryl/overload
@@ -35,6 +37,7 @@ fn with_mailbox_baseline(action: fn() -> Nil) -> Nil {
   test_helper.mailbox_length(caller) |> should.equal(messages)
 }
 
+/// A selector can consume an alias-owned reply while the scope is active.
 pub fn scoped_reply_can_be_consumed_test() -> Nil {
   use <- with_mailbox_baseline
   let outcome =
@@ -48,6 +51,7 @@ pub fn scoped_reply_can_be_consumed_test() -> Nil {
   outcome |> should.equal(Ok(Completed))
 }
 
+/// An unconsumed completion already in the mailbox is flushed on scope exit.
 pub fn queued_reply_is_flushed_on_scope_exit_test() -> Nil {
   use <- with_mailbox_baseline
   let messages = test_helper.mailbox_length(process.self())
@@ -63,6 +67,7 @@ pub fn queued_reply_is_flushed_on_scope_exit_test() -> Nil {
   |> should.equal(Error(Nil))
 }
 
+/// Retaining a subject does not keep its reply alias active after scope exit.
 pub fn sends_after_scope_exit_are_dropped_test() -> Nil {
   use <- with_mailbox_baseline
   let reply = with_reply_subject(fn(reply) { reply })
@@ -73,6 +78,7 @@ pub fn sends_after_scope_exit_are_dropped_test() -> Nil {
   |> should.equal(Error(Nil))
 }
 
+/// Exceptions propagate through rescue only after flushing and deactivation.
 pub fn callback_exception_deactivates_and_flushes_test() -> Nil {
   use <- with_mailbox_baseline
   let escaped = process.new_subject()
@@ -99,6 +105,7 @@ pub fn callback_exception_deactivates_and_flushes_test() -> Nil {
   process.selector_receive(selector, 0) |> should.equal(Error(Nil))
 }
 
+/// An exception before any reply must also deactivate the still-active alias.
 pub fn callback_exception_before_reply_deactivates_test() -> Nil {
   use <- with_mailbox_baseline
   let escaped = process.new_subject()
@@ -123,6 +130,7 @@ pub fn callback_exception_before_reply_deactivates_test() -> Nil {
   |> should.equal(Error(Nil))
 }
 
+/// A taken stop request can still finish after its acceptance caller times out.
 pub fn acceptance_timeout_drops_both_late_stop_replies_test() -> Nil {
   use <- unitest.tag("serial")
   use <- test_helper.with_isolated_caller(5000)

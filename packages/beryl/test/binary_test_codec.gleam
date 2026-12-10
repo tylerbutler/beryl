@@ -1,3 +1,14 @@
+//// Shared pipe-delimited binary test codec used by the binary-codec suites
+//// (`binary_codec_test`, `app_binary_codec_test`). Frames:
+////
+////   J|join_ref|ref|topic|payload_json   join
+////   L|ref|topic                         leave
+////   H|ref                               heartbeat
+////   E|ref|topic|event|payload_json      event
+////
+//// Replies encode as `R|ref|topic|status|response_json`, pushes as
+//// `P|topic|event|payload_json`.
+
 import beryl/wire/codec
 import gleam/bit_array
 import gleam/dynamic.{type Dynamic}

@@ -1,3 +1,7 @@
+//// Compiles the module-doc examples from `beryl/channel` and
+//// `beryl/channel` so the documented examples cannot drift from
+//// the real API.
+
 import beryl
 import beryl/channel
 import beryl/wire
@@ -48,6 +52,8 @@ pub fn documented_example_compiles_and_joins_test() -> Nil {
   Nil
 }
 
+/// The `beryl/channel` module-doc entry-point example, compiled and run
+/// so the documented example cannot drift from the real API either.
 pub fn documented_child_spec_example_compiles_and_starts_test() -> Nil {
   let handlers = [room()]
 

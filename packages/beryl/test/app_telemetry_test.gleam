@@ -25,6 +25,8 @@ import gleeunit/should
 import test_helper
 import unitest
 
+/// Opaque handle to the attached :telemetry capture handler, produced and
+/// consumed only by the test FFI — never inspected from Gleam.
 type TelemetryHandle
 
 @external(erlang, "beryl_runtime_telemetry_test_ffi", "attach")
@@ -1059,11 +1061,13 @@ fn normal_close_race(checkpoint: fn(RaceStage, process.Pid) -> Nil) -> Nil {
   checkpoint(Verified, router)
 }
 
+/// Exercise the close-notification/DOWN race with exception-safe ownership.
 pub fn normal_close_notification_and_down_race_emit_once_test() -> Nil {
   use <- unitest.tag("serial")
   normal_close_race(fn(_, _) { Nil })
 }
 
+/// Catch assertions in the runner itself, as unitest's serial lane does.
 pub fn normal_close_race_assertions_restore_cleanup_baselines_test() -> Nil {
   use <- unitest.tag("serial")
   let unrelated = process.new_subject()
@@ -1104,11 +1108,13 @@ pub fn forced_stop_drain_accounts_for_stuck_socket_once_test() -> Nil {
   assert_terminal_fallback(telemetry_config(), False, True)
 }
 
+/// Model an accepted terminal report before SocketClosed, then kill the actor.
 pub fn accepted_terminal_report_then_down_does_not_emit_again_test() -> Nil {
   use <- unitest.tag("serial")
   assert_terminal_fallback(telemetry_config(), True, False)
 }
 
+/// Model the same cleared pending report before a real forced-drain deadline.
 pub fn accepted_terminal_report_then_stop_timeout_does_not_emit_again_test() -> Nil {
   use <- unitest.tag("serial")
   assert_terminal_fallback(telemetry_config(), True, True)

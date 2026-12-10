@@ -71,6 +71,10 @@ pub fn snapshot_tracks_socket_lifecycle_test() -> Nil {
   Nil
 }
 
+/// A socket actor that dies without reporting `SocketClosed` (killed, or
+/// crashed outside a rescue boundary) must be swept by the router's
+/// monitor: neither its connection count nor its topic-index entries may
+/// leak.
 pub fn a_killed_socket_actor_is_swept_from_the_router_test() -> Nil {
   let pids = process.new_subject()
   let closed = process.new_subject()
@@ -152,6 +156,11 @@ pub fn snapshot_returns_unavailable_after_stop_test() -> Nil {
   |> should.equal(Error(snapshot.RuntimeUnavailable))
 }
 
+/// The positive pin of #334's topology: an app callback blocks only its
+/// own socket's actor, so the router answers snapshot requests while a
+/// callback is mid-flight. (A flooded router can still return
+/// `RequestTimedOut`; `snapshot_returns_unavailable_after_stop_test`
+/// covers the unavailable path.)
 pub fn snapshot_succeeds_while_a_socket_callback_is_busy_test() -> Nil {
   let entered = process.new_subject()
   let assert Ok(sockets) =
