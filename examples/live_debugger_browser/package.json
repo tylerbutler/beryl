@@ -1,0 +1,11 @@
+{
+  "name": "live_debugger_browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "dependencies": {
+    "phoenix": "1.8.16"
+  }
+}
