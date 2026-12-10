@@ -1,6 +1,6 @@
 ---
 title: "beryl/transport/origin"
-description: "Origin and handshake-version checks for WebSocket upgrades."
+description: "Origin policies and protocol-version checks for WebSocket upgrade requests."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,12 +14,7 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Origin and handshake-version checks for WebSocket upgrades.
-
- Pure string-level checks shared by beryl's WebSocket transports. They
- operate on header and query values, not on server-specific request
- types; `beryl/transport/server` applies them to `gleam/http` requests as
- part of the shared upgrade pipeline.
+Origin policies and protocol-version checks for WebSocket upgrade requests.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -51,21 +46,8 @@ pub type OriginPolicy {
 }
 ```
 
-Policy for validating the browser `Origin` header before a WebSocket
- upgrade completes.
-
- The `Origin` check is the primary defense against Cross-Site WebSocket
- Hijacking (CSWSH): a browser attaches ambient cookies/session credentials
- to a WebSocket handshake regardless of which site initiated it, so a socket
- that authenticates from those credentials must reject upgrades that
- originate from other sites.
-
- Every policy allows a request with **no** `Origin` header, with one
- exception described below. Browsers always send `Origin` on WebSocket
- handshakes. An absent header therefore indicates a non-browser client,
- such as a native app, server, or CLI. The browser same-origin model does
- not apply to these clients. [`AllowList`](#originpolicy) is the exception.
- It requires a matching `Origin` and rejects an absent header.
+Policy controlling which HTTP `Origin` headers are admitted during a
+ WebSocket upgrade.
 
 #### Constructors
 
@@ -75,22 +57,10 @@ Policy for validating the browser `Origin` header before a WebSocket
 SameAuthority
 ```
 
-Allow an upgrade only when the request `Origin` authority (host plus any
- port, with the scheme stripped) matches the request `Host` authority.
- This is the default. It checks authority, not the full browser origin:
- `http` and `https` origins with the same authority are both admitted.
-
- Only HTTP(S) origins without userinfo, paths, queries, or fragments are
- accepted. Malformed or opaque origins (e.g. `null` from a sandboxed
- iframe) are rejected. Comparison is over the full `host:port`
- authority, so an explicit port must match on both sides. Default ports
- are not normalized: `example.com:443` does not match `example.com`.
-
- Behind a reverse proxy, this compares against the `Host` header that the
- app receives. Configure the proxy to forward the public `Host` unchanged, or use
- [`AllowList`](#originpolicy) with the public origins instead. Forwarded
- headers such as `X-Forwarded-Host` are not trusted, because clients can
- spoof them.
+Admits requests without an `Origin` header (non-browser clients) and
+ browser requests whose `http` or `https` origin authority (`host[:port]`)
+ matches the request's `Host` header case-insensitively. Fails closed when
+ `Origin` is present and `Host` is missing.
 
 ##### `AllowList`
 
@@ -98,10 +68,8 @@ Allow an upgrade only when the request `Origin` authority (host plus any
 AllowList(List(String))
 ```
 
-Allow an upgrade only when the request `Origin` header matches one of the
- listed values exactly (including scheme, host, and any port), such as
- `"https://app.example.com"`. Requests without an `Origin` header, or with
- a non-matching one, are rejected.
+Admits only requests with an `Origin` header matching an exact entry in
+ the list. Rejects requests with no `Origin` header.
 
 ##### `AllowAll`
 
@@ -109,9 +77,7 @@ Allow an upgrade only when the request `Origin` header matches one of the
 AllowAll
 ```
 
-Allow every upgrade regardless of `Origin`. This disables CSWSH
- protection. Use it only for sockets that do not rely on ambient
- browser credentials (or that authenticate every message independently).
+Admits every request regardless of `Origin` or `Host` headers.
 
 ## Functions
 
@@ -127,12 +93,11 @@ pub fn allowed(
 ) -> Bool
 ```
 
-Decide whether an upgrade is allowed under the configured origin policy.
+Evaluates whether an upgrade request with `origin` and `host` headers is
+ admitted under `policy`.
 
- `origin` and `host` are the request's `Origin` and `Host` header values.
- Use `None` when a header is absent. `SameAuthority` and `AllowAll` admit a
- request without an `Origin` header because non-browser clients omit it.
- `AllowList` rejects the request because it requires an explicit match.
+ Under `SameAuthority`, rejects origins with non-`http`/`https` schemes,
+ empty authorities, or authorities containing `@`, `/`, `?`, or `#`.
 
 <div class="api-entry-anchor" id="api-function-version_supported" aria-hidden="true"></div>
 
@@ -142,9 +107,5 @@ Decide whether an upgrade is allowed under the configured origin policy.
 pub fn version_supported(version: option.Option(String)) -> Bool
 ```
 
-Check a client's requested wire protocol version (the `?vsn=` query
- parameter sent by Phoenix clients) before upgrading.
-
- Accept a missing `vsn` or a value beginning with `2.`. Custom-codec clients
- must omit `vsn` unless they use that version form. Other values, such as
- the V1 object framing's `vsn=1.0.0`, are rejected with `403 Forbidden`.
+Returns `True` when the Phoenix wire protocol `vsn` query parameter is
+ omitted (`None`) or starts with `"2."`.

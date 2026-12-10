@@ -1,6 +1,6 @@
 ---
 title: "beryl_protocol"
-description: "A deterministic channel protocol. Hosts supply time, decoded messages and application decisions, then execute returned actions in list order."
+description: "Pure, dual-target sans-IO channel protocol state machine for beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,16 +14,32 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-A deterministic channel protocol. Hosts supply time, decoded messages and
- application decisions, then execute returned actions in list order.
+Pure, dual-target sans-IO channel protocol state machine for beryl.
 
- Admission and cleanup are barriers: feed their completion back before
- later external input. `DrainBeforeCleanup` lets committed worker results
- reply and push until the host reports cleanup complete. Raw callbacks use
- `InvalidateImmediately` and finish unanswered joins with `CallbackFinished`.
+ `beryl_protocol` compiles on both Erlang and JavaScript and performs no
+ I/O, scheduling, or application execution. A host decodes wire frames into
+ `Decoded` values, passes inputs and monotonic millisecond timestamps to
+ `step`, and executes the resulting `Action` list.
 
- Connection epochs are trusted host-issued unique strings, not socket IDs
- or client references. Never reuse an epoch for another connection.
+ ## Lifecycle and capabilities
+
+ Every join, admission check, replyable message, and channel cleanup creates
+ a typed, single-use `Operation(kind)` bound to a specific `Connection`
+ epoch and `Channel` generation. Stale or cross-connection operations are
+ ignored when fed back into `step`.
+
+ ## Clocks and snapshots
+
+ All limits, counters, and timestamps stay within the IEEE-754 safe integer
+ range (`9_007_199_254_740_991`) so Erlang and JavaScript hosts behave
+ identically. Negative monotonic clock origins are valid. Only `Heartbeat`
+ frames refresh the heartbeat deadline; normal channel messages do not.
+
+ Hosts that hibernate or migrate connections can serialize state with
+ `export` and reconstruct it with `restore`. Snapshots are versioned JSON
+ payloads capped at 1 MiB (`1_048_576` bytes). On restore, channels that
+ were not established or that had pending replies close with
+ `Fault("work_lost")` while monotonic identity counters are preserved.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -138,7 +154,7 @@ pub type Action {
 }
 ```
 
-Execute in order. Never bypass an admission or cleanup barrier on failure.
+Side effects produced by `step` and `restore` for the host to execute in order.
 
 #### Constructors
 
@@ -153,7 +169,7 @@ DeliverJoin(
 )
 ```
 
-Ask the host application to authorize a new channel instance.
+Requests application authorization for a new channel join.
 
 ##### `AdmitJoin`
 
@@ -165,7 +181,8 @@ AdmitJoin(
 )
 ```
 
-Ask the host to admit subscriptions before confirming the join.
+Requests host-side admission (such as subscription registration) after
+ `AcceptJoin`.
 
 ##### `Joined`
 
@@ -176,7 +193,7 @@ Joined(
 )
 ```
 
-Notify the host that authorization and subscription admission succeeded.
+Announces that `channel` is now established on `topic`.
 
 ##### `DeliverMessage`
 
@@ -190,7 +207,8 @@ DeliverMessage(
 )
 ```
 
-Deliver an application event to the host.
+Delivers an inbound application event to `channel`, with an optional reply
+ capability when the frame included a client reference.
 
 ##### `CloseChannel`
 
@@ -203,7 +221,7 @@ CloseChannel(
 )
 ```
 
-Ask the host to drain and clean up a closing channel instance.
+Requests host cleanup for `channel` before emitting its `TerminalMessage`.
 
 ##### `Send`
 
@@ -211,7 +229,7 @@ Ask the host to drain and clean up a closing channel instance.
 Send(Outbound)
 ```
 
-Encode and send one logical outbound message through the active codec.
+Encodes and transmits an `Outbound` protocol frame to the client.
 
 ##### `CloseConnection`
 
@@ -219,7 +237,7 @@ Encode and send one logical outbound message through the active codec.
 CloseConnection(reason: CloseReason)
 ```
 
-Close the transport after the connection's cleanup barriers finish.
+Instructs the host to terminate the underlying transport connection.
 
 ##### `Deadline`
 
@@ -227,7 +245,10 @@ Close the transport after the connection's cleanup barriers finish.
 Deadline(deadline_milliseconds: option.Option(Int))
 ```
 
-Set or cancel the host's heartbeat timer.
+Updates the host's next heartbeat timer to `deadline_milliseconds`, or
+ cancels the timer when `None`.
+
+ Appended as the final action of every non-closed `step` result.
 
 <div class="api-entry-anchor" id="api-type-admissionkind" aria-hidden="true"></div>
 
@@ -239,17 +260,7 @@ pub type AdmissionKind {
 }
 ```
 
-Kind of capability delivered for subscription admission.
-
-#### Constructors
-
-##### `AdmissionKind`
-
-```gleam
-AdmissionKind
-```
-
-Marks a host subscription-admission capability.
+Phantom kind tag for a pending host admission operation after join acceptance.
 
 <div class="api-entry-anchor" id="api-type-channel" aria-hidden="true"></div>
 
@@ -259,7 +270,10 @@ Marks a host subscription-admission capability.
 pub type Channel
 ```
 
-One topic instance, independent of all wire references.
+Unique identity of one channel membership instance on a `Connection`.
+
+ Rejoining the same topic allocates a new generation so late operations from
+ a previous membership cannot affect the replacement channel.
 
 <div class="api-entry-anchor" id="api-type-cleanupkind" aria-hidden="true"></div>
 
@@ -271,17 +285,7 @@ pub type CleanupKind {
 }
 ```
 
-Kind of capability delivered for channel drain and cleanup.
-
-#### Constructors
-
-##### `CleanupKind`
-
-```gleam
-CleanupKind
-```
-
-Marks a channel drain/cleanup capability.
+Phantom kind tag for a pending channel close and cleanup operation.
 
 <div class="api-entry-anchor" id="api-type-closemode" aria-hidden="true"></div>
 
@@ -294,7 +298,7 @@ pub type CloseMode {
 }
 ```
 
-When the host invalidates a closing channel's pending replies and pushes.
+Controls how pending replies and server pushes behave while a channel closes.
 
 #### Constructors
 
@@ -304,7 +308,8 @@ When the host invalidates a closing channel's pending replies and pushes.
 InvalidateImmediately
 ```
 
-Invalidate pending replies and pushes when channel close begins.
+Drops pending replies and blocks `Push` actions immediately when close
+ starts.
 
 ##### `DrainBeforeCleanup`
 
@@ -312,7 +317,8 @@ Invalidate pending replies and pushes when channel close begins.
 DrainBeforeCleanup
 ```
 
-Permit committed replies and pushes until drain or cleanup completes.
+Allows in-flight replies and `Push` actions to complete until
+ `DrainFinished` or `CleanupFinished` is supplied.
 
 <div class="api-entry-anchor" id="api-type-closereason" aria-hidden="true"></div>
 
@@ -327,7 +333,7 @@ pub type CloseReason {
 }
 ```
 
-Logical channel/connection closure reason.
+Reason a channel or connection closed.
 
 #### Constructors
 
@@ -337,7 +343,7 @@ Logical channel/connection closure reason.
 Normal
 ```
 
-A normal channel leave, replacement, or host-requested close.
+Expected client leave, duplicate-join replacement, or clean close.
 
 ##### `Shutdown`
 
@@ -345,7 +351,7 @@ A normal channel leave, replacement, or host-requested close.
 Shutdown
 ```
 
-The host is shutting down.
+Server-initiated graceful shutdown.
 
 ##### `HeartbeatTimeout`
 
@@ -353,7 +359,7 @@ The host is shutting down.
 HeartbeatTimeout
 ```
 
-The connection missed its heartbeat deadline.
+Connection exceeded its heartbeat deadline without receiving a heartbeat.
 
 ##### `Fault`
 
@@ -361,7 +367,7 @@ The connection missed its heartbeat deadline.
 Fault(String)
 ```
 
-A host or protocol failure, with a description supplied by its caller.
+Abnormal failure described by a reason code or message.
 
 <div class="api-entry-anchor" id="api-type-config" aria-hidden="true"></div>
 
@@ -371,7 +377,10 @@ A host or protocol failure, with a description supplied by its caller.
 pub type Config
 ```
 
-Validated resource limits. Payload byte admission remains the host's job.
+Protocol limits and dispatch rules for a connection.
+
+ Construct with `config` and adjust with `with_limits` or the individual
+ `with_*` builders.
 
 <div class="api-entry-anchor" id="api-type-configlimit" aria-hidden="true"></div>
 
@@ -387,7 +396,7 @@ pub type ConfigLimit {
 }
 ```
 
-A configurable protocol limit.
+Identifies which limit failed validation in `InvalidConfig`.
 
 #### Constructors
 
@@ -397,7 +406,7 @@ A configurable protocol limit.
 MaxTopicBytes
 ```
 
-Maximum UTF-8 bytes in an inbound topic.
+Maximum UTF-8 byte length of a topic name.
 
 ##### `MaxEventBytes`
 
@@ -405,7 +414,7 @@ Maximum UTF-8 bytes in an inbound topic.
 MaxEventBytes
 ```
 
-Maximum UTF-8 bytes in an inbound application event name.
+Maximum UTF-8 byte length of an event name.
 
 ##### `MaxChannels`
 
@@ -413,7 +422,7 @@ Maximum UTF-8 bytes in an inbound application event name.
 MaxChannels
 ```
 
-Maximum retained channel instances, including cleanup barriers.
+Maximum concurrent channel memberships per connection.
 
 ##### `MaxPending`
 
@@ -421,7 +430,7 @@ Maximum retained channel instances, including cleanup barriers.
 MaxPending
 ```
 
-Maximum pending join and application reply operations.
+Maximum combined pending joins and in-flight reply capabilities.
 
 ##### `HeartbeatTimeoutMilliseconds`
 
@@ -429,7 +438,7 @@ Maximum pending join and application reply operations.
 HeartbeatTimeoutMilliseconds
 ```
 
-Maximum time between heartbeats, in milliseconds.
+Heartbeat timeout interval in milliseconds.
 
 <div class="api-entry-anchor" id="api-type-connection" aria-hidden="true"></div>
 
@@ -439,7 +448,7 @@ Maximum time between heartbeats, in milliseconds.
 pub type Connection
 ```
 
-Trusted connection identity.
+Opaque identity of a single protocol connection, scoped by its epoch label.
 
 <div class="api-entry-anchor" id="api-type-decoded" aria-hidden="true"></div>
 
@@ -469,7 +478,7 @@ pub type Decoded {
 }
 ```
 
-Codec-normalized inbound frames. Framing and rate limiting stay in the host.
+Decoded inbound protocol frame supplied by the host via `Receive`.
 
 #### Constructors
 
@@ -484,7 +493,7 @@ Join(
 )
 ```
 
-A request to authorize and join a topic.
+Request to join `topic` with an arbitrary decoded `payload`.
 
 ##### `Message`
 
@@ -498,7 +507,7 @@ Message(
 )
 ```
 
-An application event for a joined topic.
+Application event delivered to an established channel on `topic`.
 
 ##### `Leave`
 
@@ -510,7 +519,7 @@ Leave(
 )
 ```
 
-A request to leave a topic.
+Request to leave `topic`.
 
 ##### `Heartbeat`
 
@@ -518,7 +527,7 @@ A request to leave a topic.
 Heartbeat(reference: option.Option(String))
 ```
 
-A connection heartbeat that refreshes the deadline and receives a reply.
+Connection keepalive frame that resets the heartbeat deadline.
 
 <div class="api-entry-anchor" id="api-type-error" aria-hidden="true"></div>
 
@@ -539,7 +548,8 @@ pub type Error {
 }
 ```
 
-A rejected transition commits no state or actions.
+Errors returned by configuration, state construction, stepping, and
+ snapshot operations.
 
 #### Constructors
 
@@ -552,7 +562,7 @@ InvalidConfig(
 )
 ```
 
-The named limit is outside its supported range.
+A configuration limit fell outside its valid safe-integer range.
 
 ##### `InvalidIdentity`
 
@@ -560,7 +570,7 @@ The named limit is outside its supported range.
 InvalidIdentity
 ```
 
-The connection epoch is empty or exceeds 256 UTF-8 bytes.
+The connection `epoch` was empty or exceeded 256 UTF-8 bytes.
 
 ##### `InvalidClock`
 
@@ -568,7 +578,9 @@ The connection epoch is empty or exceeds 256 UTF-8 bytes.
 InvalidClock
 ```
 
-A supplied time is outside the safe range or precedes a required checkpoint.
+A timestamp, elapsed duration, or computed deadline was invalid, moved
+ backward relative to the last heartbeat, or overflowed the safe-integer
+ range.
 
 ##### `CounterExhausted`
 
@@ -576,7 +588,8 @@ A supplied time is outside the safe range or precedes a required checkpoint.
 CounterExhausted
 ```
 
-Allocating another channel or operation would exhaust the identity counter.
+The monotonic channel or operation sequence counter reached the safe
+ integer ceiling.
 
 ##### `InvalidSnapshot`
 
@@ -584,7 +597,7 @@ Allocating another channel or operation would exhaust the identity counter.
 InvalidSnapshot
 ```
 
-The snapshot is malformed or violates protocol state invariants.
+The snapshot JSON was malformed or violated state invariants.
 
 ##### `UnsupportedVersion`
 
@@ -592,7 +605,7 @@ The snapshot is malformed or violates protocol state invariants.
 UnsupportedVersion(Int)
 ```
 
-The snapshot declares an unsupported version; carries that version number.
+The snapshot declared a schema version other than `1`.
 
 ##### `SnapshotTooLarge`
 
@@ -600,7 +613,7 @@ The snapshot declares an unsupported version; carries that version number.
 SnapshotTooLarge
 ```
 
-The encoded or supplied snapshot exceeds 1 MiB.
+The serialized or input snapshot exceeded 1 MiB (`1_048_576` bytes).
 
 <div class="api-entry-anchor" id="api-type-input" aria-hidden="true"></div>
 
@@ -648,7 +661,7 @@ pub type Input {
 }
 ```
 
-A transition input. Stale capabilities and completions are successful no-ops.
+Events and host callbacks fed into `step`.
 
 #### Constructors
 
@@ -658,7 +671,7 @@ A transition input. Stale capabilities and completions are successful no-ops.
 Receive(Decoded)
 ```
 
-Process one frame decoded by the host.
+Processes a decoded inbound client frame unless the connection is closing.
 
 ##### `AcceptJoin`
 
@@ -670,7 +683,7 @@ AcceptJoin(
 )
 ```
 
-Authorize a join and request host subscription admission.
+Authorizes a pending join and moves it to host admission with `close_mode`.
 
 ##### `RejectJoin`
 
@@ -681,7 +694,7 @@ RejectJoin(
 )
 ```
 
-Reject a pending join with an application response.
+Rejects a pending join and sends `StatusError` with `payload`.
 
 ##### `CallbackFinished`
 
@@ -689,7 +702,11 @@ Reject a pending join with an application response.
 CallbackFinished(operation: Operation(JoinKind))
 ```
 
-Reject a join left unanswered when the raw host callback returns.
+Signals that the host's join callback returned without accepting or
+ rejecting `operation`.
+
+ If `operation` is still authorizing, rejects it with
+ `{"reason":"join not acknowledged"}`. Ignored if already answered.
 
 ##### `AdmissionFinished`
 
@@ -700,7 +717,11 @@ AdmissionFinished(
 )
 ```
 
-Report completion of the host's subscription-admission barrier.
+Reports whether host admission succeeded for a previously accepted join.
+
+ On `True`, establishes the channel and emits `Joined` plus the `StatusOk`
+ join reply. On `False`, removes the membership and disconnects the
+ connection with `Fault("admission_rejected")` without sending a join reply.
 
 ##### `Reply`
 
@@ -712,7 +733,8 @@ Reply(
 )
 ```
 
-Consume a pending application reply capability and send its response.
+Sends a `ReplyMessage` for a pending message operation and releases its
+ wire reference for reuse.
 
 ##### `Discard`
 
@@ -720,7 +742,7 @@ Consume a pending application reply capability and send its response.
 Discard(operation: Operation(ReplyKind))
 ```
 
-Consume a pending reply capability without sending a response.
+Releases a pending reply capability without sending a reply frame.
 
 ##### `Push`
 
@@ -732,7 +754,7 @@ Push(
 )
 ```
 
-Send an unsolicited event to an instance that can still receive pushes.
+Requests an outbound `PushMessage` on `channel` when `can_push` is `True`.
 
 ##### `BeginClose`
 
@@ -743,7 +765,7 @@ BeginClose(
 )
 ```
 
-Begin teardown of one channel instance.
+Begins closing a single `channel` with `reason`.
 
 ##### `DrainFinished`
 
@@ -754,7 +776,9 @@ DrainFinished(
 )
 ```
 
-Finish committed work and retain its final close outcome for cleanup.
+Signals that draining finished during `DrainBeforeCleanup`, dropping any
+ remaining pending replies, blocking further pushes, and recording `reason`
+ as the terminal close reason.
 
 ##### `CleanupFinished`
 
@@ -762,7 +786,8 @@ Finish committed work and retain its final close outcome for cleanup.
 CleanupFinished(operation: Operation(CleanupKind))
 ```
 
-Release the cleanup barrier and emit the channel's terminal message.
+Completes channel cleanup, emits `TerminalMessage`, and starts any queued
+ duplicate-join replacement or finishes a pending connection close.
 
 ##### `CheckDeadline`
 
@@ -770,7 +795,8 @@ Release the cleanup barrier and emit the channel's terminal message.
 CheckDeadline
 ```
 
-Check heartbeat expiry using the time supplied to `step`.
+Checks the heartbeat deadline against `now_milliseconds` and disconnects
+ with `HeartbeatTimeout` when the deadline has been reached.
 
 ##### `Disconnect`
 
@@ -778,7 +804,8 @@ Check heartbeat expiry using the time supplied to `step`.
 Disconnect(reason: CloseReason)
 ```
 
-Begin connection teardown and close it after its cleanup barriers finish.
+Begins disconnecting the connection and closing all memberships in sorted
+ topic order.
 
 <div class="api-entry-anchor" id="api-type-joinkind" aria-hidden="true"></div>
 
@@ -790,17 +817,7 @@ pub type JoinKind {
 }
 ```
 
-Kind of capability delivered for join authorization.
-
-#### Constructors
-
-##### `JoinKind`
-
-```gleam
-JoinKind
-```
-
-Marks a join-authorization capability.
+Phantom kind tag for a pending join authorization operation.
 
 <div class="api-entry-anchor" id="api-type-operation" aria-hidden="true"></div>
 
@@ -810,9 +827,10 @@ Marks a join-authorization capability.
 pub type Operation(a)
 ```
 
-Single-use capability. The kind limits which inputs and queries accept it.
- Return the exact handle delivered by the matching action; stale handles of
- the correct kind remain successful no-ops.
+Single-use capability token for a pending protocol operation of `kind`.
+
+ Bound to a specific `Channel` instance and monotonic sequence number. Return
+ the exact token from an `Action` in the matching `Input` variant.
 
 <div class="api-entry-anchor" id="api-type-outbound" aria-hidden="true"></div>
 
@@ -841,7 +859,7 @@ pub type Outbound {
 }
 ```
 
-Logical outbound messages, translated through the host's active codec.
+Outbound protocol messages emitted by `Send` actions for the host to encode.
 
 #### Constructors
 
@@ -857,7 +875,7 @@ ReplyMessage(
 )
 ```
 
-A correlated join, leave, application, or protocol reply.
+Reply to a join, leave, or client message reference.
 
 ##### `PushMessage`
 
@@ -869,7 +887,7 @@ PushMessage(
 )
 ```
 
-An unsolicited application event.
+Server-initiated event pushed to an active or draining channel.
 
 ##### `TerminalMessage`
 
@@ -881,7 +899,8 @@ TerminalMessage(
 )
 ```
 
-A channel close or error notification after host cleanup.
+Final close or error frame emitted once a channel finishes cleanup or is
+ lost during snapshot restore.
 
 ##### `HeartbeatReply`
 
@@ -889,7 +908,7 @@ A channel close or error notification after host cleanup.
 HeartbeatReply(reference: option.Option(String))
 ```
 
-A connection heartbeat acknowledgement.
+Reply to an inbound `Heartbeat` frame.
 
 <div class="api-entry-anchor" id="api-type-replykind" aria-hidden="true"></div>
 
@@ -901,17 +920,7 @@ pub type ReplyKind {
 }
 ```
 
-Kind of capability delivered for an application reply or discard.
-
-#### Constructors
-
-##### `ReplyKind`
-
-```gleam
-ReplyKind
-```
-
-Marks an application reply/discard capability.
+Phantom kind tag for a pending client message reply operation.
 
 <div class="api-entry-anchor" id="api-type-state" aria-hidden="true"></div>
 
@@ -921,7 +930,10 @@ Marks an application reply/discard capability.
 pub type State
 ```
 
-Per-connection protocol state. Contains no host resources or app models.
+Opaque state for one protocol connection.
+
+ Create with `new` or reconstruct from a snapshot with `restore`, then
+ advance with `step`.
 
 <div class="api-entry-anchor" id="api-type-status" aria-hidden="true"></div>
 
@@ -934,7 +946,7 @@ pub type Status {
 }
 ```
 
-Reply status before framing.
+Reply status sent to clients in `ReplyMessage` frames.
 
 #### Constructors
 
@@ -944,7 +956,7 @@ Reply status before framing.
 StatusOk
 ```
 
-A successful application or protocol reply.
+Operation succeeded (`"ok"` on the wire).
 
 ##### `StatusError`
 
@@ -952,7 +964,7 @@ A successful application or protocol reply.
 StatusError
 ```
 
-An application or protocol error reply.
+Operation failed (`"error"` on the wire).
 
 <div class="api-entry-anchor" id="api-type-validationerror" aria-hidden="true"></div>
 
@@ -965,7 +977,7 @@ pub type ValidationError {
 }
 ```
 
-Validation errors that beryl translates for its public API.
+Errors returned when validating a topic, topic pattern, or event name.
 
 #### Constructors
 
@@ -975,7 +987,7 @@ Validation errors that beryl translates for its public API.
 EmptyTopic
 ```
 
-The topic or topic pattern is empty.
+The topic or pattern string was empty.
 
 ##### `InvalidFormat`
 
@@ -983,7 +995,7 @@ The topic or topic pattern is empty.
 InvalidFormat(String)
 ```
 
-The topic, pattern, or event violates syntax rules; carries the reason.
+The identifier violated formatting or control-character rules.
 
 ## Functions
 
@@ -998,7 +1010,10 @@ pub fn can_join(
 ) -> Bool
 ```
 
-Whether a new join can fit, accounting for same-topic replacement.
+Returns `True` if `topic` can start a join without exceeding `max_channels`.
+
+ Replacing an existing membership on `topic` is permitted even when the
+ connection is already at `max_channels`.
 
 <div class="api-entry-anchor" id="api-function-can_push" aria-hidden="true"></div>
 
@@ -1011,7 +1026,11 @@ pub fn can_push(
 ) -> Bool
 ```
 
-Whether pushes/committed worker replies can still target this instance.
+Returns `True` if `Push` actions on `channel` are currently permitted.
+
+ Returns `True` while `channel` is established or while it is closing under
+ `DrainBeforeCleanup` before `DrainFinished`. Returns `False` during
+ authorization, admission, immediate-invalidation close, or after cleanup.
 
 <div class="api-entry-anchor" id="api-function-channel" aria-hidden="true"></div>
 
@@ -1024,7 +1043,11 @@ pub fn channel(
 ) -> Result(Channel, Nil)
 ```
 
-Current established channel, excluding channels whose close has begun.
+Returns the active `Channel` for `topic` only when its membership is in the
+ established phase.
+
+ Returns `Error(Nil)` if `topic` is authorizing, admitting, closing, or not
+ joined.
 
 <div class="api-entry-anchor" id="api-function-close_reason" aria-hidden="true"></div>
 
@@ -1034,7 +1057,8 @@ Current established channel, excluding channels whose close has begun.
 pub fn close_reason(State) -> option.Option(CloseReason)
 ```
 
-The connection's teardown reason, once teardown begins.
+Returns the connection's close reason once `Disconnect` or a fatal fault
+ begins closing it, or `None` while the connection is open.
 
 <div class="api-entry-anchor" id="api-function-config" aria-hidden="true"></div>
 
@@ -1044,8 +1068,15 @@ The connection's teardown reason, once teardown begins.
 pub fn config() -> Config
 ```
 
-Default limits: 256 topic bytes, 64 event bytes, 1000 channels, 1024
- pending application operations and a 60-second heartbeat timeout.
+Returns the default protocol configuration.
+
+ Defaults:
+ - `max_topic_bytes`: `256`
+ - `max_event_bytes`: `64`
+ - `max_channels`: `1000`
+ - `max_pending`: `1024`
+ - `heartbeat_timeout_milliseconds`: `60_000`
+ - `topicless_events`: `False`
 
 <div class="api-entry-anchor" id="api-function-connection" aria-hidden="true"></div>
 
@@ -1055,7 +1086,7 @@ Default limits: 256 topic bytes, 64 event bytes, 1000 channels, 1024
 pub fn connection(State) -> Connection
 ```
 
-The connection identity, for host-owned indexes.
+Returns the opaque `Connection` identity for `state`.
 
 <div class="api-entry-anchor" id="api-function-describe_error" aria-hidden="true"></div>
 
@@ -1065,7 +1096,7 @@ The connection identity, for host-owned indexes.
 pub fn describe_error(Error) -> String
 ```
 
-Describe a rejected transition without application data.
+Formats an `Error` as a human-readable diagnostic message.
 
 <div class="api-entry-anchor" id="api-function-event_allowed" aria-hidden="true"></div>
 
@@ -1078,7 +1109,8 @@ pub fn event_allowed(
 ) -> Bool
 ```
 
-Inbound event check for hosts that keep limits in their own configuration.
+Returns `True` if `event` passes `validate_event`, does not start with
+ `"phx_"`, and its UTF-8 byte length is at most `max_bytes`.
 
 <div class="api-entry-anchor" id="api-function-export" aria-hidden="true"></div>
 
@@ -1091,9 +1123,13 @@ pub fn export(
 ) -> Result(String, Error)
 ```
 
-Export size-limited version-1 JSON, without callbacks, application payloads or
- clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
- string in the host attachment envelope.
+Serializes `state` into a version `1` JSON snapshot at `now_milliseconds`.
+
+ Records remaining heartbeat time relative to `now_milliseconds` so `restore`
+ can rebase the deadline onto a new monotonic clock. Returns
+ `Error(InvalidClock)` if `now_milliseconds` is out of range or precedes the
+ last heartbeat, and `Error(SnapshotTooLarge)` if the JSON output exceeds
+ 1 MiB (`1_048_576` bytes).
 
 <div class="api-entry-anchor" id="api-function-instance_reference" aria-hidden="true"></div>
 
@@ -1106,7 +1142,9 @@ pub fn instance_reference(
 ) -> option.Option(String)
 ```
 
-Wire reference for an instance, including one awaiting host cleanup.
+Returns the wire `join_reference` for any current membership on `topic`
+ across all phases (authorizing, admitting, established, or closing), or
+ `None` if `topic` has no membership or no join reference.
 
 <div class="api-entry-anchor" id="api-function-join_wire_key" aria-hidden="true"></div>
 
@@ -1119,7 +1157,10 @@ pub fn join_wire_key(
 ) -> Result(#(String, option.Option(String), option.Option(String)), Nil)
 ```
 
-Wire metadata for a host's join-handle wrapper, never for capability lookup.
+Returns `#(topic, join_reference, message_reference)` for a pending join
+ `operation` while its membership is authorizing or admitting.
+
+ Returns `Error(Nil)` once the join completes, is rejected, or is superseded.
 
 <div class="api-entry-anchor" id="api-function-joined_reference" aria-hidden="true"></div>
 
@@ -1132,7 +1173,8 @@ pub fn joined_reference(
 ) -> option.Option(String)
 ```
 
-Current channel's wire join reference. Missing references are not identities.
+Returns the client's wire `join_reference` for `topic` when the channel is
+ established, or `None` otherwise.
 
 <div class="api-entry-anchor" id="api-function-new" aria-hidden="true"></div>
 
@@ -1146,7 +1188,13 @@ pub fn new(
 ) -> Result(State, Error)
 ```
 
-Start a connection. The host must issue a new unique epoch on reconnect.
+Creates a new protocol `State` for a connection identified by `epoch`.
+
+ `epoch` must be non-empty and at most 256 UTF-8 bytes; otherwise returns
+ `Error(InvalidIdentity)`. `now_milliseconds` sets the initial heartbeat
+ clock baseline and must leave room for the configured heartbeat deadline
+ within the safe-integer range; otherwise returns `Error(InvalidClock)`.
+ Negative monotonic clock origins are valid.
 
 <div class="api-entry-anchor" id="api-function-next_deadline" aria-hidden="true"></div>
 
@@ -1156,7 +1204,8 @@ Start a connection. The host must issue a new unique epoch on reconnect.
 pub fn next_deadline(State) -> option.Option(Int)
 ```
 
-The next required timer instant. Expiry is strictly after the timeout.
+Returns the monotonic millisecond timestamp when the connection expires due
+ to a missed heartbeat, or `None` once the connection is closing or closed.
 
 <div class="api-entry-anchor" id="api-function-pending_cleanup" aria-hidden="true"></div>
 
@@ -1169,7 +1218,8 @@ pub fn pending_cleanup(
 ) -> Result(Operation(CleanupKind), Nil)
 ```
 
-Retrieve the current generation-scoped cleanup barrier.
+Returns the pending cleanup `Operation(CleanupKind)` for `topic` while its
+ membership is closing, or `Error(Nil)` otherwise.
 
 <div class="api-entry-anchor" id="api-function-pending_count" aria-hidden="true"></div>
 
@@ -1179,7 +1229,8 @@ Retrieve the current generation-scoped cleanup barrier.
 pub fn pending_count(State) -> Int
 ```
 
-Number of retained join/reply operations; host byte limits are independent.
+Returns the total count of pending joins (authorizing or admitting) plus
+ in-flight reply capabilities currently tracked by `state`.
 
 <div class="api-entry-anchor" id="api-function-pending_join" aria-hidden="true"></div>
 
@@ -1192,7 +1243,8 @@ pub fn pending_join(
 ) -> Result(#(Channel, Operation(JoinKind)), Nil)
 ```
 
-Retrieve the outstanding authorization handle for a host callback.
+Returns the `(channel, operation)` pair for a topic currently awaiting join
+ authorization, or `Error(Nil)` if `topic` is not in the authorizing phase.
 
 <div class="api-entry-anchor" id="api-function-push_channel" aria-hidden="true"></div>
 
@@ -1205,7 +1257,10 @@ pub fn push_channel(
 ) -> Result(Channel, Nil)
 ```
 
-A push-capable instance, including a draining worker.
+Returns the `Channel` for `topic` if `can_push` is `True` for it.
+
+ Succeeds for established channels and for closing channels configured with
+ `DrainBeforeCleanup` until `DrainFinished` or `CleanupFinished` runs.
 
 <div class="api-entry-anchor" id="api-function-reply_pending" aria-hidden="true"></div>
 
@@ -1218,7 +1273,8 @@ pub fn reply_pending(
 ) -> Bool
 ```
 
-Whether a reply operation is still live.
+Returns `True` if `operation` still refers to an unanswered reply
+ capability in `state`.
 
 <div class="api-entry-anchor" id="api-function-reply_wire_key" aria-hidden="true"></div>
 
@@ -1231,8 +1287,9 @@ pub fn reply_wire_key(
 ) -> Result(#(String, option.Option(String), option.Option(String)), Nil)
 ```
 
-Wire metadata for a host's backwards-compatible public handle wrapper.
- These fields are not the operation's identity.
+Returns `#(topic, join_reference, Some(message_reference))` for an
+ unanswered reply `operation`, or `Error(Nil)` if already answered,
+ discarded, or invalidated by channel close.
 
 <div class="api-entry-anchor" id="api-function-reserved_topic" aria-hidden="true"></div>
 
@@ -1242,7 +1299,10 @@ Wire metadata for a host's backwards-compatible public handle wrapper.
 pub fn reserved_topic(String) -> Bool
 ```
 
-Whether the topic is reserved for beryl's host machinery.
+Returns `True` if `topic` uses the reserved `"beryl:"` prefix.
+
+ Inbound client joins to reserved topics are rejected with
+ `{"reason":"invalid_topic"}` before application dispatch.
 
 <div class="api-entry-anchor" id="api-function-resolve_topic" aria-hidden="true"></div>
 
@@ -1255,7 +1315,12 @@ pub fn resolve_topic(
 ) -> String
 ```
 
-Resolve an opt-in topicless event without guessing between channels.
+Resolves an empty `requested` topic to the sole established topic when
+ `topicless_events` is enabled in `Config`.
+
+ Returns `requested` unchanged when `requested` is non-empty, when
+ `topicless_events` is disabled, or when zero or more than one topic is
+ established.
 
 <div class="api-entry-anchor" id="api-function-restore" aria-hidden="true"></div>
 
@@ -1269,17 +1334,22 @@ pub fn restore(
 ) -> Result(#(State, List(Action)), Error)
 ```
 
-Restore using elapsed wall-clock milliseconds validated by the host. A
- backward or unavailable wall clock must close/reconnect, not resume.
+Reconstructs a `State` and recovery `Action` list from a JSON snapshot.
 
- Check the size bound before decoding. Read the version before its layout:
- unsupported versions return `UnsupportedVersion`, while a missing or invalid
- version or malformed version-1 layout returns `InvalidSnapshot`.
+ Subtracts `elapsed_milliseconds` from the snapshot's remaining heartbeat
+ time and rebases the deadline onto `now_milliseconds`. Checks the 1 MiB size
+ limit first (`SnapshotTooLarge`), then the clock (`InvalidClock`), then the
+ schema version (`UnsupportedVersion`), and then full state invariants
+ (`InvalidSnapshot`).
 
- Established channels without lost work retain their generation. Channels
- with unrecoverable authorization, replies or cleanup are invalidated and
- receive `phx_error`, requiring fresh authorization on rejoin. Counters never
- rewind. Rehydrate host authority before delivering another command.
+ Established channels without in-flight replies survive intact with their
+ original `Channel` identity and `CloseMode`. Channels that were authorizing,
+ admitting, closing, or waiting on replies are dropped in sorted topic order
+ with a `TerminalMessage` for `Fault("work_lost")`, while monotonic
+ channel and operation counters are preserved. If the snapshot was already
+ closed, replays `CloseConnection(reason)` and `Deadline(None)`. If the
+ snapshot was mid-close, disconnects with `Fault("restore_during_close")`.
+ Otherwise checks whether the rebased heartbeat deadline has already passed.
 
 <div class="api-entry-anchor" id="api-function-stale_join_reference" aria-hidden="true"></div>
 
@@ -1293,8 +1363,10 @@ pub fn stale_join_reference(
 ) -> Bool
 ```
 
-Preserve Phoenix's omitted-reference behavior: only two differing supplied
- references prove that a frame belongs to an old channel instance.
+Returns `True` when `sent` has a join reference that does not match the
+ current membership's `instance_reference` on `topic`.
+
+ An omitted (`None`) join reference is never considered stale.
 
 <div class="api-entry-anchor" id="api-function-step" aria-hidden="true"></div>
 
@@ -1308,7 +1380,17 @@ pub fn step(
 ) -> Result(#(State, List(Action)), Error)
 ```
 
-Apply one input without clock reads, IO, global state, or host callbacks.
+Advances the protocol state machine by one `input` at `now_milliseconds`.
+
+ Returns `Ok(#(next_state, actions))` on success. While the connection is
+ not closed, the returned action list always ends with
+ `Deadline(next_deadline(next_state))`. Once closed, `step` is a no-op and
+ returns `Ok(#(state, []))`.
+
+ Returns `Error(InvalidClock)` if `now_milliseconds` cannot form a safe
+ deadline or moves backward on a `Heartbeat` frame. Returns
+ `Error(CounterExhausted)` if the channel or operation counter reaches the
+ safe-integer ceiling.
 
 <div class="api-entry-anchor" id="api-function-topic_allowed" aria-hidden="true"></div>
 
@@ -1321,7 +1403,8 @@ pub fn topic_allowed(
 ) -> Bool
 ```
 
-Inbound topic check for hosts that keep limits in their own configuration.
+Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+ is at most `max_bytes`.
 
 <div class="api-entry-anchor" id="api-function-topics" aria-hidden="true"></div>
 
@@ -1331,7 +1414,7 @@ Inbound topic check for hosts that keep limits in their own configuration.
 pub fn topics(State) -> List(String)
 ```
 
-Sorted established topics, used for host delivery-index reconstruction.
+Returns the sorted list of topics with established memberships.
 
 <div class="api-entry-anchor" id="api-function-valid_event" aria-hidden="true"></div>
 
@@ -1344,7 +1427,9 @@ pub fn valid_event(
 ) -> Bool
 ```
 
-Apply inbound application-event limits, including reserved `phx_` names.
+Returns `True` if `event` passes `validate_event`, does not start with
+ `"phx_"`, and its UTF-8 byte length does not exceed `config`'s
+ `max_event_bytes`.
 
 <div class="api-entry-anchor" id="api-function-valid_topic" aria-hidden="true"></div>
 
@@ -1357,7 +1442,8 @@ pub fn valid_topic(
 ) -> Bool
 ```
 
-Apply inbound topic byte and syntax limits.
+Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+ does not exceed `config`'s `max_topic_bytes`.
 
 <div class="api-entry-anchor" id="api-function-validate_event" aria-hidden="true"></div>
 
@@ -1367,7 +1453,11 @@ Apply inbound topic byte and syntax limits.
 pub fn validate_event(String) -> Result(String, ValidationError)
 ```
 
-Validate event syntax without adding protocol-only restrictions.
+Validates a protocol event name.
+
+ Rejects empty strings and C0/DEL/C1 control characters (`U+0000`–`U+001F`
+ and `U+007F`–`U+009F`). Allows `"phx_*"` names; use `valid_event` or
+ `event_allowed` to reject reserved Phoenix events and enforce byte limits.
 
 <div class="api-entry-anchor" id="api-function-validate_pattern" aria-hidden="true"></div>
 
@@ -1377,7 +1467,11 @@ Validate event syntax without adding protocol-only restrictions.
 pub fn validate_pattern(String) -> Result(String, ValidationError)
 ```
 
-Validate pattern syntax without adding topic-only restrictions.
+Validates a topic pattern string such as `"room:*"` or `"*"`.
+
+ Rejects empty strings (`EmptyTopic`) and C0/DEL/C1 control characters
+ (`U+0000`–`U+001F` and `U+007F`–`U+009F`). Leading or trailing colons are
+ permitted in patterns.
 
 <div class="api-entry-anchor" id="api-function-validate_topic" aria-hidden="true"></div>
 
@@ -1387,7 +1481,12 @@ Validate pattern syntax without adding topic-only restrictions.
 pub fn validate_topic(String) -> Result(String, ValidationError)
 ```
 
-Validate the syntax shared with beryl's public topic helper.
+Validates a concrete channel topic name.
+
+ Rejects empty strings (`EmptyTopic`), leading or trailing `":"` characters,
+ and C0/DEL/C1 control characters (`U+0000`–`U+001F` and `U+007F`–`U+009F`).
+ Does not check byte length or reserved `"beryl:"` prefixes; use
+ `valid_topic` and `reserved_topic` for policy checks.
 
 <div class="api-entry-anchor" id="api-function-with_heartbeat_timeout" aria-hidden="true"></div>
 
@@ -1400,9 +1499,10 @@ pub fn with_heartbeat_timeout(
 ) -> Result(Config, Error)
 ```
 
-Set the heartbeat timeout without changing other settings.
+Sets the heartbeat timeout duration in milliseconds.
 
- Uses the ranges and errors documented by `with_limits`.
+ Accepts `1` through `9_007_199_254_740_990`. The connection expires when
+ `now_milliseconds` reaches `last_heartbeat_milliseconds + timeout + 1`.
 
 <div class="api-entry-anchor" id="api-function-with_limits" aria-hidden="true"></div>
 
@@ -1419,13 +1519,17 @@ pub fn with_limits(
 ) -> Result(Config, Error)
 ```
 
-Set finite limits. Pending operations include joins and deferred replies;
- the channel limit caps cleanup barriers separately.
+Validates and updates all numeric protocol limits at once.
 
- Topic and event byte limits must be 0..9_007_199_254_740_991. Channel and
- pending-operation limits must be 1..9_007_199_254_740_991. The heartbeat
- timeout must be 1..9_007_199_254_740_990 milliseconds. Invalid values return
- `InvalidConfig` with the rejected limit and value.
+ Valid ranges:
+ - `max_topic_bytes`: `0` through `9_007_199_254_740_991`
+ - `max_event_bytes`: `0` through `9_007_199_254_740_991`
+ - `max_channels`: `1` through `9_007_199_254_740_991`
+ - `max_pending`: `1` through `9_007_199_254_740_991`
+ - `heartbeat_timeout_milliseconds`: `1` through `9_007_199_254_740_990`
+
+ Returns `Error(InvalidConfig(limit, value))` for the first limit outside
+ its valid range.
 
 <div class="api-entry-anchor" id="api-function-with_max_channels" aria-hidden="true"></div>
 
@@ -1438,9 +1542,10 @@ pub fn with_max_channels(
 ) -> Result(Config, Error)
 ```
 
-Set the channel limit without changing other settings.
+Sets the maximum number of concurrent channel memberships per connection.
 
- Uses the ranges and errors documented by `with_limits`.
+ Accepts `1` through `9_007_199_254_740_991`. Preserves all other fields in
+ `config`.
 
 <div class="api-entry-anchor" id="api-function-with_max_event_bytes" aria-hidden="true"></div>
 
@@ -1453,9 +1558,10 @@ pub fn with_max_event_bytes(
 ) -> Result(Config, Error)
 ```
 
-Set the event byte limit without changing other settings.
+Sets the maximum UTF-8 byte length allowed for event names.
 
- Uses the ranges and errors documented by `with_limits`.
+ Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+ `config`.
 
 <div class="api-entry-anchor" id="api-function-with_max_pending" aria-hidden="true"></div>
 
@@ -1468,9 +1574,12 @@ pub fn with_max_pending(
 ) -> Result(Config, Error)
 ```
 
-Set the pending-operation limit without changing other settings.
+Sets the maximum combined number of pending joins and pending reply
+ operations per connection.
 
- Uses the ranges and errors documented by `with_limits`.
+ Accepts `1` through `9_007_199_254_740_991`. Exceeding this limit on an
+ incoming join or replyable message disconnects the connection with
+ `Fault("pending_capacity")`.
 
 <div class="api-entry-anchor" id="api-function-with_max_topic_bytes" aria-hidden="true"></div>
 
@@ -1483,9 +1592,10 @@ pub fn with_max_topic_bytes(
 ) -> Result(Config, Error)
 ```
 
-Set the topic byte limit without changing other settings.
+Sets the maximum UTF-8 byte length allowed for topic names.
 
- Uses the ranges and errors documented by `with_limits`.
+ Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+ `config`.
 
 <div class="api-entry-anchor" id="api-function-with_topicless_events" aria-hidden="true"></div>
 
@@ -1498,4 +1608,9 @@ pub fn with_topicless_events(
 ) -> Config
 ```
 
-Enable topicless application events only when exactly one channel is joined.
+Enables or disables resolving an empty `""` message topic to the sole
+ established channel on a connection.
+
+ When enabled and the connection has exactly one established channel,
+ `resolve_topic` maps `""` to that channel's topic. With zero or multiple
+ established channels, `""` stays unresolved.

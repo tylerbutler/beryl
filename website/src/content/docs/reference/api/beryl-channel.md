@@ -1,6 +1,6 @@
 ---
 title: "beryl/channel"
-description: "The channel composition surface: a channel is a topic pattern paired with a typed `join` callback and callbacks over private state."
+description: "Per-topic typed channel composition API built on top of `beryl`."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,90 +14,16 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-The channel composition surface: a channel is a topic pattern paired
- with a typed `join` callback and callbacks over private state.
+Per-topic typed channel composition API built on top of `beryl`.
 
- ## Example
+ Define one `Handler` per topic pattern with `handler`, compose them in
+ `supervised`, and handle each joined topic in its own isolated state
+ machine with independent `state` and `info` types.
 
- ```gleam
- import beryl/channel
- import gleam/json
-
- pub type Note {
-   Announce(String)
- }
-
- pub fn room() -> channel.Handler {
-   channel.handler("room:*", fn(context) {
-     channel.notify(context.self, Announce("later, on this topic"))
-
-     channel.accept(0)
-     |> channel.on_message(fn(count, message) {
-         channel.next(count + 1, [
-           channel.discard_reply(message.reply),
-           channel.broadcast(message.event, json.int(count + 1)),
-         ])
-       })
-     |> channel.on_info(fn(count, note) {
-         let Announce(text) = note
-         channel.next(count, [
-           channel.push("announce", json.string(text)),
-         ])
-       })
-     |> channel.on_terminate(fn(_count, _reason) {
-         [channel.broadcast("left", json.string(context.topic))]
-       })
-     |> channel.with_actions([
-       channel.push("welcome", json.string(context.topic)),
-     ])
-   })
- }
- ```
-
- ## Type safety
-
- A channel picks two types of its own: `state`, its private model, and
- `info`, the type of server-side messages it accepts. Neither escapes:
- [`handler`](#handler) seals both inside its registration closure, so the
- resulting [`Handler`](#handler) is not generic and handlers with unrelated
- `state` and `info` types compose in one list. The runtime does not erase
- values to `Dynamic` or use unchecked coercion:
- a closure carries each typed `info` value. Only the worker for the join
- that created the closure can open it. After the join ends, the worker no
- longer exists and the runtime drops the value.
-
- ## Processes and ordering
-
- Each accepted topic runs in its own worker process under a supervisor
- that its socket actor owns. The socket actor owns the protocol state,
- references, subscriptions, presence data, and frame writes. The worker runs
- `join` during startup. The socket actor waits for a maximum of five
- seconds. The worker also runs `on_message` and `on_info`, and sends its
- actions to the socket actor.
-
- The runtime applies action lists from left to right. Actions always target
- the channel's own topic, except replies and discards: they follow the
- supplied reply reference on the same socket. The runtime converts actions
- to beryl's core `Effect` values and applies them in list order.
- Action order is therefore wire order for one topic. beryl does not define
- an order between different topics on one socket. Their workers run
- concurrently, as Phoenix channel processes do. An asynchronous presence
- effect can pause this socket while other sockets continue. The runtime
- resumes the remaining actions after that effect completes.
-
- A join's actions (see [`with_actions`](#with_actions)) are emitted with
- the join acknowledgment, immediately after it: the socket is already
- subscribed, so a push cannot precede its own join reply. This ordering
- does not make an asynchronous presence mutation a cross-socket
- reservation; use application-owned synchronous state for atomic
- capacity checks.
-
- The worker processes queued messages before a close. Thus, the runtime
- still delivers a push or reply that the worker computed before a leave.
- The runtime then applies [`on_terminate`](#on_terminate) actions in the
- turn that closes the topic, after the channel instance is gone. Its
- closing-phase action type permits only operations that remain meaningful
- then.
+ Phantom phase types (`Active` and `Closing`) restrict actions returned from
+ `on_terminate` so closing channels can broadcast or untrack presence,
+ while replies, direct pushes, and presence tracks are only permitted while
+ active.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -159,11 +85,8 @@ The channel composition surface: a channel is a topic pattern paired
 pub type Action(a)
 ```
 
-One operation on the channel's own topic, except replies and discards,
- which follow the supplied reference on the same socket.
-
- The phase parameter prevents [`on_terminate`](#on_terminate) from returning
- active-only operations. Put actions in a list in wire order.
+Declarative channel side effect scoped to this joined topic and restricted
+ by lifecycle `phase` (`Active` or `Closing`).
 
 <div class="api-entry-anchor" id="api-type-active" aria-hidden="true"></div>
 
@@ -173,7 +96,8 @@ One operation on the channel's own topic, except replies and discards,
 pub type Active
 ```
 
-Marker for actions valid while a channel is active.
+Phantom phase marker for actions allowed while a channel is active (join,
+ message, info, and presence callbacks).
 
 <div class="api-entry-anchor" id="api-type-childspecificationerror" aria-hidden="true"></div>
 
@@ -190,12 +114,7 @@ pub type ChildSpecificationError {
 }
 ```
 
-Why building a channel-system child specification failed.
-
- The function validates handler patterns before the core configuration. It
- checks each pattern's syntax in registration order. It then checks for
- exact duplicates in the same order. Overlapping patterns are allowed when
- they are not identical because routing uses the first match.
+Validation errors returned by `supervised`.
 
 #### Constructors
 
@@ -208,7 +127,7 @@ InvalidPattern(
 )
 ```
 
-A handler used an invalid topic pattern.
+A handler's topic `pattern` failed `beryl/topic.validate_pattern`.
 
 ##### `DuplicatePattern`
 
@@ -216,7 +135,7 @@ A handler used an invalid topic pattern.
 DuplicatePattern(pattern: String)
 ```
 
-Two handlers registered the same pattern string.
+Two handlers registered the exact same topic `pattern`.
 
 ##### `InvalidConfig`
 
@@ -224,7 +143,7 @@ Two handlers registered the same pattern string.
 InvalidConfig(reason: beryl.ConfigError)
 ```
 
-The core `beryl.Config` failed eager validation.
+The underlying `beryl.Config` failed `beryl.validate_config`.
 
 <div class="api-entry-anchor" id="api-type-closing" aria-hidden="true"></div>
 
@@ -234,7 +153,8 @@ The core `beryl.Config` failed eager validation.
 pub type Closing
 ```
 
-Marker for actions valid while a channel is closing.
+Phantom phase marker for actions allowed while a channel is terminating
+ (`on_terminate`).
 
 <div class="api-entry-anchor" id="api-type-handler" aria-hidden="true"></div>
 
@@ -244,11 +164,11 @@ Marker for actions valid while a channel is closing.
 pub type Handler
 ```
 
-A registered channel: a topic pattern plus its sealed `join` callback.
+Opaque topic pattern handler created by `handler` and registered with
+ `supervised`.
 
- `Handler` is not generic. The closure contains the channel's sealed `state`
- and `info` types. A single `List(Handler)` can therefore hold channels
- with unrelated types.
+ Erases the handler's concrete `state` and `info` types so handlers for
+ different topics can be combined in a single `List(Handler)`.
 
 <div class="api-entry-anchor" id="api-type-joincontext" aria-hidden="true"></div>
 
@@ -267,11 +187,8 @@ pub type JoinContext(a) {
 }
 ```
 
-Information about one join attempt.
-
- `parameters` contains wildcard captures in pattern order and is empty for
- exact patterns. `self` is this channel's generation-scoped
- [`Sender`](#sender), for scheduling a later turn.
+Context passed to a `Handler`'s join callback when a client requests to
+ join a matching topic.
 
 <div class="api-entry-anchor" id="api-type-joinresult" aria-hidden="true"></div>
 
@@ -281,14 +198,12 @@ Information about one join attempt.
 pub type JoinResult(a, b)
 ```
 
-A `join` callback's answer: join this channel, or refuse.
+Opaque result returned by a `Handler`'s join callback.
 
- Start an accepted result with [`accept`](#accept), then pipe it through
- the `on_*` functions for the inputs that the channel handles. Unhandled
- inputs keep the channel joined. The default message callback discards its
- reply reference without sending a reply; other unhandled inputs produce
- no actions.
- [`handler`](#handler) seals the private `state` and `info` types.
+ Start with `accept(initial_state)` and chain callback and startup builders
+ (`on_message`, `on_decoded_message`, `on_info`, `on_presence`,
+ `on_terminate`, `with_reply`, `with_actions`, `with_presence`), or refuse
+ the join with `reject(reason)`.
 
 <div class="api-entry-anchor" id="api-type-message" aria-hidden="true"></div>
 
@@ -304,20 +219,7 @@ pub type Message {
 }
 ```
 
-A client message delivered to a joined channel's `on_message` callback.
-
- `reply` is present only when the client asked for a reply; pass it to
- [`reply_ok`](#reply_ok), [`reply_error`](#reply_error), or
- [`discard_reply`](#discard_reply).
- A pending reference consumes socket capacity until you reply, discard it, or
- close the topic. Keep the reference in your state if you will reply on a
- later turn. [`stay`](#stay) and [`next`](#next) do not release it.
-
- The exact live reference is a single-use capability on this socket. You
- may pass it to a sibling topic's handler on the same socket to reply or
- discard it. Replies retain the original topic, join reference, and message
- reference. Guessed, stale, and cross-socket references have no effect;
- reconstructing the wire fields does not recreate the capability.
+Client message delivered to a joined channel's `on_message` callback.
 
 <div class="api-entry-anchor" id="api-type-next" aria-hidden="true"></div>
 
@@ -327,10 +229,10 @@ A client message delivered to a joined channel's `on_message` callback.
 pub type Next(a)
 ```
 
-What a channel callback decided to do next.
+Opaque transition returned from `on_message`, `on_decoded_message`,
+ `on_info`, and `on_presence` callbacks.
 
- Build one with [`next`](#next) or [`close`](#close). Use [`stay`](#stay)
- when the state does not change and there are no actions.
+ Construct with `next`, `stay`, or `close`.
 
 <div class="api-entry-anchor" id="api-type-sender" aria-hidden="true"></div>
 
@@ -340,22 +242,11 @@ What a channel callback decided to do next.
 pub type Sender(a)
 ```
 
-A typed handle for sending server-side messages to one joined channel.
+Opaque, admission-controlled handle for delivering typed `info` messages to
+ a single joined channel instance's `on_info` callback.
 
- Get this handle from [`JoinContext`](#joincontext) in the `join` callback.
- You can share it with any process. The channel's `on_info` callback
- receives each message with its type intact.
-
- A sender is scoped to the join that produced it. Sending reserves worker
- capacity and returns an admission Result. A closed or stale sender returns
- an error; it cannot send to a later join of the same topic.
-
- #### Cost
-
- A sealed function carries each message to the worker. The worker opens
- the function and uses a selective receive in the same turn.
- Function environments are not included in accounted bytes. Bound typed
- message payloads in the application as well as configuring item limits.
+ Each join owns a private handoff channel so messages sent to a prior or
+ sibling join are never delivered to another worker.
 
 ## Functions
 
@@ -367,10 +258,11 @@ A typed handle for sending server-side messages to one joined channel.
 pub fn accept(a) -> JoinResult(a, b)
 ```
 
-Accept the join with an empty acknowledgment.
+Accepts a join request with initial `state` and default callbacks.
 
- Pipe the result through `on_message`, `on_info`, and `on_terminate` to
- register the callbacks that the channel needs.
+ By default, inbound messages discard any reply reference and keep `state`,
+ info messages keep `state`, presence observation is disabled, and
+ termination emits no actions.
 
 <div class="api-entry-anchor" id="api-function-broadcast" aria-hidden="true"></div>
 
@@ -383,8 +275,8 @@ pub fn broadcast(
 ) -> Action(a)
 ```
 
-Broadcast to every subscriber of this channel's topic, including this
- socket.
+Broadcasts `event` with `payload` to every subscriber on the joined topic,
+ including this socket. Valid in both active and `on_terminate` callbacks.
 
 <div class="api-entry-anchor" id="api-function-broadcast_from" aria-hidden="true"></div>
 
@@ -397,8 +289,8 @@ pub fn broadcast_from(
 ) -> Action(a)
 ```
 
-Broadcast to every subscriber of this channel's topic except this
- socket.
+Broadcasts `event` with `payload` to every subscriber on the joined topic
+ except this socket. Valid in both active and `on_terminate` callbacks.
 
 <div class="api-entry-anchor" id="api-function-broadcast_presence" aria-hidden="true"></div>
 
@@ -411,9 +303,9 @@ pub fn broadcast_presence(
 ) -> Action(a)
 ```
 
-Broadcast a presence snapshot for this channel's topic to every
- subscriber, with the same apply-time `encode` semantics as
- [`push_presence`](#push_presence).
+Reads current presence entries on the joined topic, encodes them with
+ `encode`, and broadcasts `event` to all subscribers on the topic. Valid in
+ both active and `on_terminate` callbacks.
 
 <div class="api-entry-anchor" id="api-function-close" aria-hidden="true"></div>
 
@@ -423,10 +315,7 @@ Broadcast a presence snapshot for this channel's topic to every
 pub fn close(List(Action(Active))) -> Next(a)
 ```
 
-Leave this channel after applying `actions` in order.
-
- The socket stays connected. Its other channels do not change. This
- channel's [`on_terminate`](#on_terminate) callback still runs.
+Executes `actions` and closes this socket's membership on the topic.
 
 <div class="api-entry-anchor" id="api-function-discard_reply" aria-hidden="true"></div>
 
@@ -436,16 +325,8 @@ Leave this channel after applying `actions` in order.
 pub fn discard_reply(option.Option(socket.ReplyReference)) -> Action(Active)
 ```
 
-Discard a client message reply handle without sending a wire reply.
-
- Use this for messages the application intentionally will not answer.
- A sibling topic's handler on the same socket may discard the exact live
- reference. This releases the original request's capacity, not a request
- on the responding handler's topic. The reference is single-use; guessed,
- stale, and cross-socket references have no effect.
-
- [`option.None`](https://hexdocs.pm/gleam_stdlib/gleam/option.html#Option)
- produces no effect.
+Releases `reply` without sending a response frame when `reply` is `Some`,
+ or does nothing when `None`.
 
 <div class="api-entry-anchor" id="api-function-handler" aria-hidden="true"></div>
 
@@ -458,14 +339,10 @@ pub fn handler(
 ) -> Handler
 ```
 
-Register a channel for every topic matching `pattern`.
+Binds a topic `pattern` (exact or containing `*` wildcards) to a `join`
+ callback producing a `JoinResult(state, info)`.
 
- `pattern` uses beryl's topic pattern syntax (`"room:lobby"`,
- `"room:*"`, `"document:*:ops"`, `"*"`) and is validated when the
- handler table is used by `channel.supervised`.
-
- `join` receives one [`JoinContext`](#joincontext) containing connection
- data, the concrete topic, wildcard captures, and the payload.
+ Pattern syntax and uniqueness are validated when passed to `supervised`.
 
 <div class="api-entry-anchor" id="api-function-next" aria-hidden="true"></div>
 
@@ -478,10 +355,7 @@ pub fn next(
 ) -> Next(a)
 ```
 
-Stay joined with the given state, applying `actions` in order.
-
- Pending reply references remain charged unless an action replies or
- discards them.
+Continues running the channel with `state` and executes `actions` in order.
 
 <div class="api-entry-anchor" id="api-function-notify" aria-hidden="true"></div>
 
@@ -494,15 +368,11 @@ pub fn notify(
 ) -> Result(Nil, overload.AdmissionError)
 ```
 
-Send a typed server-side message to the channel that owns `sender`.
+Enqueues `message` to be delivered to the joined channel's `on_info`
+ callback.
 
- Each accepted call queues one message. The runtime does not combine sends.
- The worker processes accepted messages in queue order.
-
- `Ok(Nil)` confirms admission, not callback completion. Queue saturation,
- oversized input, and a closed or unavailable worker return an error.
- Rejection alone does not close the channel. See [`Sender`](#sender) for
- delivery cost and the limits of sealed-message byte accounting.
+ Returns `Error(overload.AdmissionError)` if the channel worker is closed,
+ unavailable, or overloaded.
 
 <div class="api-entry-anchor" id="api-function-on_decoded_message" aria-hidden="true"></div>
 
@@ -517,38 +387,11 @@ pub fn on_decoded_message(
 ) -> JoinResult(a, b)
 ```
 
-Decode client events into application commands before handling them.
+Registers a decoding message handler on `result`.
 
- `decode` receives the event name and payload in this topic's worker,
- after protocol routing and admission. On success, `handle` receives the
- command. On failure, the required `on_error` callback receives the error
- instead. Both callbacks receive the exact original optional reply handle.
-
- Each callback must reply, discard the reference, or keep it for a later
- turn. An unanswered reference still consumes socket capacity. `on_error`
- must also handle messages without references, for example by returning a
- push, staying joined, or closing this topic with [`close`](#close).
- The adapter does not close the connection on decode failure.
-
- This sets the same callback as [`on_message`](#on_message). The last
- registration wins, including repeated calls. A rejected join stays rejected.
- Decoding and callbacks have the same ordering, crash handling, overload
- admission, and action-phase restrictions as `on_message`.
-
- Command and error types stay in the closure, so unrelated channels still
- compose in one `List(Handler)`. Typing checks the server callback boundary;
- it does not prove client conformance, cross-subscriber schema agreement,
- or request-specific reply types. Keep outbound domain types and encoders
- in the application and build actions with the usual action builders.
-
- ```gleam
- channel.accept(initial_state)
- |> channel.on_decoded_message(
-   decode: decode_command,
-   handle: handle_command,
-   on_error: handle_invalid_message,
- )
- ```
+ Calls `decode(message.event, message.payload)` for each inbound message,
+ forwarding `Ok(command)` to `handle` and `Error(error)` to `on_error`.
+ No-op when `result` is rejected.
 
 <div class="api-entry-anchor" id="api-function-on_info" aria-hidden="true"></div>
 
@@ -561,8 +404,8 @@ pub fn on_info(
 ) -> JoinResult(a, b)
 ```
 
-Handle typed server-side messages sent through this channel's
- [`Sender`](#sender).
+Registers the callback invoked when `notify` delivers a typed `info`
+ message to this joined channel. No-op when `result` is rejected.
 
 <div class="api-entry-anchor" id="api-function-on_message" aria-hidden="true"></div>
 
@@ -575,14 +418,8 @@ pub fn on_message(
 ) -> JoinResult(a, b)
 ```
 
-Handle client messages on this channel's topic.
-
- Reply to each message, discard its reply reference, or keep the reference
- for a later turn. A custom callback replaces the default callback's reply disposal.
-
- This and [`on_decoded_message`](#on_decoded_message) set the same callback.
- The last registration wins, including repeated calls to either builder.
- A rejected join stays rejected.
+Registers the callback invoked for client `Message` frames on this joined
+ topic. No-op when `result` is rejected.
 
 <div class="api-entry-anchor" id="api-function-on_presence" aria-hidden="true"></div>
 
@@ -595,42 +432,9 @@ pub fn on_presence(
 ) -> JoinResult(a, b)
 ```
 
-Observe this topic's initial presence roster and later changes.
-
- The callback runs in this channel's worker with its private state. It
- receives `presence.Snapshot` first, then `presence.Changed` events,
- including this connection's changes. Ordinary message and info callbacks
- wait for the initial callback. The stream reflects the local presence
- replica, not a globally consistent cluster snapshot.
-
- Observation does not track this connection. Add
- [`with_presence`](#with_presence) to track it as well. Its initial track
- may be in the snapshot or a later change, depending on actor ordering.
-
- A missing presence handle rejects the join. Source failure, subscription
- timeout, callback panic, or more than 64 pending change batches closes
- only this topic with an error. Rejoin to obtain a fresh snapshot.
- The batch limit does not cap one large snapshot or metadata value.
- Subscription startup waits up to five seconds by default.
-
- Apply leaves before joins when maintaining a roster. A callback that
- changes presence can trigger itself again; avoid unconditional updates.
- Repeated calls replace the callback. A rejected result stays rejected.
-
- ```gleam
- import beryl/presence
- import gleam/list
-
- channel.accept(0)
- |> channel.on_presence(fn(online_sessions, event) {
-   let next = case event {
-     presence.Snapshot(entries) -> list.length(entries)
-     presence.Changed(joins, leaves) ->
-       online_sessions + list.length(joins) - list.length(leaves)
-   }
-   channel.stay(next)
- })
- ```
+Subscribes this joined topic worker to `presence.Event` updates (`Snapshot`
+ followed by incremental `Changed` batches) from the runtime's configured
+ `Presence` actor. No-op when `result` is rejected.
 
 <div class="api-entry-anchor" id="api-function-on_terminate" aria-hidden="true"></div>
 
@@ -643,33 +447,12 @@ pub fn on_terminate(
 ) -> JoinResult(a, b)
 ```
 
-Run cleanup when a live worker handles a channel close.
+Registers the cleanup callback invoked with the final `state` and
+ `socket.StopReason` when this topic membership closes.
 
- This includes client leave, rejoin, a [`close`](#close) result, socket
- disconnect, heartbeat timeout, and graceful `beryl.stop`. A caught callback
- panic also runs cleanup with the state from before that callback.
- A rejected join has no accepted channel to clean up.
-
- This callback cannot run after the worker dies, including an untrappable
- kill or loss of its socket actor or supervision tree. A blocked worker can
- also be killed before cleanup starts or finishes: normal closes allow five
- seconds for queued work and cleanup, and graceful stop allows at most one
- second per worker. Cleanup is therefore not guaranteed. Put required
- resource cleanup in a surviving application owner that monitors the worker;
- do not rely only on this callback.
-
- The runtime applies the returned closing-phase actions in the turn that
- closes this topic, after it removes the channel instance. This phase
- allows broadcasts, presence untracking, and presence broadcasts. It does
- not allow pushes, replies, or presence tracking.
-
- Cleanup runs even when socket output capacity is full. Returned actions
- must fit the callback and socket queue limits. If admission fails, the
- runtime logs the rejection and closes the topic without those actions.
-
- An `on_terminate` panic does not stop the socket. The runtime logs the
- panic and completes the close without this callback's actions. The worker
- stops, so a [`Sender`](#sender) for this join cannot deliver more messages.
+ Only `Action(Closing)` actions (`broadcast`, `broadcast_from`,
+ `presence_untrack`, `broadcast_presence`) may be returned. No-op when
+ `result` is rejected.
 
 <div class="api-entry-anchor" id="api-function-presence_track" aria-hidden="true"></div>
 
@@ -682,10 +465,8 @@ pub fn presence_track(
 ) -> Action(Active)
 ```
 
-Track this socket's presence under `key` on this channel's topic and
- broadcast the matching `presence_diff` join.
-
- Requires a presence handle on the `Config` (`beryl.with_presence_handle`).
+Tracks `key` with `metadata` on the joined topic in the runtime's
+ configured `Presence` actor.
 
 <div class="api-entry-anchor" id="api-function-presence_untrack" aria-hidden="true"></div>
 
@@ -695,9 +476,8 @@ Track this socket's presence under `key` on this channel's topic and
 pub fn presence_untrack(String) -> Action(a)
 ```
 
-Untrack a presence previously tracked with
- [`presence_track`](#presence_track) and broadcast the matching
- `presence_diff` leave.
+Untracks `key` on the joined topic from the runtime's configured `Presence`
+ actor. Valid in both active and `on_terminate` callbacks.
 
 <div class="api-entry-anchor" id="api-function-push" aria-hidden="true"></div>
 
@@ -710,7 +490,7 @@ pub fn push(
 ) -> Action(Active)
 ```
 
-Push a server-initiated message to this socket on this channel's topic.
+Pushes `event` with `payload` directly to this socket on the joined topic.
 
 <div class="api-entry-anchor" id="api-function-push_presence" aria-hidden="true"></div>
 
@@ -723,11 +503,8 @@ pub fn push_presence(
 ) -> Action(Active)
 ```
 
-Push a presence snapshot for this channel's topic to this socket.
-
- `encode` runs when the action is applied, so it already sees any
- earlier [`presence_track`](#presence_track) or
- [`presence_untrack`](#presence_untrack) in the same list.
+Reads current presence entries on the joined topic, encodes them with
+ `encode`, and pushes `event` directly to this socket.
 
 <div class="api-entry-anchor" id="api-function-queue_snapshot" aria-hidden="true"></div>
 
@@ -737,7 +514,8 @@ Push a presence snapshot for this channel's topic to this socket.
 pub fn queue_snapshot(Sender(a)) -> Result(overload.Occupancy, overload.AdmissionError)
 ```
 
-Read this worker incarnation's queue accounting without waiting for it.
+Returns a point-in-time `overload.Occupancy` snapshot for the topic
+ worker's queue targeted by `sender`.
 
 <div class="api-entry-anchor" id="api-function-reject" aria-hidden="true"></div>
 
@@ -747,7 +525,7 @@ Read this worker incarnation's queue accounting without waiting for it.
 pub fn reject(json.Json) -> JoinResult(a, b)
 ```
 
-Refuse the join, returning `reason` to the client.
+Rejects a client join request with JSON error `reason`.
 
 <div class="api-entry-anchor" id="api-function-reply_error" aria-hidden="true"></div>
 
@@ -760,15 +538,8 @@ pub fn reply_error(
 ) -> Action(Active)
 ```
 
-Reply with an error when a client message supplied a reply handle.
-
- A sibling topic's handler on the same socket may use the exact live
- reference. The reply retains the original topic and correlation fields,
- not the responding handler's topic. The reference is single-use; guessed,
- stale, and cross-socket references have no effect.
-
- [`option.None`](https://hexdocs.pm/gleam_stdlib/gleam/option.html#Option)
- produces no effect.
+Sends an `"error"` reply with `payload` when `reply` is `Some`, or does
+ nothing when `reply` is `None`.
 
 <div class="api-entry-anchor" id="api-function-reply_ok" aria-hidden="true"></div>
 
@@ -781,15 +552,8 @@ pub fn reply_ok(
 ) -> Action(Active)
 ```
 
-Reply successfully when a client message supplied a reply handle.
-
- A sibling topic's handler on the same socket may use the exact live
- reference. The reply retains the original topic and correlation fields,
- not the responding handler's topic. The reference is single-use; guessed,
- stale, and cross-socket references have no effect.
-
- [`option.None`](https://hexdocs.pm/gleam_stdlib/gleam/option.html#Option)
- produces no effect.
+Sends an `"ok"` reply with `payload` when `reply` is `Some`, or does
+ nothing when `reply` is `None`.
 
 <div class="api-entry-anchor" id="api-function-stay" aria-hidden="true"></div>
 
@@ -799,10 +563,7 @@ Reply successfully when a client message supplied a reply handle.
 pub fn stay(a) -> Next(a)
 ```
 
-Stay joined with the given state and no actions.
-
- This does not release a message's reply reference. Use
- `next(state, [discard_reply(message.reply)])` to ignore a client message.
+Continues running the channel with `state` and no actions.
 
 <div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
 
@@ -815,38 +576,12 @@ pub fn supervised(
 ) -> Result(#(beryl.Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ChildSpecificationError)
 ```
 
-Build a channel system's supervision child specification for embedding
- in an application's supervision tree.
+Validates `handlers` and `config` and builds a supervised channel runtime
+ returning `#(beryl.Sockets, ChildSpecification)`.
 
- Like `beryl.supervised`, this function reports only errors that it can
- detect before the tree starts. It validates the handler table first and
- then validates `beryl.Config`. You can use the returned `beryl.Sockets`
- after the owning tree starts.
-
- A successful call permanently allocates three Erlang registered-name
- atoms, or five when the connection limiter is enabled, before the
- supervisor starts. Dropping the specification does not reclaim them.
- Construct it once per long-lived system and reuse it across supervised
- restarts; restarting from the same specification allocates no new names.
-
- For config-only checks, use `beryl.validate_config`, which allocates no
- names. It validates only the core configuration, not handler patterns or
- duplicate registrations. This constructor validates both.
-
- #### Example
-
- ```gleam
- let assert Ok(#(sockets, child_specification)) =
-   channel.supervised(
-     beryl.config(wire.phoenix_codec()),
-     handlers: [room.channel()],
-   )
-
- let assert Ok(_root) =
-   static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(child_specification)
-   |> static_supervisor.start()
- ```
+ Handlers are matched in list order against each client join topic; the
+ first matching pattern handles the join, and unmatched topics are rejected
+ with `{"reason": "unmatched topic"}`.
 
 <div class="api-entry-anchor" id="api-function-with_actions" aria-hidden="true"></div>
 
@@ -859,22 +594,9 @@ pub fn with_actions(
 ) -> JoinResult(a, b)
 ```
 
-Add ordered actions to an accepted join.
-
- The runtime emits the actions with the acknowledgment and applies them
- after it. The socket is therefore already subscribed to the topic. A
- [`push`](#push) cannot overtake its own join reply. If an action becomes an
- asynchronous presence effect, the runtime may process other sockets
- while this socket waits. A check followed by
- [`presence_track`](#presence_track) is not an atomic cross-socket capacity
- reservation.
-
- Use this function instead of notifying the channel from `join`:
- [`notify`](#notify) schedules a *later* input, while actions preserve
- their declared position immediately after the join acknowledgment.
-
- Existing actions stay before the actions added here. A refused join has no
- topic, so this function returns [`reject`](#reject) results unchanged.
+Appends startup `actions` executed immediately after join acceptance.
+ Calling `with_actions` multiple times appends in order. No-op when `result`
+ is rejected.
 
 <div class="api-entry-anchor" id="api-function-with_presence" aria-hidden="true"></div>
 
@@ -888,41 +610,9 @@ pub fn with_presence(
 ) -> JoinResult(a, b)
 ```
 
-Track this connection and send a Phoenix-compatible presence snapshot
- after an accepted join.
-
- Returning the two presence actions described below does the same work.
- Diff delivery and automatic cleanup are the same whichever form you use.
-
- Requires a running presence actor attached with `beryl.with_presence_handle`.
- Without a handle, the runtime logs warnings and drops the presence actions;
- it does not reject the join.
-
- Appends [`presence_track`](#presence_track), then
- [`push_presence`](#push_presence) with event `presence_state` and
- `beryl/presence/wire.encode_state`. The snapshot includes the new entry
- after tracking succeeds. Existing join actions stay before these actions.
- A rejected join remains unchanged.
-
- Tracking broadcasts a `presence_diff`, which can arrive before the initial
- snapshot. Phoenix Presence clients buffer diffs until `presence_state`.
- The runtime removes this connection's entries when the topic closes.
- Connections with the same key remain separate entries under that key.
-
- To replace metadata later, return [`presence_track`](#presence_track) with
- the same key from a callback. This builder does not observe state changes
- or register server-side callbacks for presence changes; use
- [`on_presence`](#on_presence) for those callbacks. Use the actions
- directly for a custom snapshot event name or encoder. Neither approach
- reserves room capacity.
-
- ```gleam
- channel.accept(state)
- |> channel.with_presence(
-   key: "user:alice",
-   metadata: json.object([#("status", json.string("online"))]),
- )
- ```
+Convenience helper appending `presence_track(key, metadata)` and
+ `push_presence("presence_state", presence_wire.encode_state)` to `result`'s
+ startup actions. No-op when `result` is rejected.
 
 <div class="api-entry-anchor" id="api-function-with_reply" aria-hidden="true"></div>
 
@@ -935,6 +625,5 @@ pub fn with_reply(
 ) -> JoinResult(a, b)
 ```
 
-Add a payload to an accepted join's acknowledgment.
-
- A rejected join remains rejected.
+Sets the JSON `reply` payload returned in the `"ok"` join response. No-op
+ when `result` is rejected.

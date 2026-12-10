@@ -1,6 +1,6 @@
 ---
 title: "beryl/error"
-description: "Shared beryl-owned error helpers."
+description: "Shared error types and formatting helpers for actor calls, actor startup, and Erlang operation failures."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,8 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Shared beryl-owned error helpers.
+Shared error types and formatting helpers for actor calls, actor startup,
+ and Erlang operation failures.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -52,10 +53,7 @@ pub type CallError {
 }
 ```
 
-A synchronous actor call could not obtain a reply.
-
- Exhaustive matches must include `CallInvalidTimeout`, even when the
- configured timeout is known to be valid.
+Errors returned by synchronous actor calls.
 
 #### Constructors
 
@@ -65,7 +63,7 @@ A synchronous actor call could not obtain a reply.
 CallUnavailable
 ```
 
-The actor could not be reached for the call.
+The target actor process was not registered or no longer existed.
 
 ##### `CallDown`
 
@@ -73,7 +71,7 @@ The actor could not be reached for the call.
 CallDown(reason: process.ExitReason)
 ```
 
-The actor exited before replying.
+The target actor exited while handling the call.
 
 ##### `CallTimedOut`
 
@@ -81,7 +79,7 @@ The actor exited before replying.
 CallTimedOut
 ```
 
-The actor did not reply before the call deadline.
+The actor did not reply before the call timeout elapsed.
 
 ##### `CallInvalidTimeout`
 
@@ -89,7 +87,7 @@ The actor did not reply before the call deadline.
 CallInvalidTimeout(timeout_milliseconds: Int)
 ```
 
-The timeout is outside the supported range of 1..4_294_967_295 ms.
+The caller passed a non-positive timeout value.
 
 <div class="api-entry-anchor" id="api-type-operationfailure" aria-hidden="true"></div>
 
@@ -99,10 +97,9 @@ The timeout is outside the supported range of 1..4_294_967_295 ms.
 pub type OperationFailure
 ```
 
-An underlying native operation failure, retained without lossy conversion.
+Opaque Erlang term describing a lower-level runtime or FFI operation failure.
 
- Only native operation boundaries construct this value. Format it on demand
- with `describe_operation_failure`; the original reason remains intact.
+ Format with `describe_operation_failure` for logging or diagnostics.
 
 <div class="api-entry-anchor" id="api-type-startfailure" aria-hidden="true"></div>
 
@@ -112,10 +109,10 @@ An underlying native operation failure, retained without lossy conversion.
 pub type StartFailure
 ```
 
-A stable description of an internal beryl actor startup failure.
+Opaque error describing why an actor failed to start.
 
- This type hides OTP's `actor.StartError` so public APIs do not expose
- dependency-specific error constructors.
+ Construct from `gleam/otp/actor.StartError` with `from_actor_start_error`
+ and format with `describe_start_failure`.
 
 ## Functions
 
@@ -127,7 +124,7 @@ A stable description of an internal beryl actor startup failure.
 pub fn actor_start_error_to_start_failure(actor.StartError) -> StartFailure
 ```
 
-Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
+Converts a `gleam/otp/actor.StartError` into a `StartFailure`.
 
 <div class="api-entry-anchor" id="api-function-describe_call_error" aria-hidden="true"></div>
 
@@ -137,7 +134,7 @@ Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
 pub fn describe_call_error(CallError) -> String
 ```
 
-Describe an actor-call failure, including its original exit reason.
+Formats a `CallError` as a human-readable string.
 
 <div class="api-entry-anchor" id="api-function-describe_operation_failure" aria-hidden="true"></div>
 
@@ -147,7 +144,10 @@ Describe an actor-call failure, including its original exit reason.
 pub fn describe_operation_failure(OperationFailure) -> String
 ```
 
-Describe a native failure with limited nesting and output length.
+Formats an `OperationFailure` term into a printable string.
+
+ Uses Erlang's `~tP` formatter at print depth `10` with a 512-character
+ limit, truncated to at most 512 graphemes.
 
 <div class="api-entry-anchor" id="api-function-describe_start_failure" aria-hidden="true"></div>
 
@@ -157,11 +157,7 @@ Describe a native failure with limited nesting and output length.
 pub fn describe_start_failure(StartFailure) -> String
 ```
 
-Return a human-readable description of a startup failure.
-
- Abnormal exits retain their underlying reason internally. Their description
- includes a depth- and length-limited rendering so large exit terms cannot
- produce diagnostic output of any size.
+Formats a `StartFailure` as a human-readable string.
 
 <div class="api-entry-anchor" id="api-function-from_actor_start_error" aria-hidden="true"></div>
 
@@ -171,4 +167,4 @@ Return a human-readable description of a startup failure.
 pub fn from_actor_start_error(actor.StartError) -> StartFailure
 ```
 
-Compatibility alias for `actor_start_error_to_start_failure`.
+Alias for `actor_start_error_to_start_failure`.

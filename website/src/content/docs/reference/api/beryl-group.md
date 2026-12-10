@@ -1,6 +1,6 @@
 ---
 title: "beryl/group"
-description: "Topic groups"
+description: "Named channel groups for fanning out broadcasts across sets of topics."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,27 +14,15 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Topic groups
+Named channel groups for fanning out broadcasts across sets of topics.
 
- Groups organize topics for broadcasts to several topics at once, such as
- every channel in a team or a system-wide notification.
+ Start a group registry under an OTP supervisor with `supervised` or
+ `supervised_with_config`, manage memberships with `create`, `delete`,
+ `add`, `remove`, `topics`, and `list_groups`, and broadcast to all topics
+ in a group with `broadcast`.
 
- Groups are independent of the beryl runtime and run under your
- application's supervision tree.
-
- ## Example
-
- ```gleam
- let #(groups, groups_specification) = group.supervised()
- let assert Ok(_root) =
-   static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(groups_specification)
-   |> static_supervisor.start()
- let assert Ok(Nil) = group.create(groups, "team:engineering")
- let assert Ok(Nil) = group.add(groups, "team:engineering", "room:frontend")
- let assert Ok(Nil) = group.add(groups, "team:engineering", "room:backend")
- group.broadcast(groups, channels, "team:engineering", "announce", payload)
- ```
+ `Groups` handles are bound to the BEAM node where they were created; calls
+ made from another node return `Error(GroupCallFailed(CallUnavailable))`.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -83,9 +71,17 @@ pub type BroadcastError {
 }
 ```
 
-A group lookup or one topic's local broadcast admission failed.
+Errors returned by `broadcast`.
 
 #### Constructors
+
+##### `GroupLookupFailed`
+
+```gleam
+GroupLookupFailed(GroupError)
+```
+
+Fetching the group's topics failed before broadcasting began.
 
 ##### `BroadcastRejected`
 
@@ -98,9 +94,9 @@ BroadcastRejected(
 )
 ```
 
-Earlier topics were admitted to the router, not necessarily received by clients.
- The rejected topic and remaining topics were not admitted. `remaining_topics`
- preserves the original traversal order and excludes `rejected_topic`.
+`beryl.broadcast` rejected one of the group's topics.
+
+ Broadcasting stops at the first rejected topic.
 
 <div class="api-entry-anchor" id="api-type-config" aria-hidden="true"></div>
 
@@ -110,9 +106,9 @@ Earlier topics were admitted to the router, not necessarily received by clients.
 pub type Config
 ```
 
-Configuration for starting a groups actor.
+Opaque configuration for a `Groups` registry handle.
 
- Build configs with `default_config` and the `with_*` functions.
+ Construct with `default_config` and adjust with `with_call_timeout`.
 
 <div class="api-entry-anchor" id="api-type-grouperror" aria-hidden="true"></div>
 
@@ -126,7 +122,7 @@ pub type GroupError {
 }
 ```
 
-Errors from group operations.
+Errors returned by group registry management operations.
 
 #### Constructors
 
@@ -136,7 +132,7 @@ Errors from group operations.
 GroupAlreadyExists(name: String)
 ```
 
-The group already exists.
+A group with `name` already exists.
 
 ##### `GroupNotFound`
 
@@ -144,7 +140,7 @@ The group already exists.
 GroupNotFound(name: String)
 ```
 
-The group was not found.
+No group with `name` exists.
 
 ##### `GroupCallFailed`
 
@@ -152,7 +148,7 @@ The group was not found.
 GroupCallFailed(error.CallError)
 ```
 
-The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
+The synchronous call to the groups actor failed or timed out.
 
 <div class="api-entry-anchor" id="api-type-groups" aria-hidden="true"></div>
 
@@ -162,18 +158,7 @@ The timeout was invalid, or the actor was unavailable, exited, or did not reply 
 pub type Groups
 ```
 
-A running groups instance.
-
- This handle is opaque. Callers cannot forge the actor subject or depend
- on its runtime representation.
-
- #### Node affinity
-
- The handle's origin is checked before resolving its registered subject. Keep a
- `Groups` handle on the node where its child specification runs. Calls from
- another BEAM node cannot reach the owning actor. All public operations,
- including `broadcast`, return a typed call failure if the actor is
- unavailable or the call times out.
+Handle to a supervised channel group registry actor on the local node.
 
 <div class="api-entry-anchor" id="api-type-message" aria-hidden="true"></div>
 
@@ -183,7 +168,7 @@ A running groups instance.
 pub type Message
 ```
 
-Messages that the groups actor handles.
+Opaque message type handled by the supervised `Groups` actor.
 
 ## Functions
 
@@ -199,10 +184,10 @@ pub fn add(
 ) -> Result(Nil, GroupError)
 ```
 
-Add a topic to a group.
+Adds `topic` to `group_name`.
 
- Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
- configured call timeout (5 seconds by default).
+ Adding a topic that is already in the group succeeds without duplicating
+ it. Returns `Error(GroupNotFound(group_name))` if the group does not exist.
 
 <div class="api-entry-anchor" id="api-function-broadcast" aria-hidden="true"></div>
 
@@ -218,21 +203,12 @@ pub fn broadcast(
 ) -> Result(Nil, BroadcastError)
 ```
 
-Broadcast a message to all topics in a group.
+Broadcasts `event` with `payload` to every topic in `group_name` through
+ `channels`.
 
- This function sends the message to each topic through `beryl.broadcast`.
- The groups actor performs the topic lookup. The caller performs the
- fan-out. A missing group returns `GroupLookupFailed`. On admission failure,
- `BroadcastRejected` reports the number of earlier topics admitted, the rejected
- topic, and the not-yet-attempted topics from the original traversal. Those
- earlier admissions remain valid; fan-out is not transactional. To retry only
- the remainder, call `beryl.broadcast` for `[rejected_topic, ..remaining_topics]`
- with the same event and payload. Do not look up the group again: its membership
- may have changed, and retrying the full group can duplicate earlier admissions.
-
- Success means router admission, not receipt by clients. An empty group succeeds.
-
- Actor-call failures are returned inside `GroupLookupFailed`.
+ Stops at the first topic rejected by `beryl.broadcast` and returns
+ `Error(BroadcastRejected(..))` reporting how many topics were admitted and
+ which topics remain.
 
 <div class="api-entry-anchor" id="api-function-create" aria-hidden="true"></div>
 
@@ -245,10 +221,9 @@ pub fn create(
 ) -> Result(Nil, GroupError)
 ```
 
-Create a named group.
+Creates a new empty group named `name`.
 
- Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
- configured call timeout (5 seconds by default).
+ Returns `Error(GroupAlreadyExists(name))` if a group with `name` exists.
 
 <div class="api-entry-anchor" id="api-function-default_config" aria-hidden="true"></div>
 
@@ -258,7 +233,7 @@ Create a named group.
 pub fn default_config() -> Config
 ```
 
-Build a groups configuration with a 5-second actor call timeout.
+Returns the default `Groups` configuration with a `5000` ms call timeout.
 
 <div class="api-entry-anchor" id="api-function-delete" aria-hidden="true"></div>
 
@@ -271,10 +246,9 @@ pub fn delete(
 ) -> Result(Nil, GroupError)
 ```
 
-Delete a group.
+Deletes the group named `name` and its topic memberships.
 
- Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
- configured call timeout (5 seconds by default).
+ Returns `Error(GroupNotFound(name))` if no group with `name` exists.
 
 <div class="api-entry-anchor" id="api-function-list_groups" aria-hidden="true"></div>
 
@@ -284,10 +258,7 @@ Delete a group.
 pub fn list_groups(Groups) -> Result(List(String), GroupError)
 ```
 
-Return all group names.
-
- Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
- configured call timeout (5 seconds by default).
+Returns all registered group names in unspecified dictionary key order.
 
 <div class="api-entry-anchor" id="api-function-remove" aria-hidden="true"></div>
 
@@ -301,10 +272,10 @@ pub fn remove(
 ) -> Result(Nil, GroupError)
 ```
 
-Remove a topic from a group.
+Removes `topic` from `group_name`.
 
- Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
- configured call timeout (5 seconds by default).
+ Removing a topic that is not in the group succeeds as a no-op. Returns
+ `Error(GroupNotFound(group_name))` if the group does not exist.
 
 <div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
 
@@ -314,12 +285,8 @@ Remove a topic from a group.
 pub fn supervised() -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
 ```
 
-Build the supervised groups actor with the default configuration.
-
- Add the returned child specification to your application's supervisor.
- The returned handle is name-backed, so it reaches the replacement actor
- after a supervised restart. Group definitions are in-memory state and are
- reset by a restart.
+Builds a `Groups` handle and OTP worker child specification using
+ `default_config()`.
 
 <div class="api-entry-anchor" id="api-function-supervised_with_config" aria-hidden="true"></div>
 
@@ -329,7 +296,10 @@ Build the supervised groups actor with the default configuration.
 pub fn supervised_with_config(Config) -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
 ```
 
-Build the supervised groups actor with a custom configuration.
+Builds a `Groups` handle and OTP worker child specification using `config`.
+
+ The handle resolves the actor by a freshly generated process name, so it
+ remains valid across supervisor restarts on the same node.
 
 <div class="api-entry-anchor" id="api-function-topics" aria-hidden="true"></div>
 
@@ -342,10 +312,9 @@ pub fn topics(
 ) -> Result(set.Set(String), GroupError)
 ```
 
-Return all topics in a group.
+Returns the set of topics currently belonging to `group_name`.
 
- Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
- configured call timeout (5 seconds by default).
+ Returns `Error(GroupNotFound(group_name))` if the group does not exist.
 
 <div class="api-entry-anchor" id="api-function-with_call_timeout" aria-hidden="true"></div>
 
@@ -358,13 +327,4 @@ pub fn with_call_timeout(
 ) -> Config
 ```
 
-Set the timeout for synchronous group operations, in milliseconds.
-
- This applies to `create`, `delete`, `add`, `remove`, `topics`, and
- `list_groups`. These functions return `GroupCallFailed` if no reply arrives
- in time. The caller retains no monitor and receives no late reply.
- A timed-out mutation may still be applied.
-
- The supported range is 1..4_294_967_295 ms. Other values are retained in
- the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
- before constructing or sending a request.
+Sets the synchronous actor call timeout in milliseconds on `config`.

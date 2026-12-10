@@ -1,6 +1,6 @@
 ---
 title: "beryl_mist"
-description: "Mist WebSocket transport for beryl"
+description: "WebSocket transport adapter connecting Mist servers to `beryl`."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,23 +14,13 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Mist WebSocket transport for beryl
+WebSocket transport adapter connecting Mist servers to `beryl`.
 
- This module provides the bridge between Mist's native WebSocket handling
- and the beryl runtime using Mist request and response types directly.
-
- Transport configuration (path, `on_connect` authentication, origin
- policy) lives in `beryl/transport/server`; build a
- `server.TransportConfig` with its config builders and pass it to
- [`handler`](#handler) or [`upgrade`](#upgrade). This module supplies only
- the Mist-specific glue: the WebSocket upgrade call, frame sending, and
- peer IP extraction.
-
- The default origin policy, `beryl/transport/origin.SameAuthority`,
- compares host and explicit port, ignores scheme, and admits requests without `Origin`.
- It does not normalize default ports or trust forwarded-host headers.
- Use `server.with_allowed_origins` for exact scheme/host/port matching;
- that policy rejects requests without `Origin`.
+ Delegates path matching, origin checks, protocol version validation,
+ connection limits, `on_connect` authorization, frame sizing, rate limiting,
+ and outbound write accounting to `beryl/transport/server`. Closes the
+ underlying Glisten socket on runtime-initiated force close and extracts
+ peer IP addresses from `mist.get_connection_info`.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -56,23 +46,11 @@ pub fn handler(
 ) -> fn(request.Request(http.Connection)) -> response.Response(mist.ResponseData)
 ```
 
-Build a combined request handler that serves both WebSocket upgrades and
- regular HTTP from a single Mist listener.
+Builds a Mist request handler that routes WebSocket upgrade requests
+ through `upgrade` and forwards all other requests to `http_fallback`.
 
- The returned function inspects and routes each request:
- - It passes WebSocket upgrade requests for the configured socket path to
-   [`upgrade`](#upgrade), which also runs any `on_connect` callback.
- - It passes all other requests to `http_fallback`. This includes non-upgrade
-   requests and upgrades for a different path.
-
- This removes the need to write an upgrade guard:
-
- ```gleam
- mist_transport.handler(sockets, server.default_config("/socket"), http_handler)
- |> mist.new
- |> mist.port(8000)
- |> mist.start
- ```
+ Requests whose path does not match `config` also fall through to
+ `http_fallback`.
 
 <div class="api-entry-anchor" id="api-function-upgrade" aria-hidden="true"></div>
 
@@ -87,26 +65,10 @@ pub fn upgrade(
 ) -> response.Response(mist.ResponseData)
 ```
 
-Upgrade a request to WebSocket if it matches the configured path.
+Attempts to upgrade `request` into a `beryl` WebSocket connection on
+ `sockets` using `config`.
 
- Usage in your Mist handler:
- ```gleam
- fn handle_request(http_request: Request(Connection), sockets: Sockets) -> Response(ResponseData) {
-   use <- mist_transport.upgrade(http_request, sockets, server.default_config("/socket"))
-   // Fall through to regular HTTP routing
-   case request.path_segments(http_request) {
-     [] -> index_page()
-     _ -> response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
-   }
- }
- ```
-
- Path matching, origin policy, `?vsn` version negotiation, connection
- limits (per-IP and per beryl system on the current node, rejected with
- `429 Too Many Requests`), and the `on_connect` callback use the shared
- admission pipeline. See
- `beryl/transport/server.upgrade` for the full contract. Enforcement
- defaults to the real TCP peer IP; forwarded headers are ignored. Use
- `server.with_client_ip_extractor` only with an explicit trusted-proxy
- policy. With either per-IP control enabled, address failures reject with
- 403 before admission. Without either control, an address is not required.
+ Calls `next` when `request.path` does not match the path configured in
+ `config`. Returns an empty HTTP error response (`mist.Bytes` with an empty
+ body) when origin, protocol version, client IP, connection limit, or
+ `on_connect` checks reject the upgrade.

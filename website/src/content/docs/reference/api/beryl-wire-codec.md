@@ -1,6 +1,6 @@
 ---
 title: "beryl/wire/codec"
-description: "Pluggable wire codec for beryl."
+description: "Wire codec abstraction for decoding inbound WebSocket frames and encoding outbound protocol frames."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,26 +14,12 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Pluggable wire codec for beryl.
+Wire codec abstraction for decoding inbound WebSocket frames and encoding
+ outbound protocol frames.
 
- A `Codec` plugs the runtime into any over-the-wire framing. The
- canonical implementation is `beryl/wire.phoenix_codec()`, which ships
- the Phoenix array format (`[join_ref, ref, topic, event, payload]`).
-
- To run beryl over your own framing, build a `Codec` value and pass it
- to `beryl.config(codec)`. The runtime decodes inbound frames and produces
- outbound frames using the configured callbacks. Codec authors can exercise
- those callbacks directly with the public `apply_*` functions.
-
- All codecs must normalise inbound traffic to the `Inbound` type so
- the runtime can stay framing-agnostic.
-
- Outbound encoders return `Result(Frame, EncodeError)`. On failure the
- runtime closes the affected socket with `socket.EncodingFailed`, stops
- later effects, and releases pending reply references and resources.
- Earlier effects are not rolled back. The runtime skips further encoders,
- including terminal encoders, while completing cleanup. Direct `apply_*`
- calls only return the configured callback's result; they do not close sockets.
+ Implement custom wire protocols by constructing a `Codec` with `new` and
+ optional `with_*` builders, or use `beryl/wire.phoenix_codec()` for the
+ built-in Phoenix V2 wire format.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -86,10 +72,12 @@ Pluggable wire codec for beryl.
 pub type Codec
 ```
 
-A wire codec.
+Opaque wire codec bundling inbound frame decoders and outbound frame
+ encoders.
 
- `Codec` is opaque. Build one with `new`. For binary support, add
- `with_binary_decoder`.
+ Build with `new` and configure optional capabilities with
+ `with_binary_decoder`, `with_close_encoder`, `with_error_encoder`, and
+ `with_topicless_events`.
 
 <div class="api-entry-anchor" id="api-type-decodeerror" aria-hidden="true"></div>
 
@@ -103,7 +91,7 @@ pub type DecodeError {
 }
 ```
 
-Errors a codec may emit when decoding inbound bytes.
+Errors returned when a codec cannot decode an inbound frame.
 
 #### Constructors
 
@@ -113,7 +101,7 @@ Errors a codec may emit when decoding inbound bytes.
 InvalidJson(reason: String)
 ```
 
-The bytes were not valid JSON; `reason` describes the parse error.
+The frame contained syntactically invalid JSON.
 
 ##### `InvalidFormat`
 
@@ -121,8 +109,7 @@ The bytes were not valid JSON; `reason` describes the parse error.
 InvalidFormat(reason: String)
 ```
 
-The message was valid JSON but did not match the expected framing;
- `reason` describes the mismatch.
+The frame structure, types, UTF-8 encoding, or nesting depth was invalid.
 
 ##### `MissingField`
 
@@ -130,7 +117,7 @@ The message was valid JSON but did not match the expected framing;
 MissingField(name: String)
 ```
 
-A required field was absent; `name` is the missing field.
+A required wire field was absent.
 
 <div class="api-entry-anchor" id="api-type-encodeerror" aria-hidden="true"></div>
 
@@ -147,7 +134,7 @@ pub type EncodeError {
 }
 ```
 
-Errors a codec may emit when encoding an outbound frame.
+Errors returned when a codec cannot encode an outbound frame.
 
 #### Constructors
 
@@ -160,7 +147,7 @@ MetadataTooLong(
 )
 ```
 
-A metadata component exceeds the framing's byte limit.
+A wire metadata component exceeded the format's byte length limit.
 
 ##### `PayloadNotByteAligned`
 
@@ -168,7 +155,7 @@ A metadata component exceeds the framing's byte limit.
 PayloadNotByteAligned
 ```
 
-The payload contains a partial byte.
+A binary payload `BitArray` was not aligned to whole bytes.
 
 ##### `EncodingRejected`
 
@@ -176,7 +163,7 @@ The payload contains a partial byte.
 EncodingRejected(reason: String)
 ```
 
-The codec rejected the value for a codec-specific reason.
+The codec rejected encoding for a protocol-specific reason.
 
 <div class="api-entry-anchor" id="api-type-frame" aria-hidden="true"></div>
 
@@ -189,7 +176,7 @@ pub type Frame {
 }
 ```
 
-Encoded WebSocket frame returned by a codec.
+An encoded WebSocket frame sent to or received from a transport.
 
 #### Constructors
 
@@ -199,7 +186,7 @@ Encoded WebSocket frame returned by a codec.
 TextFrame(String)
 ```
 
-A UTF-8 text frame.
+UTF-8 text WebSocket frame.
 
 ##### `BinaryFrame`
 
@@ -207,7 +194,7 @@ A UTF-8 text frame.
 BinaryFrame(BitArray)
 ```
 
-A binary frame.
+Raw binary WebSocket frame.
 
 <div class="api-entry-anchor" id="api-type-inbound" aria-hidden="true"></div>
 
@@ -217,11 +204,9 @@ A binary frame.
 pub type Inbound
 ```
 
-A normalized inbound message.
+Opaque decoded inbound message returned by a codec's text or binary decoder.
 
- `Inbound` is opaque: construct it with `inbound` and read it with the
- `inbound_*` accessors. The hidden record lets beryl add fields with
- defaults without breaking custom codecs.
+ Construct with `inbound` and inspect with `inbound_*` accessors.
 
 <div class="api-entry-anchor" id="api-type-inboundkind" aria-hidden="true"></div>
 
@@ -236,7 +221,7 @@ pub type InboundKind {
 }
 ```
 
-Structural inbound message kind used for protocol dispatch.
+Classification of a decoded inbound client message.
 
 #### Constructors
 
@@ -246,7 +231,7 @@ Structural inbound message kind used for protocol dispatch.
 Join
 ```
 
-A client joining a topic.
+Request to join the message's topic.
 
 ##### `Leave`
 
@@ -254,7 +239,7 @@ A client joining a topic.
 Leave
 ```
 
-A client leaving a topic.
+Request to leave the message's topic.
 
 ##### `Heartbeat`
 
@@ -262,7 +247,7 @@ A client leaving a topic.
 Heartbeat
 ```
 
-A heartbeat/keep-alive message.
+Connection keepalive heartbeat.
 
 ##### `Event`
 
@@ -270,7 +255,7 @@ A heartbeat/keep-alive message.
 Event(String)
 ```
 
-A user-defined event; the wrapped `String` is the event name.
+Application event with the given event name.
 
 <div class="api-entry-anchor" id="api-type-replystatus" aria-hidden="true"></div>
 
@@ -283,7 +268,7 @@ pub type ReplyStatus {
 }
 ```
 
-Status of a reply produced by the app.
+Status reported in an encoded protocol reply frame.
 
 #### Constructors
 
@@ -293,7 +278,7 @@ Status of a reply produced by the app.
 StatusOk
 ```
 
-The handler succeeded (`"ok"` in Phoenix framing).
+The request succeeded.
 
 ##### `StatusError`
 
@@ -301,7 +286,7 @@ The handler succeeded (`"ok"` in Phoenix framing).
 StatusError
 ```
 
-The handler failed (`"error"` in Phoenix framing).
+The request failed or was rejected.
 
 ## Functions
 
@@ -316,10 +301,8 @@ pub fn apply_decode_binary(
 ) -> option.Option(Result(Inbound, DecodeError))
 ```
 
-Decode a binary frame with a codec, if it has a binary decoder.
-
- Returns `None` when the codec has no decoder configured with
- `with_binary_decoder`.
+Decodes a binary WebSocket frame with `codec`'s binary decoder, returning
+ `None` if no binary decoder is configured.
 
 <div class="api-entry-anchor" id="api-function-apply_decode_text" aria-hidden="true"></div>
 
@@ -332,9 +315,7 @@ pub fn apply_decode_text(
 ) -> Result(Inbound, DecodeError)
 ```
 
-Decode a text frame with a codec.
-
- Codec authors can use this to test the decoder supplied to `new`.
+Decodes a text WebSocket frame with `codec`'s text decoder.
 
 <div class="api-entry-anchor" id="api-function-apply_encode_close" aria-hidden="true"></div>
 
@@ -348,11 +329,8 @@ pub fn apply_encode_close(
 ) -> option.Option(Result(Frame, EncodeError))
 ```
 
-Encode a graceful topic close with a codec, if it has a close encoder.
-
- Returns `None` when the codec has no encoder configured with
- `with_close_encoder`. A configured encoder's failure is `Some(Error(error))`,
- not `None`. Does not send a frame.
+Encodes a terminal channel-close frame, returning `None` if no close
+ encoder is configured on `codec`.
 
 <div class="api-entry-anchor" id="api-function-apply_encode_error" aria-hidden="true"></div>
 
@@ -366,12 +344,8 @@ pub fn apply_encode_error(
 ) -> option.Option(Result(Frame, EncodeError))
 ```
 
-Encode an abnormal topic termination with a codec, if it has an error
- encoder.
-
- Returns `None` when the codec has no encoder configured with
- `with_error_encoder`. A configured encoder's failure is `Some(Error(error))`,
- not `None`. Does not send a frame.
+Encodes a terminal channel-error frame, returning `None` if no error
+ encoder is configured on `codec`.
 
 <div class="api-entry-anchor" id="api-function-apply_encode_heartbeat_reply" aria-hidden="true"></div>
 
@@ -384,9 +358,7 @@ pub fn apply_encode_heartbeat_reply(
 ) -> Result(Frame, EncodeError)
 ```
 
-Encode a heartbeat reply with a codec.
-
- Returns the callback's result unchanged; does not send a frame.
+Encodes a heartbeat reply frame with `codec`'s heartbeat-reply encoder.
 
 <div class="api-entry-anchor" id="api-function-apply_encode_push" aria-hidden="true"></div>
 
@@ -401,9 +373,7 @@ pub fn apply_encode_push(
 ) -> Result(Frame, EncodeError)
 ```
 
-Encode a server-initiated push with a codec.
-
- Returns the callback's result unchanged; does not send a frame.
+Encodes a server-push event frame with `codec`'s push encoder.
 
 <div class="api-entry-anchor" id="api-function-apply_encode_reply" aria-hidden="true"></div>
 
@@ -420,9 +390,7 @@ pub fn apply_encode_reply(
 ) -> Result(Frame, EncodeError)
 ```
 
-Encode a reply with a codec.
-
- Returns the callback's result unchanged; does not send a frame.
+Encodes a reply frame with `codec`'s reply encoder.
 
 <div class="api-entry-anchor" id="api-function-format_decode_error" aria-hidden="true"></div>
 
@@ -432,9 +400,7 @@ Encode a reply with a codec.
 pub fn format_decode_error(DecodeError) -> String
 ```
 
-Format a `DecodeError` as human-readable text.
-
- The runtime log messages and `wire.format_decode_error` use this text.
+Formats a `DecodeError` as a human-readable string.
 
 <div class="api-entry-anchor" id="api-function-format_encode_error" aria-hidden="true"></div>
 
@@ -444,7 +410,7 @@ Format a `DecodeError` as human-readable text.
 pub fn format_encode_error(EncodeError) -> String
 ```
 
-Format an `EncodeError` as human-readable text.
+Formats an `EncodeError` as a human-readable string.
 
 <div class="api-entry-anchor" id="api-function-inbound" aria-hidden="true"></div>
 
@@ -460,15 +426,7 @@ pub fn inbound(
 ) -> Inbound
 ```
 
-Construct a normalized inbound message.
-
- - `join_reference`: optional client-side reference assigned at join time
-   (used by some Phoenix replies; codecs without this concept should
-   pass `None`)
- - `reference`: optional per-message reference for reply correlation
- - `topic`: subscription topic (e.g. `"room:lobby"`, `"doc:abc"`)
- - `kind`: structural protocol event or user event
- - `payload`: message body as a `Dynamic` for the app to decode
+Constructs an `Inbound` message from its decoded wire components.
 
 <div class="api-entry-anchor" id="api-function-inbound_join_reference" aria-hidden="true"></div>
 
@@ -478,7 +436,7 @@ Construct a normalized inbound message.
 pub fn inbound_join_reference(Inbound) -> option.Option(String)
 ```
 
-Return the inbound message's join-time client reference, if any.
+Returns the client's optional join reference for `inbound`.
 
 <div class="api-entry-anchor" id="api-function-inbound_kind" aria-hidden="true"></div>
 
@@ -488,7 +446,7 @@ Return the inbound message's join-time client reference, if any.
 pub fn inbound_kind(Inbound) -> InboundKind
 ```
 
-Return the inbound message's structural kind.
+Returns the `InboundKind` classification of `inbound`.
 
 <div class="api-entry-anchor" id="api-function-inbound_payload" aria-hidden="true"></div>
 
@@ -498,7 +456,7 @@ Return the inbound message's structural kind.
 pub fn inbound_payload(Inbound) -> dynamic.Dynamic
 ```
 
-Return the inbound message body for the app to decode.
+Returns the raw `Dynamic` payload decoded for `inbound`.
 
 <div class="api-entry-anchor" id="api-function-inbound_reference" aria-hidden="true"></div>
 
@@ -508,7 +466,7 @@ Return the inbound message body for the app to decode.
 pub fn inbound_reference(Inbound) -> option.Option(String)
 ```
 
-Return the inbound message's per-message reply reference, if any.
+Returns the client's optional per-message reply reference for `inbound`.
 
 <div class="api-entry-anchor" id="api-function-inbound_topic" aria-hidden="true"></div>
 
@@ -518,7 +476,7 @@ Return the inbound message's per-message reply reference, if any.
 pub fn inbound_topic(Inbound) -> String
 ```
 
-Return the inbound message's subscription topic.
+Returns the topic string decoded for `inbound`.
 
 <div class="api-entry-anchor" id="api-function-new" aria-hidden="true"></div>
 
@@ -533,21 +491,12 @@ pub fn new(
 ) -> Codec
 ```
 
-Build a codec without an inbound binary decoder.
+Creates a `Codec` with the required text decoder and reply, push, and
+ heartbeat-reply encoders.
 
- - `decode_text`: decode raw inbound text into a normalized `Inbound`.
- - `encode_reply`: encode a reply to a client message:
-   `(join_ref, ref, topic, status, response_payload)`.
- - `encode_push`: encode a server-initiated push: `(topic, event, payload)`.
- - `encode_heartbeat_reply`: encode a heartbeat reply for a given client `ref`.
-
- The resulting codec has no binary decoder; binary WebSocket frames are
- delivered to the app's `update` as a raw `Binary` event. Add a binary
- decoder with `with_binary_decoder`.
-
- Every outbound callback returns `Ok(frame)` or a structured `EncodeError`.
- Callbacks should only encode values, not send frames or perform other side
- effects. The runtime owns frame delivery and handles encoding failures.
+ Binary decoding, channel close frames, channel error frames, and topicless
+ event resolution default to disabled until enabled with the `with_*`
+ builders.
 
 <div class="api-entry-anchor" id="api-function-uses_topicless_events" aria-hidden="true"></div>
 
@@ -557,9 +506,7 @@ Build a codec without an inbound binary decoder.
 pub fn uses_topicless_events(Codec) -> Bool
 ```
 
-Whether the codec routes events without an explicit topic.
-
- Codec authors can use this to test `with_topicless_events`.
+Returns `True` if `codec` has topicless event routing enabled.
 
 <div class="api-entry-anchor" id="api-function-with_binary_decoder" aria-hidden="true"></div>
 
@@ -572,11 +519,11 @@ pub fn with_binary_decoder(
 ) -> Codec
 ```
 
-Add a binary decoder to a codec.
+Configures a binary frame decoder on `codec`.
 
- When set, the decoder converts binary WebSocket frames to a normalized
- `Inbound` via `decode_binary`. The app's `update` function does not receive
- a raw `Binary` event.
+ When configured, inbound binary WebSocket frames are decoded into `Inbound`
+ protocol messages instead of being delivered directly as raw `Binary`
+ socket events.
 
 <div class="api-entry-anchor" id="api-function-with_close_encoder" aria-hidden="true"></div>
 
@@ -589,15 +536,8 @@ pub fn with_close_encoder(
 ) -> Codec
 ```
 
-Add a topic-close encoder to a codec.
-
- When set, the runtime sends this frame when one of the client's topics
- terminates gracefully (leave, server shutdown, heartbeat
- eviction): `(join_ref, topic)`. Phoenix clients rely on `phx_close` to
- leave the joined state instead of waiting out push timeouts.
-
- Return `Ok(frame)` on success or `Error(encode_error)` on failure. Leaving
- this callback unconfigured is different from a configured callback failing.
+Configures an encoder for terminal channel-close frames (such as
+ `phx_close`).
 
 <div class="api-entry-anchor" id="api-function-with_error_encoder" aria-hidden="true"></div>
 
@@ -610,15 +550,8 @@ pub fn with_error_encoder(
 ) -> Codec
 ```
 
-Add a topic-error encoder to a codec.
-
- When set, the runtime sends this frame when one of the client's topics
- terminates abnormally (crashed or stopped with an error):
- `(join_ref, topic)`. Phoenix clients rely on `phx_error` to schedule an
- automatic rejoin.
-
- Return `Ok(frame)` on success or `Error(encode_error)` on failure. Leaving
- this callback unconfigured is different from a configured callback failing.
+Configures an encoder for terminal channel-error frames (such as
+ `phx_error`).
 
 <div class="api-entry-anchor" id="api-function-with_topicless_events" aria-hidden="true"></div>
 
@@ -628,11 +561,7 @@ Add a topic-error encoder to a codec.
 pub fn with_topicless_events(Codec) -> Codec
 ```
 
-Mark a codec's events as topicless.
+Enables topicless event routing on `codec`.
 
- Some framings, such as Socket.IO-style protocols, do not carry a per-frame
- topic. When set, an inbound event whose topic is empty is routed to the
- socket's single joined topic. The runtime drops it when the socket has
- zero or multiple joins.
- Topic-carrying codecs (like the Phoenix codec) must leave this off so
- the runtime rejects empty-topic frames instead of inferring a topic.
+ When enabled, an inbound event with an empty `""` topic resolves to the
+ connection's sole established channel.

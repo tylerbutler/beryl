@@ -1,6 +1,6 @@
 ---
 title: "beryl/snapshot"
-description: "A point-in-time snapshot of local runtime state."
+description: "Runtime occupancy and connection-count snapshots for `beryl.Sockets`."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,15 +14,7 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-A point-in-time snapshot of local runtime state.
-
- Snapshots are point-in-time values as observed by the runtime process
- servicing the request. Counts may lag in-flight connect and disconnect
- notifications that have not yet reached that process, so they are
- eventually consistent rather than exact at the instant of the call. They
- are intended for operational polling, not as an event stream. Start with
- roughly once-per-second polling or less, then measure the observation load
- for your workload.
+Runtime occupancy and connection-count snapshots for `beryl.Sockets`.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -54,7 +46,11 @@ A point-in-time snapshot of local runtime state.
 pub type Snapshot
 ```
 
-A point-in-time snapshot of local runtime state.
+Point-in-time counts of active connections, joined memberships, and active
+ topics for a `beryl` runtime.
+
+ Inspect with `connected_sockets`, `joined_socket_topic_pairs`, and
+ `active_topics`.
 
 <div class="api-entry-anchor" id="api-type-snapshoterror" aria-hidden="true"></div>
 
@@ -69,10 +65,7 @@ pub type SnapshotError {
 }
 ```
 
-Errors from a runtime snapshot request.
-
- Exhaustive matches must include `InvalidTimeout`, although `get` uses
- a fixed valid timeout.
+Errors returned by `get`.
 
 #### Constructors
 
@@ -82,7 +75,7 @@ Errors from a runtime snapshot request.
 RuntimeUnavailable
 ```
 
-The local socket runtime is not running.
+The runtime process is stopped, unreachable, or on another node.
 
 ##### `RequestTimedOut`
 
@@ -90,7 +83,7 @@ The local socket runtime is not running.
 RequestTimedOut
 ```
 
-The runtime did not process the request before the timeout.
+The runtime did not reply before the configured call timeout elapsed.
 
 ##### `AdmissionRejected`
 
@@ -98,7 +91,8 @@ The runtime did not process the request before the timeout.
 AdmissionRejected(overload.AdmissionError)
 ```
 
-The request did not enter the runtime queue.
+The router queue rejected the snapshot request (for example due to
+ overload or closure).
 
 ##### `InvalidTimeout`
 
@@ -106,7 +100,7 @@ The request did not enter the runtime queue.
 InvalidTimeout(timeout_milliseconds: Int)
 ```
 
-The internal request timeout was invalid; no request was admitted.
+The configured call timeout was zero or negative.
 
 ## Functions
 
@@ -118,7 +112,8 @@ The internal request timeout was invalid; no request was admitted.
 pub fn active_topics(Snapshot) -> Int
 ```
 
-Return the number of topics with at least one local joined socket.
+Returns the number of distinct topics with at least one established socket
+ membership in `snapshot`.
 
 <div class="api-entry-anchor" id="api-function-connected_sockets" aria-hidden="true"></div>
 
@@ -128,7 +123,7 @@ Return the number of topics with at least one local joined socket.
 pub fn connected_sockets(Snapshot) -> Int
 ```
 
-Return the number of sockets connected to the local runtime.
+Returns the number of currently connected sockets in `snapshot`.
 
 <div class="api-entry-anchor" id="api-function-get" aria-hidden="true"></div>
 
@@ -138,17 +133,8 @@ Return the number of sockets connected to the local runtime.
 pub fn get(beryl.Sockets) -> Result(Snapshot, SnapshotError)
 ```
 
-Request a snapshot from the local runtime.
-
- The request waits for about one second at most. During a runtime restart,
- this function returns `RuntimeUnavailable` or `RequestTimedOut`. A
- full runtime queue returns `AdmissionRejected`. A handle from another BEAM
- node returns `RuntimeUnavailable` without reading a local namesake.
- Neither condition panics. This API reports only the node represented by
- `sockets`; aggregate multi-node statistics outside beryl.
-
- Start with roughly once-per-second polling or less, then measure the
- observation load for your workload.
+Fetches a point-in-time `Snapshot` of connection and topic counts from
+ `sockets`.
 
 <div class="api-entry-anchor" id="api-function-joined_socket_topic_pairs" aria-hidden="true"></div>
 
@@ -158,9 +144,8 @@ Request a snapshot from the local runtime.
 pub fn joined_socket_topic_pairs(Snapshot) -> Int
 ```
 
-Return the number of joined socket/topic pairs.
-
- One socket joined to two topics contributes two pairs.
+Returns the total number of established `(socket, topic)` memberships in
+ `snapshot`.
 
 <div class="api-entry-anchor" id="api-function-queue" aria-hidden="true"></div>
 
@@ -170,4 +155,5 @@ Return the number of joined socket/topic pairs.
 pub fn queue(beryl.Sockets) -> Result(overload.Occupancy, overload.AdmissionError)
 ```
 
-Read local router admission accounting without waiting for a router turn.
+Returns a point-in-time `overload.Occupancy` snapshot of the runtime's
+ router work queue.

@@ -1,6 +1,6 @@
 ---
 title: "beryl/pubsub"
-description: "Distributed PubSub with Erlang `pg`"
+description: "Distributed topic-based PubSub backed by Erlang OTP `pg` process groups."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,83 +14,18 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Distributed PubSub with Erlang `pg`
+Distributed topic-based PubSub backed by Erlang OTP `pg` process groups.
 
- This module provides topic-based PubSub backed by Erlang's built-in `pg`
- module. Subscribers are tracked by process group, so messages are
- delivered to all connected nodes in the cluster.
+ Start a PubSub scope with `start(default_config())` or
+ `start(config_with_scope("my_scope"))`, create a process-bound
+ `Subscriber` with `subscriber`, subscribe with `join`/`leave`, receive
+ messages through a `process.Selector` with `selecting`, and publish with
+ `broadcast`, `broadcast_from`, `broadcast_from_socket`, or
+ `local_broadcast`.
 
- The payload is generic: `Pubsub(payload)` and `Message(payload)` carry
- whatever Gleam type a given scope is started with. A broadcast sends that
- value as a scope-tagged native BEAM term. There is no encoding step, even
- across nodes, because Erlang's distribution protocol marshals arbitrary
- terms. Use a `gleam/json` payload only when the data is also
- destined for a JSON-speaking client (e.g. relayed on to a WebSocket
- browser); payloads that never leave the cluster are cheaper and safer as
- plain Gleam types.
-
- ## Same-scope payload contract
-
- Payload compatibility is a caller obligation, not a runtime check. Every
- handle and subscriber for one scope, on every connected node, must use the
- same payload type and compatible native term representation. Repeated
- `start` calls for one scope do not create isolated instances. Different
- topics in that scope do not provide type isolation either.
-
- Give incompatible payload types distinct, fixed configuration scopes:
-
- ```gleam
- let assert Ok(numbers): Result(pubsub.Pubsub(Int), _) =
-   pubsub.start(pubsub.config_with_scope("my_app_numbers"))
- let assert Ok(text): Result(pubsub.Pubsub(String), _) =
-   pubsub.start(pubsub.config_with_scope("my_app_text"))
- ```
-
- These names are a fixed set of deployment constants, not names derived
- from requests or tenants. A type annotation on a handle does not register
- or validate a schema. Violating this contract can deliver a value of the
- wrong type or crash a subscriber. Only trusted BEAM peers may participate.
-
- ## Scope recovery and delivery
-
- Each node runs a shared beryl PubSub supervisor. Each scope has its own
- supervisor, membership registry, and `pg` process. The service outlives
- the process that calls `start`. A `pg` restart preserves the registry,
- which restores the topics of live local subscriber owners. Handles stay
- valid across the restart, and repeated joins still create one membership.
-
- Broadcasts are best-effort. During recovery, broadcasts and subscriber
- queries return `Error(ScopeRecovering)` until local replay restores the
- memberships of live owners. Queries do not wait for the membership actor:
- they read a readiness marker tied to its exact reconciled pg generation.
- After local replay they may still see partial remote membership.
- Broadcasts are not buffered
- or replayed, and `Ok(Nil)` does not confirm delivery. Each node must
- start its own scope; local recovery is not a cluster-wide readiness barrier.
-
- Startup and membership operations return typed errors during
- service failure or recovery. A failed or timed-out join or leave may have
- recorded its intent; failure does not roll it back. Retrying is idempotent.
- See `start` for startup conflicts and loss of the membership registry.
-
- ## Quick start
-
- ```gleam
- let assert Ok(pubsub_handle) = pubsub.start(pubsub.default_config())
-
- // Sending: broadcast to all subscribers of a topic
- pubsub.broadcast(pubsub_handle, "room:lobby", "new_msg", "hello")
-
- // Receiving: create a `subscriber`, join topics, and fold its
- // `selecting` into an actor's own `Selector`. `RemoteBroadcast` here is
- // the actor's own message constructor that wraps a `pubsub.Message`.
- let subscriber = pubsub.subscriber(pubsub_handle)
- pubsub.join(subscriber, "room:lobby")
- let selector =
-   process.new_selector()
-   |> process.select(subject)
-   |> pubsub.selecting(subscriber, RemoteBroadcast)
- ```
+ Broadcasts are delivered between BEAM nodes as a raw 5-element tuple
+ `{scope, topic, event, payload, from}` so remote members in the same `pg`
+ scope receive messages directly.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -142,25 +77,7 @@ pub type Message(a) {
 }
 ```
 
-A PubSub message delivered to subscribers.
-
- This type is transparent. Subscribers can inspect the topic, event,
- payload, and sender metadata in their process mailbox.
-
- #### Frozen wire contract
-
- beryl sends broadcasts **raw between nodes** through `pg` as a five-element
- tuple. The PubSub scope atom comes first. The four message fields follow in
- order. This scope-tagged tuple format is the frozen wire contract for each
- `payload` type. The contract also applies to `PubsubFrom`.
-
- Payloads travel as native terms, not in a self-describing format such as
- JSON. A change to the *structure* of your `payload` type is therefore a wire
- change. Add your own version, for example an explicit `v` field, if the
- structure must change during a rolling upgrade. Receive broadcasts with
- `selecting`. It adds the subscriber's raw mailbox messages to a typed
- `Selector` under the same-scope payload contract. It does not validate
- field types or payloads. Do not match the raw process message yourself.
+Message delivered to subscribed processes on a topic broadcast.
 
 <div class="api-entry-anchor" id="api-type-pubsub" aria-hidden="true"></div>
 
@@ -170,18 +87,7 @@ A PubSub message delivered to subscribers.
 pub type Pubsub(a)
 ```
 
-A running PubSub instance.
-
- This handle is opaque. Callers cannot forge pg scopes or depend on the
- runtime representation. `payload` sets the Gleam type for every `Message`
- sent through this instance. The scope identifies the runtime instance.
- All handles for one scope, across all connected nodes, must use the same
- payload type and compatible native term representation. This is a caller
- obligation, not a runtime-enforced guarantee.
-
- Keep this handle on its origin node. Membership, broadcast, and subscriber
- queries from another node return `MembershipCallFailed(CallUnavailable)`.
- Start the same scope on each node instead of moving handles between nodes.
+Handle to a running `pg`-backed PubSub scope typed by its message `payload`.
 
 <div class="api-entry-anchor" id="api-type-pubsubconfig" aria-hidden="true"></div>
 
@@ -191,10 +97,9 @@ A running PubSub instance.
 pub type PubsubConfig
 ```
 
-PubSub configuration.
+Opaque configuration for starting a `Pubsub` instance.
 
- Build with `default_config` or `config_with_scope` so the underlying pg
- scope representation can evolve without exposing record fields.
+ Construct with `default_config` or `config_with_scope`.
 
 <div class="api-entry-anchor" id="api-type-pubsuberror" aria-hidden="true"></div>
 
@@ -210,10 +115,7 @@ pub type PubsubError {
 }
 ```
 
-A PubSub operation could not complete.
-
- Failed or timed-out mutations may already have recorded their intent.
- Retrying join and leave is idempotent; errors do not roll intent back.
+Errors returned by PubSub startup, membership changes, and broadcasts.
 
 #### Constructors
 
@@ -223,7 +125,7 @@ A PubSub operation could not complete.
 StartupFailed(error.OperationFailure)
 ```
 
-The node-owned scope could not start or attach; retains the native failure.
+Starting the supervised `pg` scope or membership registry failed.
 
 ##### `MembershipCallFailed`
 
@@ -231,7 +133,7 @@ The node-owned scope could not start or attach; retains the native failure.
 MembershipCallFailed(error.CallError)
 ```
 
-A call to the scope's membership registry failed.
+A synchronous call to the local membership registry actor failed.
 
 ##### `ScopeRecovering`
 
@@ -239,7 +141,7 @@ A call to the scope's membership registry failed.
 ScopeRecovering
 ```
 
-The scope has not finished restoring live local memberships.
+The `pg` scope restarted and is currently replaying memberships.
 
 ##### `PgUnavailable`
 
@@ -247,7 +149,7 @@ The scope has not finished restoring live local memberships.
 PgUnavailable(error.OperationFailure)
 ```
 
-An operation on the scope's `pg` process failed; retains the native failure.
+A `pg` query or operation failed.
 
 ##### `OwnerNotLocal`
 
@@ -255,7 +157,7 @@ An operation on the scope's `pg` process failed; retains the native failure.
 OwnerNotLocal
 ```
 
-The requested subscriber owner belongs to another BEAM node.
+The subscriber's owner PID does not live on the local BEAM node.
 
 <div class="api-entry-anchor" id="api-type-pubsubfrom" aria-hidden="true"></div>
 
@@ -272,9 +174,7 @@ pub type PubsubFrom {
 }
 ```
 
-Identifies the sender of a broadcast.
-
- Part of the frozen wire contract described on `Message`.
+Identifies the sender of a PubSub `Message`.
 
 #### Constructors
 
@@ -284,7 +184,7 @@ Identifies the sender of a broadcast.
 System
 ```
 
-The broadcast came from the system and has no sender PID.
+Broadcast originated from the system with no excluded sender process.
 
 ##### `FromPid`
 
@@ -292,7 +192,7 @@ The broadcast came from the system and has no sender PID.
 FromPid(process.Pid)
 ```
 
-The broadcast came from a specific process.
+Broadcast originated from `Pid`, which was excluded from delivery.
 
 ##### `FromSocket`
 
@@ -303,7 +203,7 @@ FromSocket(
 )
 ```
 
-The broadcast came from a process and must exclude a socket ID.
+Broadcast originated from a socket (`String` socket ID) hosted by `Pid`.
 
 <div class="api-entry-anchor" id="api-type-subscriber" aria-hidden="true"></div>
 
@@ -313,15 +213,8 @@ The broadcast came from a process and must exclude a socket ID.
 pub type Subscriber(a)
 ```
 
-A typed subscription handle owned by a single process.
-
- A `Subscriber` contains the pg scope and owning process. It also carries
- the payload type at compile time. Join it to any number of topics with
- `join`. One `selecting` call receives their frozen raw `Message(payload)`
- records as typed values.
-
- Create it in the receiving process, such as an actor's initializer.
- A `Subject` delivers messages only to its owner.
+Process-bound subscription handle for joining topics, leaving topics, and
+ selecting incoming PubSub messages.
 
 ## Functions
 
@@ -338,12 +231,8 @@ pub fn broadcast(
 ) -> Result(Nil, PubsubError)
 ```
 
-Broadcast a message to all topic subscribers on all nodes.
-
- Registry and scope failures are returned before sending. Success means
- best-effort dispatch, not confirmed delivery.
- This does not wait for the registry actor; local recovery returns
- `ScopeRecovering` until memberships have been replayed.
+Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
+ the cluster, tagging `from` as `System`.
 
 <div class="api-entry-anchor" id="api-function-broadcast_from" aria-hidden="true"></div>
 
@@ -359,7 +248,8 @@ pub fn broadcast_from(
 ) -> Result(Nil, PubsubError)
 ```
 
-Broadcast a message to all subscribers except a specific PID.
+Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
+ the cluster except `from`, tagging `from` as `FromPid(from)`.
 
 <div class="api-entry-anchor" id="api-function-broadcast_from_socket" aria-hidden="true"></div>
 
@@ -376,9 +266,9 @@ pub fn broadcast_from_socket(
 ) -> Result(Nil, PubsubError)
 ```
 
-Broadcast a message to all subscribers except a process.
-
- Preserve a socket ID that receiving runtimes must exclude locally.
+Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
+ the cluster except `from`, tagging `from` as
+ `FromSocket(from, except_socket_id)`.
 
 <div class="api-entry-anchor" id="api-function-config_with_scope" aria-hidden="true"></div>
 
@@ -388,28 +278,10 @@ Broadcast a message to all subscribers except a process.
 pub fn config_with_scope(String) -> PubsubConfig
 ```
 
-Create a PubSub configuration with a custom scope name.
+Returns a `PubsubConfig` using `name` as the `pg` scope atom.
 
- The scope name is converted to an Erlang atom via `binary_to_atom`.
- Atoms are never garbage-collected, so the scope name must be a
- **static deployment or configuration value from a fixed set**. Never use raw
- user-derived, per-request, per-tenant, database-derived, or otherwise
- high-cardinality runtime input. A deployment-controlled value
- is acceptable only when validated or selected from a fixed set.
- A malicious or high-cardinality source can exhaust the BEAM atom table
- and crash the VM.
-
- ```gleam
- // Correct: static deployment constant
- pubsub.config_with_scope("my_app_pubsub")
-
- // Correct: deployment-controlled and selected from a fixed set
- // pubsub.config_with_scope(config.pubsub_scope())
-
- // WRONG: never do this
- // pubsub.config_with_scope(user_request.tenant_id)
- // pubsub.config_with_scope(database_row.name)
- ```
+ Converts `name` into an Erlang atom via `atom.create`; use static or fixed
+ scope names rather than arbitrary user-supplied strings.
 
 <div class="api-entry-anchor" id="api-function-default_config" aria-hidden="true"></div>
 
@@ -419,7 +291,7 @@ Create a PubSub configuration with a custom scope name.
 pub fn default_config() -> PubsubConfig
 ```
 
-Create a default PubSub configuration with scope `beryl_pubsub`.
+Returns a `PubsubConfig` using the default `"beryl_pubsub"` `pg` scope.
 
 <div class="api-entry-anchor" id="api-function-describe_error" aria-hidden="true"></div>
 
@@ -429,7 +301,7 @@ Create a default PubSub configuration with scope `beryl_pubsub`.
 pub fn describe_error(PubsubError) -> String
 ```
 
-Describe an operation failure, preserving length-limited underlying diagnostics.
+Formats a `PubsubError` as a human-readable string.
 
 <div class="api-entry-anchor" id="api-function-join" aria-hidden="true"></div>
 
@@ -442,19 +314,8 @@ pub fn join(
 ) -> Result(Nil, PubsubError)
 ```
 
-Join a topic so this subscriber receives broadcasts sent to it.
-
- A subscriber can join many topics. All topics deliver to its owner's
- mailbox. Repeated or concurrent joins create one membership per owner
- process, scope, and topic, including joins through different handles.
- Each broadcast delivers once to that owner, and subscriber counts include
- it once.
-
- The registry retains the membership through `pg` restarts and removes it
- when its owner exits. During recovery this call can return `ScopeRecovering`
- or `PgUnavailable`. Actor-call failures return `MembershipCallFailed`.
- The call uses a five-second registry timeout; an error or timeout does not
- roll back intent already recorded by the registry. Retrying is idempotent.
+Subscribes `subscriber`'s bound process to `topic` synchronously through
+ the local membership registry.
 
 <div class="api-entry-anchor" id="api-function-leave" aria-hidden="true"></div>
 
@@ -467,15 +328,8 @@ pub fn leave(
 ) -> Result(Nil, PubsubError)
 ```
 
-Leave a topic previously joined with `join`.
-
- One call removes the owner's membership for this scope and topic, even
- after repeated joins through different handles. Repeated leaves are
- harmless. Other owners, scopes, and topics are unaffected.
-
- A leave removes recovery intent as well as live membership. Like `join`,
- it returns a typed error during recovery or after a five-second timeout.
- A failed call may still take effect; retrying is idempotent.
+Unsubscribes `subscriber`'s bound process from `topic` synchronously
+ through the local membership registry.
 
 <div class="api-entry-anchor" id="api-function-local_broadcast" aria-hidden="true"></div>
 
@@ -490,7 +344,8 @@ pub fn local_broadcast(
 ) -> Result(Nil, PubsubError)
 ```
 
-Broadcast a message only to subscribers on the current node.
+Broadcasts `event` with `payload` to subscribers of `topic` on the local
+ BEAM node only, tagging `from` as `System`.
 
 <div class="api-entry-anchor" id="api-function-selecting" aria-hidden="true"></div>
 
@@ -504,27 +359,8 @@ pub fn selecting(
 ) -> process.Selector(a)
 ```
 
-Add a subscriber's PubSub message delivery to a `Selector`, alongside a
- process's own subjects.
-
- `pg` tracks bare pids, so broadcasts arrive as raw process messages.
- `selecting` validates the subscriber's scope tag and four-field arity
- before it recovers the compile-time payload type. It does not validate
- topic, event, sender, or payload field types. Add it once. Every joined
- topic uses the same mailbox.
-
- Subscribers for different scopes may safely use different payload types in
- one process. All subscribers for the same scope must use the same payload
- type.
-
- ```gleam
- let subscriber = pubsub.subscriber(pubsub_handle)
- pubsub.join(subscriber, "room:lobby")
- let selector =
-   process.new_selector()
-   |> process.select(subject)
-   |> pubsub.selecting(subscriber, RemoteBroadcast)
- ```
+Extends `selector` to receive PubSub `Message(payload)` records for
+ `subscriber`'s scope and map them with `transform`.
 
 <div class="api-entry-anchor" id="api-function-start" aria-hidden="true"></div>
 
@@ -534,32 +370,8 @@ Add a subscriber's PubSub message delivery to a `Selector`, alongside a
 pub fn start(PubsubConfig) -> Result(Pubsub(a), PubsubError)
 ```
 
-Start a PubSub instance.
-
- This starts or attaches to a node-owned supervised scope. Repeated calls
- share its membership registry; the first caller does not own its lifetime.
- The registry restores live local subscriptions after a `pg` process restart.
- Each participating node must start the same scope.
-
- Startup errors return `StartupFailed` with the native reason. A scope
- already owned by an external `pg` process is a startup conflict; beryl does
- not adopt or stop it. Startup waits for supervision and local membership
- reconciliation, but can fail if the service is recovering.
-
- Loss of the registry itself, including supervisor restart-intensity
- exhaustion, invalidates existing handles. Their membership, broadcast, and
- subscriber-query calls return `MembershipCallFailed` rather than silently
- using an empty replacement.
- Call `start` again, create new subscribers, and rejoin their topics.
- This is not persistent storage across service or node failure.
-
- `payload` is fixed by how the returned value is used or annotated at the
- call site. For example, annotate the successful handle as
- `Pubsub(MySyncPayload)`.
- Starting the same scope again returns another handle to the same runtime
- instance, so every use of that scope must choose the same payload type.
- These calls do not create isolated instances or check payload compatibility.
- Use distinct, fixed scopes for incompatible types, as in the module example.
+Starts (or attaches to) the supervised `pg` scope configured in `config`
+ and waits until its membership registry is ready.
 
 <div class="api-entry-anchor" id="api-function-subscriber" aria-hidden="true"></div>
 
@@ -569,15 +381,7 @@ Start a PubSub instance.
 pub fn subscriber(Pubsub(a)) -> Subscriber(a)
 ```
 
-Create a subscription handle owned by the current process.
-
- Call this function from the process that will receive broadcasts, such as
- an actor initializer or test process. Then join topics and add `selecting`
- to that process's `Selector`.
-
- A process may create subscribers for multiple scopes and payload types.
- `selecting` uses each subscriber's scope to keep their raw mailbox messages
- separate.
+Creates a `Subscriber` bound to `process.self()` on `pubsub_instance`.
 
 <div class="api-entry-anchor" id="api-function-subscriber_count" aria-hidden="true"></div>
 
@@ -590,7 +394,7 @@ pub fn subscriber_count(
 ) -> Result(Int, PubsubError)
 ```
 
-Return the number of topic subscribers on all nodes.
+Returns the count of cluster-wide `pg` subscribers for `topic`.
 
 <div class="api-entry-anchor" id="api-function-subscribers" aria-hidden="true"></div>
 
@@ -603,9 +407,4 @@ pub fn subscribers(
 ) -> Result(List(process.Pid), PubsubError)
 ```
 
-Return all topic subscribers on all nodes.
-
- Recovery and registry failures are errors, not empty subscriber lists.
- The query does not message or wait for the registry actor. Local recovery
- returns `ScopeRecovering` until the original registry has reconciled the
- current pg generation; remote membership may still be partial afterwards.
+Returns the PIDs of all cluster-wide `pg` subscribers for `topic`.

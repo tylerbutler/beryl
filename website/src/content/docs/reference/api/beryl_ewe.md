@@ -1,6 +1,6 @@
 ---
 title: "beryl_ewe"
-description: "Ewe WebSocket transport for beryl"
+description: "WebSocket transport adapter connecting Ewe servers to `beryl`."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,27 +14,19 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Ewe WebSocket transport for beryl
+WebSocket transport adapter connecting Ewe servers to `beryl`.
 
- This module provides the bridge between Ewe's native WebSocket handling
- and the beryl runtime using Ewe request and response types directly.
+ Delegates path matching, origin checks, protocol version validation,
+ connection limits, `on_connect` authorization, frame sizing, rate limiting,
+ and outbound write accounting to `beryl/transport/server`.
 
- It mirrors the `beryl_mist` package: the two transports expose the same
- handler API, so an integrator can run beryl sockets on either web server
- by choosing the matching transport package.
-
- Transport configuration (path, `on_connect` authentication, origin
- policy) lives in `beryl/transport/server`; build a
- `server.TransportConfig` with its config builders and pass it to
- [`handler`](#handler) or [`upgrade`](#upgrade). This module supplies only
- the Ewe-specific glue: the WebSocket upgrade call, frame sending, and
- peer IP extraction.
-
- The default origin policy, `beryl/transport/origin.SameAuthority`,
- compares host and explicit port, ignores scheme, and admits requests without `Origin`.
- It does not normalize default ports or trust forwarded-host headers.
- Use `server.with_allowed_origins` for exact scheme/host/port matching;
- that policy rejects requests without `Origin`.
+ Supports both HTTP/1.1 WebSocket upgrades and HTTP/2 extended `CONNECT`
+ streams. For `CONNECT` requests without a `Host` header, populates `host`
+ from the request authority so origin checks evaluate the same authority.
+ For admitted `CONNECT` streams, spawns an unlinked watcher that terminates
+ the connection process if its runtime exits while a write is blocked.
+ Peer IP extraction supports TCP sockets and returns `Error(Nil)` for Unix
+ domain sockets.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -60,24 +52,12 @@ pub fn handler(
 ) -> fn(request.Request(connection.Connection)) -> response.Response(ewe.Body)
 ```
 
-Build a combined request handler that serves both WebSocket upgrades and
- regular HTTP from a single Ewe listener.
+Builds an Ewe request handler that routes WebSocket upgrade and HTTP/2
+ `CONNECT` requests through `upgrade` and forwards all other requests to
+ `http_fallback`.
 
- The returned function inspects and routes each request:
- - It passes WebSocket upgrade and CONNECT requests for the socket path to
-   [`upgrade`](#upgrade), which also runs any `on_connect` callback.
-   Ewe validates the HTTP/1 handshake or HTTP/2 extended CONNECT protocol.
- - It passes all other requests to `http_fallback`. This includes non-upgrade
-   requests and upgrades for a different path.
-
- This removes the need to write an upgrade guard:
-
- ```gleam
- ewe_transport.handler(sockets, server.default_config("/socket"), http_handler)
- |> ewe.new
- |> ewe.listening(on: 8000)
- |> ewe.start
- ```
+ Requests whose path does not match `config` also fall through to
+ `http_fallback`.
 
 <div class="api-entry-anchor" id="api-function-upgrade" aria-hidden="true"></div>
 
@@ -92,36 +72,14 @@ pub fn upgrade(
 ) -> response.Response(ewe.Body)
 ```
 
-Upgrade a request to WebSocket if it matches the configured path.
+Attempts to upgrade `request` into a `beryl` WebSocket connection on
+ `sockets` using `config`.
 
- Usage in your Ewe handler:
- ```gleam
- fn handle_request(http_request: Request(Connection), sockets: Sockets) -> Response(Body) {
-   use <- ewe_transport.upgrade(http_request, sockets, server.default_config("/socket"))
-   // Fall through to regular HTTP routing
-   case request.path_segments(http_request) {
-     [] -> index_page()
-     _ -> response.new(404) |> response.set_body(ewe.Empty)
-   }
- }
- ```
+ Calls `next` when `request.path` does not match the path configured in
+ `config`. Returns an empty HTTP error response (`ewe.Empty`) when origin,
+ protocol version, client IP, connection limit, or `on_connect` checks reject
+ the upgrade.
 
- Path matching, origin policy, `?vsn` version negotiation, connection
- limits (per-IP and per beryl system on the current node, rejected with
- `429 Too Many Requests`), and the `on_connect` callback use the shared
- admission pipeline. See
- `beryl/transport/server.upgrade` for the full contract. Enforcement
- defaults to the real TCP peer IP; forwarded headers are ignored. Use
- `server.with_client_ip_extractor` only with an explicit trusted-proxy
- policy. With either per-IP control enabled, address failures reject with
- 403 before admission. Without either control, an address is not required.
-
- HTTP/2 extended CONNECT uses Ewe's parsed `:authority` for origin checks
- when there is no `Host` header.
-
- Each admitted HTTP/2 WebSocket monitors its captured beryl runtime outside
- the frame handler. Failed admission uses the normal close path without
- starting this watcher. If the admitted runtime exits, the stream worker is
- killed even when a write is blocked by flow control. Ewe resets that stream and discards
- its unsent buffered output without closing the shared HTTP/2 connection.
- This is runtime-exit cancellation, not a general write deadline.
+ For HTTP/2 `CONNECT` requests that omit the `host` header, populates `host`
+ from `request.host` (and `request.port` when present) before delegating to
+ `beryl/transport/server.upgrade`.
