@@ -5,32 +5,38 @@ description: Six runnable beryl examples, from the channel showcase to a Durable
 
 Six runnable applications in the
 [`examples/`](https://github.com/tylerbutler/beryl/tree/main/examples)
-directory pair a server with a browser frontend. Five use a Gleam/BEAM
-backend; one runs the channel protocol in a Cloudflare Durable Object. The
+directory pair a server with a browser frontend. Five run on Gleam and the
+BEAM; one runs the channel protocol inside a Cloudflare Durable Object. The
 directory also contains the live-poll tutorial, a load-test server, and shared
 example helpers.
 
-The installed package does not include the examples. Clone the repository:
+The installed packages do not include the examples. Clone the repository and
+fetch dependencies once from the root:
 
 ```bash
 git clone https://github.com/tylerbutler/beryl.git
 cd beryl
+just deps
 ```
+
+If you do not use `just` and only want to run an Erlang-only example
+(`showcase`, `cursors`, or `chatrooms`), run `gleam deps download` inside that
+example directory instead.
 
 ## Choose an example
 
 | Starting point | Go here |
 |---|---|
-| I want to run my first beryl app | [Run the live poll](/quick-start/) |
-| I want to learn how the app works | [Build a live poll](/tutorial/) |
-| I want several channel handlers in one app | [Showcase](#showcase) |
-| I want live cursors | [Collaborative cursors](#collaborative-cursors) |
-| I want auth, join validation, or groups | [Chat rooms](#chat-rooms) |
-| I want collaborative documents or CRDT conflicts | [Collaborative documents](#collaborative-documents) |
-| I want cookie-based sessions with Lustre | [Lustre session authentication](#lustre-session-authentication) |
-| I want to host channels on Cloudflare | [Durable Object channels](#durable-object-channels) |
-| I want to understand the dispatch API | [Raw dispatch guide](/guides/dispatch/) |
-| I want to add presence to my app | [Presence guide](/guides/presence/) |
+| Run a working beryl app first | [Run the live poll](/quick-start/) |
+| Learn how a channel app fits together | [Build a live poll](/tutorial/) |
+| Compose several channel handlers in one app | [Showcase](#showcase) |
+| Stream live cursors and reactions | [Collaborative cursors](#collaborative-cursors) |
+| Add auth, join validation, or groups | [Chat rooms](#chat-rooms) |
+| Build collaborative documents with CRDT conflicts | [Collaborative documents](#collaborative-documents) |
+| Reuse cookie sessions with Lustre | [Lustre session authentication](#lustre-session-authentication) |
+| Host channels on Cloudflare Durable Objects | [Durable Object channels](#durable-object-channels) |
+| Track live users with `beryl/presence` | [Live-poll presence chapter](/tutorial/track-live-viewers-with-presence/) and [Presence guide](/guides/presence/) |
+| Route everything in one `update` function | [Raw dispatch guide](/guides/dispatch/) |
 
 The [live-poll tutorial](/tutorial/track-live-viewers-with-presence/)
 (`examples/live_poll`) tracks live viewers with `beryl/presence`. The
@@ -44,10 +50,10 @@ replication details, see the [presence guide](/guides/presence/).
 
 **Source**: [`examples/showcase`](https://github.com/tylerbutler/beryl/tree/main/examples/showcase)
 
-This example uses one socket runtime and three topic families. The
-`beryl/channel` API combines cursor, chat room, and shared document handlers in
-one supervised socket system. It does not need a socket-wide model or a custom
-router.
+One socket runtime hosts multiple topic families behind a single landing page.
+The `beryl/channel` API composes lobby, cursor, chat room, and shared document
+handlers in one supervised socket system without a socket-wide model or a
+custom router.
 
 ```bash
 cd examples/showcase
@@ -59,24 +65,24 @@ gleam run
 
 | Feature | How it's used |
 |---|---|
-| **Channel composition** | One `channel.supervised` handler table owns `cursor:*`, `room:*`, and the `document:` prefix |
+| **Channel composition** | One `channel.supervised` handler table owns `lobby`, `cursor:*`, `room:*`, and `document:*` |
 | **Per-channel state** | Each joined topic keeps its own private state; the layer prunes it on close |
 | **Join and close actions** | Join and termination callbacks return actions that beryl runs in list order |
-| **Per-pattern rate limits** | `with_topic_rate` gives cursor traffic a higher limit than chat and document traffic |
+| **Per-pattern rate limits** | `with_topic_rate` gives `cursor:*` a higher limit than `room:*` and `document:*:*` |
 | **Shared session presence** | One `session_presence` tracker serves cursors and chat, publishing snapshots asynchronously |
-| **Single WebSocket endpoint** | Every embedded app shares `/socket/websocket` |
+| **Single WebSocket endpoint** | Every demo connects to `/socket/websocket` |
 
 ### How it fits together
 
 ```text
-Browser (Phoenix JS clients across /cursors, /chat, /docs)
+Browser (Phoenix JS clients across /cursors and /chat)
   │  WebSocket (Phoenix wire protocol)
 Server (Gleam)
-  ├── Ewe HTTP — serves the landing page and each example UI
-  ├── beryl/channel — handler table owning cursor:*, room:*, document:
-  ├── per-channel state — private to each joined topic
-  ├── session presence — shared across cursors and chat
-  └── groups + doc store — example-specific state
+  ├── Ewe HTTP: serves the landing page and demo UIs
+  ├── beryl/channel: handler table owning lobby, cursor:*, room:*, document:*
+  ├── per-channel state: private to each joined topic
+  ├── session presence: shared across cursors and chat
+  └── groups + doc store: example-specific state
 ```
 
 ---
@@ -85,8 +91,8 @@ Server (Gleam)
 
 **Source**: [`examples/cursors`](https://github.com/tylerbutler/beryl/tree/main/examples/cursors)
 
-Move your mouse to send its position in real time. Open the app in multiple
-browser tabs to see other cursors.
+Move your mouse to share its position across open browser tabs, and click the
+canvas to send animated reactions to everyone in the room.
 
 ```bash
 cd examples/cursors
@@ -99,11 +105,11 @@ gleam run
 | Feature | How it's used |
 |---|---|
 | **Raw dispatch** | One socket-wide model handles the `cursor:*` topic family |
-| **Topic routing** | The update function matches `cursor:*` directly with `beryl/topic` |
-| **Session presence (ETS)** | The `session_presence` tracker stores connected users and their username + color metadata in ETS |
-| **`BroadcastFrom`** | Sends cursor moves to all *other* clients, excluding the sender |
-| **Rate limiting** | `beryl.with_message_rate` throttles high-frequency cursor events |
-| **WebSocket transport** | `beryl_ewe.upgrade` handles the socket path and passes other requests to the cursor router |
+| **Topic routing** | `update` matches `cursor:*` with `beryl/topic` |
+| **Session presence (ETS)** | The `session_presence` tracker stores connected users with their username and color metadata in ETS |
+| **`BroadcastFrom`** | Sends cursor moves and click reactions to every other client in the room, excluding the sender |
+| **Rate limiting** | `beryl.with_frame_rate` and `beryl.with_message_rate` throttle high-frequency cursor events |
+| **WebSocket transport** | `beryl_ewe.upgrade` handles `/socket/websocket` and passes other requests to the cursor router |
 | **Phoenix JS client** | Frontend uses the official `phoenix` package over the standard wire protocol |
 
 ### How it fits together
@@ -112,9 +118,9 @@ gleam run
 Browser (vanilla JS + Phoenix JS client)
   │  WebSocket (Phoenix wire protocol)
 Server (Gleam)
-  ├── Ewe HTTP — serves HTML + static files
-  ├── beryl app dispatch — cursor:* topics, BroadcastFrom for positions
-  └── session_presence — ETS-backed user tracking
+  ├── Ewe HTTP: serves HTML + static files
+  ├── beryl raw dispatch: cursor:* topics, BroadcastFrom for positions and reactions
+  └── session_presence: ETS-backed user tracking
 ```
 
 ---
@@ -137,30 +143,33 @@ gleam run
 Open `http://localhost:8001/phoenix` in two tabs to try the chat from the
 [Phoenix Channels guide](https://phoenix.hexdocs.pm/channels.html#tying-it-all-together)
 against beryl. Your browser needs internet access to load the official
-`phoenix@1.8.17` client from `unpkg.com`. Send a message in either tab. It
-should appear in both, including the one you sent it from.
+`phoenix@1.8.17` client from `unpkg.com`. Send a message in either tab to see
+it appear in both, including the tab that sent it.
 
-The client uses a separate public endpoint, `/phoenix/socket`, with no
-adapter or custom serializer. It joins `room:lobby` and sends `new_msg`
-with a `{body}` payload. The endpoint rejects joins to other rooms. See the
+The client connects through a separate public endpoint, `/phoenix/socket` (the
+Phoenix JavaScript client appends `/websocket` to reach
+`/phoenix/socket/websocket`), with no adapter or custom serializer. It joins
+`room:lobby`, sends `new_msg` with a `{body}` payload, and rejects joins to
+other rooms. See the
 [example README](https://github.com/tylerbutler/beryl/tree/main/examples/chatrooms#run-the-official-phoenix-channels-tutorial)
 to compare the beryl and Phoenix servers.
 
 ### Features used
 
-This example uses parts of the beryl API that the cursor example does not use:
+Chat rooms exercises authentication, join rejection, replies, and groups
+alongside `beryl/channel`:
 
 | Feature | How it's used |
 |---|---|
-| **`on_connect` auth** | Token query param validated before WebSocket upgrade is accepted |
-| **`channel.reject`** | Rooms reject joins when full (20-user cap) or when room doesn't exist |
-| **`channel.reply_ok`** | Delivery of `new_msg` confirmed with an ok-status `phx_reply` |
-| **Coded error replies** | Empty messages rejected with HTTP-style code 422 in the reply payload |
+| **`on_connect` auth** | Validates the token query param before accepting the WebSocket upgrade |
+| **`channel.reject`** | Rooms reject joins when full (20-user cap) or when a room does not exist |
+| **`channel.reply_ok`** | Confirms `new_msg` delivery with an ok-status `phx_reply` |
+| **Coded error replies** | Rejects empty messages with HTTP-style code 422 in the reply payload |
 | **Groups** | Three rooms (`general`, `random`, `help`) in a group named `public` |
 | **Session presence (ETS)** | The `session_presence` tracker stores online users and typing metadata in ETS |
-| **System messages** | "user joined" / "user left" broadcasts from join and termination actions |
+| **System messages** | "user joined" and "user left" broadcasts from join and termination actions |
 | **Multiple topics** | `lobby` and `room:*` handlers compose in one `channel.supervised` table |
-| **Rate limiting** | `with_join_rate` (5/sec) and `with_channel_rate` (10/sec/channel) |
+| **Rate limiting** | `with_frame_rate`, `with_message_rate`, `with_join_rate` (5/sec), and `with_channel_rate` (10/sec/channel) |
 
 ### How it fits together
 
@@ -168,11 +177,11 @@ This example uses parts of the beryl API that the cursor example does not use:
 Browser (vanilla JS + Phoenix JS client, token auth)
   │  WebSocket (Phoenix wire protocol, ?token=beryl-demo)
 Server (Gleam)
-  ├── Ewe HTTP — static files, /api/rooms
-  ├── Ewe WebSocket transport — on_connect validates token
-  ├── beryl/channel — lobby + room:* handlers
-  ├── beryl groups — "public" group → general, random, help
-  └── session_presence — ETS-backed online users + typing indicators
+  ├── Ewe HTTP: static files, /api/rooms
+  ├── Ewe WebSocket transport: on_connect validates token
+  ├── beryl/channel: lobby + room:* handlers
+  ├── beryl groups: "public" group → general, random, help
+  └── session_presence: ETS-backed online users + typing indicators
 ```
 
 ### Channel events
@@ -183,9 +192,10 @@ Server (Gleam)
 | Client → Server | `typing` | Start typing indicator |
 | Client → Server | `stop_typing` | Stop typing indicator |
 | Server → Client | `new_msg` | Broadcast message `{text, username, color, type, timestamp}` |
-| Server → Client | `phx_reply` (push ref) | Reply to a client push — used for both delivery acknowledgment and validation errors. The demo returns validation failures with `channel.reply_ok`, so their wire status is still `ok`; the response payload (`{code, error}`) represents the domain validation error. |
+| Server → Client | `phx_reply` (push ref) | Reply to a client push for delivery acknowledgment or validation errors. The demo returns validation failures with `channel.reply_ok`, so their wire status stays `ok` and the payload (`{code, error}`) represents the validation error. |
 | Server → Client | `presence_list` | Updated online user list |
 | Server → Client | `typing` | Typing indicator update |
+| Server → Client | `rooms_changed` | Broadcast on `lobby` after room membership changes so clients refresh `/api/rooms` |
 
 ---
 
@@ -193,12 +203,12 @@ Server (Gleam)
 
 **Source**: [`examples/collab_docs`](https://github.com/tylerbutler/beryl/tree/main/examples/collab_docs)
 
-This shared document editor merges block state in each client with a CRDT. It
-uses beryl as an unordered real-time transport.
+This shared document editor merges block state in each browser with a CRDT,
+using beryl as an unordered real-time transport.
 
 ```bash
-just deps
-cd examples/collab_docs && gleam run
+cd examples/collab_docs
+gleam run
 # Open http://localhost:8002 in multiple browser tabs
 ```
 
@@ -207,10 +217,11 @@ cd examples/collab_docs && gleam run
 | Feature | How it's used |
 |---|---|
 | **Multi-segment topics** | The `document:*` handler claims the prefix, then validates each `document:<tenant>:<document>` topic on join |
+| **Join-level tenant auth** | Verifies an HMAC-signed tenant `token` in the join payload before admitting the socket, and caps `sync_state` payloads at 65,536 bytes |
 | **Client-side CRDT merge** | Browser state uses `lattice_core`, `lattice_maps`, and `lattice_registers` with `ORMap(MVRegister(String))` document blocks |
 | **Unordered real-time transport** | beryl broadcasts document updates while the CRDT handles merge convergence |
 | **Late joiner cache** | Server returns cached merged state in the join reply for new clients |
-| **Conflict resolution UI** | Concurrent edits to the same block render explicit conflict cards with all versions |
+| **Conflict resolution UI** | Concurrent edits to the same block render explicit conflict cards with every version |
 
 ### How it fits together
 
@@ -218,10 +229,10 @@ cd examples/collab_docs && gleam run
 Browser (vanilla JS + Phoenix JS client + lattice CRDT packages)
   │  WebSocket (Phoenix wire protocol)
 Server (Gleam)
-  ├── Ewe HTTP — serves HTML + static files
-  ├── beryl/channel — document:* handler with tenant/document validation
-  ├── document cache — merged state for late joiners
-  └── broadcast_from — sends CRDT updates to other subscribers
+  ├── Ewe HTTP: serves HTML + static files
+  ├── beryl/channel: document:* handler with tenant/document validation and HMAC token check
+  ├── document cache: merged state for late joiners
+  └── broadcast_from: sends CRDT updates to other subscribers
 ```
 
 ---
@@ -231,14 +242,15 @@ Server (Gleam)
 **Source**: [`examples/lustre_presence`](https://github.com/tylerbutler/beryl/tree/main/examples/lustre_presence)
 
 A Lustre page reuses the browser's login session when it connects to beryl. A
-login route sets an HMAC-signed, HTTP-only cookie. The WebSocket handshake
-sends that cookie, `on_connect` validates it once, and the dashboard channel
-authorizes the join from the connect metadata. The client sends no second
-token.
+login route sets an HMAC-signed, HTTP-only cookie; the WebSocket handshake
+sends that cookie, `on_connect` validates it once, and the `page:dashboard`
+channel authorizes the join from the connect metadata with no second client
+token. Despite the `lustre_presence` directory name, the server focuses on
+cookie-based session authentication rather than `beryl/presence`.
 
 ```bash
-just deps
-cd examples/lustre_presence && pnpm start
+cd examples/lustre_presence
+pnpm start
 # Open http://localhost:8002 and select a user
 ```
 
@@ -253,20 +265,29 @@ cd examples/lustre_presence && pnpm start
 | **Origin check** | The default origin policy rejects cross-origin WebSocket handshakes |
 | **Lustre client** | A JavaScript-target Gleam package renders the dashboard |
 
+### How it fits together
+
+```text
+Browser (Lustre JS client + Phoenix JS client + HTTP-only session cookie)
+  │  WebSocket (same-origin handshake sends cookie)
+Server (Gleam)
+  ├── Ewe HTTP: /login, /logout, and dashboard HTML
+  ├── Ewe WebSocket transport: on_connect verifies HMAC cookie into ConnectSeed.metadata
+  └── beryl/channel: page:dashboard reads verified user metadata and replies on join
+```
+
 ---
 
 ## Durable Object channels
 
 **Source**: [`examples/portable_channels`](https://github.com/tylerbutler/beryl/tree/main/examples/portable_channels)
 
-A Cloudflare Durable Object hosts one match. Each WebSocket uses
-`beryl_protocol` for channel lifecycle decisions and Roost for Phoenix
-framing. The example has a counter, an authoritative snapshot, and a
-persistent roster. It works with the official Phoenix JavaScript client and
-does not use the beryl runtime.
+A Cloudflare Durable Object hosts one match with a counter, an authoritative
+snapshot, and a persistent roster. Each WebSocket uses `beryl_protocol` for
+channel lifecycle decisions and Roost for Phoenix framing, so the official
+Phoenix JavaScript client connects without running the BEAM beryl runtime.
 
 ```bash
-just deps
 cp examples/portable_channels/.dev.vars.example examples/portable_channels/.dev.vars
 # Set JOIN_TOKEN in .dev.vars, then:
 pnpm -C examples/portable_channels dev
@@ -282,7 +303,25 @@ pnpm -C examples/portable_channels dev
 | **Command IDs** | A counter change and its command ID commit in one transaction, so a retry returns the recorded response |
 | **Rejoin recovery** | Work that cannot be restored requires a rejoin, which returns a fresh snapshot |
 
+### How it fits together
+
+```text
+Client (official Phoenix JS client)
+  │  WebSocket (/matches/{code}/socket/websocket)
+Cloudflare Worker + Match Durable Object (JavaScript + Gleam JS target)
+  ├── Roost framing: Phoenix text and binary wire encoding
+  ├── beryl_protocol: pure join, reply, heartbeat, and close transitions
+  └── Durable Object storage + alarms: checkpoints, command deduplication, and roster state
+```
+
 See [Host the channel protocol yourself](/guides/portable-host/) for the host's
 responsibilities, and the
 [example README](https://github.com/tylerbutler/beryl/tree/main/examples/portable_channels)
 for the client code and recovery rules.
+
+## Next steps
+
+- [Run the live poll](/quick-start/): run the finished tutorial app with `beryl/presence` in two minutes
+- [Build a live poll](/tutorial/): build channels, presence, timers, and supervision step by step
+- [Choose an API](/choosing-an-api/): compare `beryl/channel`, raw dispatch, and `beryl_protocol`
+- [Installation](/installation/): add beryl and a transport to your own Gleam project
