@@ -200,8 +200,15 @@ reuses the same ID.
 ## What closes after a callback crash
 
 The runtime catches crashes in app callbacks and closes only what the crash
-affected. Other sockets continue. Crash descriptions are size-limited and
-truncated before logging.
+affected, so other sockets keep running. Before logging, beryl formats each
+crash description into a UTF-8 binary of at most 512 Unicode code points
+(2048 bytes) and does not re-raise the exception. Each description preserves
+the exception class (`error`, `exit`, or `throw`), a depth-limited reason,
+and up to three call sites with module, function, arity, and available file
+and line metadata while omitting stack arguments. Half of the text budget is
+reserved for call sites (capped at 80 code points per frame) so a large
+reason cannot push stack locations out of the log, though the reason can
+still hold application data, so keep secrets out of exceptions.
 
 | Raw dispatch callback | Result |
 |---|---|
@@ -324,8 +331,28 @@ environments or arbitrary app state. Queue snapshots and
 - Recovery reclaims unpublished work from dead producers.
 - Published work stays counted until it is consumed or cancelled.
 
+### Connection limiter accounting
+
+When you enable a connection ceiling or per-IP connection rate, the
+connection limiter enforces its own pending-work budget (256 items and 8 MiB
+by default). Each acquire reserves two items (one for the request and one for
+its completion or cancellation) while each bind reserves one item, so
+saturation cannot stop callers or the limiter from running reserved cleanup.
+
+After publishing an acquire request, the caller waits up to 100 ms; timed-out
+queued requests cannot acquire a slot later, and cleanup reclaims any slot
+the limiter had already started granting. Every 100 ms, the limiter sweeps
+holder tokens to reclaim cancelled permits even when a failed-bind caller
+exits before sending its release notice. Before rejecting an acquire at a
+connection ceiling, it runs that same token sweep so released capacity can
+be reused immediately, taking time proportional to the number of live
+holders. After a limiter worker restart, acknowledged live holders survive
+through the ETS checkpoint, whereas pending requests and unacknowledged
+grants do not. The pending-work queue does not limit live-holder state or
+per-IP rate history.
+
 Outbound budgets limit the damage from slow clients, but they are not an
-end-to-end memory bound, and heartbeat checks cannot interrupt a blocked
+end-to-end memory cap, and heartbeat checks cannot interrupt a blocked
 callback. Keep connection and topic counts finite, add deployment-level
 limits, and measure your own workload.
 

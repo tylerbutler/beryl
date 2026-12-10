@@ -151,12 +151,12 @@ export default defineConfig({
 							label: "Core concepts",
 							items: [
 								{
-									label: "Raw dispatch",
-									slug: "guides/dispatch",
-								},
-								{
 									label: "Channel handlers",
 									slug: "guides/channels",
+								},
+								{
+									label: "Raw dispatch",
+									slug: "guides/dispatch",
 								},
 								{
 									label: "Presence",
@@ -170,6 +170,10 @@ export default defineConfig({
 									label: "Groups",
 									slug: "guides/groups",
 								},
+								{
+									label: "Error handling",
+									slug: "guides/error-handling",
+								},
 							],
 						},
 						{
@@ -181,10 +185,6 @@ export default defineConfig({
 									slug: "guides/websocket",
 								},
 								{
-									label: "Portable channel hosts",
-									slug: "guides/portable-host",
-								},
-								{
 									label: "Authentication",
 									slug: "guides/authentication",
 								},
@@ -193,12 +193,8 @@ export default defineConfig({
 									slug: "guides/backend-integration",
 								},
 								{
-									label: "Coming from Phoenix",
-									slug: "guides/coming-from-phoenix",
-								},
-								{
-									label: "Coming from Elm and Lustre",
-									slug: "guides/coming-from-elm-and-lustre",
+									label: "Portable channel hosts",
+									slug: "guides/portable-host",
 								},
 							],
 						},
@@ -211,20 +207,30 @@ export default defineConfig({
 									slug: "guides/supervision",
 								},
 								{
-									label: "Error handling",
-									slug: "guides/error-handling",
-								},
-								{
-									label: "Observability",
-									slug: "guides/observability",
-								},
-								{
 									label: "Production hardening",
 									slug: "guides/production-hardening",
 								},
 								{
 									label: "Overload handling",
 									slug: "guides/overload",
+								},
+								{
+									label: "Observability",
+									slug: "guides/observability",
+								},
+							],
+						},
+						{
+							label: "From other frameworks",
+							collapsed: true,
+							items: [
+								{
+									label: "Coming from Phoenix",
+									slug: "guides/coming-from-phoenix",
+								},
+								{
+									label: "Coming from Elm and Lustre",
+									slug: "guides/coming-from-elm-and-lustre",
 								},
 							],
 						},

@@ -84,13 +84,24 @@ each destination socket. See
 ## How beryl manages `pg`
 
 - `beryl/pubsub_memberships` is a typed actor that records which topics local
-  processes have joined. If the scope's `pg` process restarts, the actor
-  restores the memberships of processes that are still alive.
+  processes have joined and monitors those owners so their topics drop when
+  they exit. If a scope's `pg` process crashes, the scope supervisor restarts
+  it and the surviving membership registry restores the topics of live local
+  subscribers without restarting sibling scopes.
+- During local scope recovery, broadcasts and subscriber queries return
+  `Error(ScopeRecovering)` until the registry restores local memberships.
+  Membership calls wait up to five seconds on the registry; a failed or
+  timed-out join or leave may have recorded its intent without rolling back,
+  so retrying either call is idempotent. Because local recovery does not wait
+  for cluster-wide convergence and beryl does not buffer or replay messages,
+  a broadcast returns `Ok(Nil)` without confirming delivery.
+- If the membership registry itself exits or exhausts its supervisor restart
+  budget, existing handles become invalid and return errors instead of
+  silently attaching to a replacement with no subscriptions. Callers must
+  call `pubsub.start` again, create new subscribers, and rejoin.
 - `beryl/pubsub_native` wraps `pg` member queries and raw sends in typed
-  functions.
-- A small Erlang layer starts the node-owned supervision tree, adapts actor
-  startup to OTP child specifications, and turns failed `pg` changes into
-  typed errors.
+  functions, while a small Erlang layer starts the node-owned supervision
+  tree and converts failed `pg` changes into typed errors.
 
 ## Secure cluster connections
 
