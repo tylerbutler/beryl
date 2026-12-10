@@ -202,6 +202,70 @@ access to GitHub; they fail if the lookup fails or no minor tag exists. Local
 tags and shallow clone depth do not affect the selected ref. Rebuild the
 website after publishing a new minor tag to update the example.
 
+### Documentation tender
+
+`.github/workflows/beryl-docs-tender.md` defines the weekly documentation
+tender. It also accepts manual dispatch from Actions, but only runs from
+`main` for actors with write, maintain, or admin access. It replaces the
+disabled unbloat workflow; do not enable a second documentation agent.
+
+Each run compares the last 14 days of source and example changes with the
+handwritten docs. It can fix multiple findings in one draft PR, limited to
+15 files and 256 KB. Its exclusive file allowlist covers the root README,
+package and example READMEs, and selected handwritten website pages. Source
+comments, generated API pages, executable MDX, configuration, dependencies,
+agent instructions, changelogs, and historical design records are out of
+scope. Findings that need those files go in the run report for human review.
+The rolling window can miss older drift; this is not a full documentation
+audit.
+
+The agent must run `just pr` and confirm that generated API pages have no
+diff before requesting publication. The example build regenerates
+`examples/collab_docs/priv/static/collab_docs_client.mjs`; the agent restores
+only that tracked build artifact from the inspected revision after the checks.
+Missing evidence or failed checks blocks
+the PR. No findings or an existing tender PR means no changes, not an empty
+PR or a routine issue. Validation results belong in the check-run report;
+the PR description explains changes and reasons only. Commits from this
+workflow have no `Co-authored-by` trailers.
+
+Setup restores the shared CI Gleam dependency cache and pnpm's store cache
+for the website and examples lockfiles. It still runs dependency preparation
+and frozen Node installs after restoration, so a cache miss or stale entry
+does not skip required setup.
+
+The agent and threat detector use Claude Opus 5.5 (`claude-opus-5.5`)
+through Copilot.
+Inference uses the repository's `COPILOT_GITHUB_TOKEN` secret and requires
+that token owner's Copilot plan to permit the model. It does not assume
+organization billing through `copilot-requests: write`. The main-agent limit is 200 AIC,
+the separate threat-detection limit is 100 AIC, and the daily workflow limit
+is 600 AIC. One AIC estimates USD 0.01; Actions compute is separate. The agent
+is also limited to 60 turns and a 45-minute agentic step.
+
+Only the downstream publication job uses `RELEASE_APP_ID` and
+`RELEASE_APP_PRIVATE_KEY`. The App must be installed on beryl with contents
+and pull-request write access. Its short-lived publication token is scoped
+to this repository; the underlying App key retains its existing authority.
+App-authenticated publication lets normal PR CI run without an extra
+empty-commit token. Confirm that CI starts for the published head SHA during
+the first authorized run. Secret names alone do not prove valid credentials,
+model access, or App installation.
+
+The GitHub Agentic Workflows compiler produces
+`.github/workflows/beryl-docs-tender.lock.yml`; do not edit the lock by hand.
+Compile source changes with `gh aw compile beryl-docs-tender --strict
+--validate --actionlint --no-check-update` and commit both files. The lock
+records the compiler version and pinned dependencies. Review its manifest,
+permissions, and credential boundaries when updating it. Commit compiler
+changes to `.github/aw/actions-lock.json` with the workflow.
+
+Inspect Actions and the result check for failures before retrying. The branch
+`agent-docs/<main-sha>` is not overwritten; recover an orphan branch manually
+after checking for a published PR. No automatic approval or merge is enabled.
+Changing secrets, permissions, or scheduling a live acceptance run is a
+separate operator action.
+
 ## Dependencies
 
 ### Prepare dependencies
