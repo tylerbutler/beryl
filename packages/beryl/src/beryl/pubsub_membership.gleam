@@ -1,15 +1,26 @@
 //// Authoritative local PubSub membership actor and `:pg` scope recovery
 //// controller backing `beryl/pubsub`.
 ////
-//// Monitors each local subscriber PID and the live `:pg` scope process. When
-//// the `:pg` scope restarts, clears `pubsub_native.Readiness` (causing queries
-//// to fail with `ScopeRecovering`), prunes exited owners, replays pending
-//// leaves and missing topic memberships into the new `:pg` generation, and
-//// republishes readiness only while that generation remains stable.
+//// ## `:pg` generation recovery
 ////
-//// Also provides `Intent`, a single-owner ETS + atomic-flag protocol that
-//// lets a high-frequency owner (such as the router runtime) publish desired
-//// topic joins/leaves without blocking on synchronous `join`/`leave` calls.
+//// The actor monitors every local subscriber PID and the live `:pg` scope
+//// process. Every mutation and `Recover` tick routes through `synchronise`:
+//// 1. If the `:pg` scope PID changed or disappeared, `forget_pg` clears
+////    `pubsub_native.Readiness` (causing direct `members` queries to fail with
+////    `ScopeRecovering`), `prune_dead_owners` drops exited subscribers, and
+////    `replay` applies `pending_leaves` and missing joins in batches.
+//// 2. After the requested `:pg` operation succeeds, `finish_operation` checks
+////    that the same `:pg` generation is still registered and alive before
+////    republishing readiness.
+////
+//// ## Coalesced `Intent` reconciliation
+////
+//// High-frequency local owners (such as `beryl/runtime`) use `Intent` to
+//// publish desired topic membership into two ETS tables plus an atomic
+//// `notify` flag without blocking on synchronous `join`/`leave` calls.
+//// Producers write a versioned `delta` row before updating `desired`; the
+//// registry drains incremental deltas when synchronized or falls back to a
+//// full snapshot after a direct `join`/`leave` changes `owner.topics`.
 
 import beryl/error
 import beryl/internal
@@ -27,17 +38,21 @@ import gleam/set.{type Set}
 import rasa/atomic
 import rasa/table
 
+/// Timeout in milliseconds for synchronous registry calls (`ready`, `join`,
+/// `leave`) and actor initialization.
 const call_timeout_ms = 5000
 
+/// Retry interval in milliseconds between `Recover` ticks while `:pg` is
+/// unavailable or recovering.
 const recovery_delay_ms = 10
 
-/// Single-owner desired-membership table and coalesced wake handle for
+/// Single-owner desired-membership table and coalesced wakeup handle for
 /// asynchronous `set_membership` reconciliation.
 ///
-/// Writes publish a versioned `#(Reference, Bool)` row to `delta` before
-/// updating `desired`, and consumers read `delta` before `desired` and
-/// conditionally delete only matching version rows so concurrent producer
-/// updates are never dropped.
+/// Writes insert a versioned `#(Reference, Bool)` row into `delta` before
+/// mutating `desired`. Consumers read `delta` before `desired` and remove a
+/// delta row only when both its version and boolean match, so concurrent
+/// producer writes are not lost.
 pub opaque type Intent {
   Intent(
     desired: table.Table(String, Nil),
@@ -47,7 +62,8 @@ pub opaque type Intent {
   )
 }
 
-/// Allocates a new `Intent` owned by `process.self()`.
+/// Allocates a new `Intent` owned by `process.self()` with a protected
+/// `desired` table, a public `delta` table, and a cleared `notify` atomic.
 pub fn new_intent() -> Intent {
   Intent(
     desired: table.new() |> table.build,
@@ -59,10 +75,11 @@ pub fn new_intent() -> Intent {
 
 /// Records desired membership (`joined`) for `topic` in `intent`.
 ///
-/// Must be called from `intent.owner`. Returns `Ok(True)` when the coalescing
-/// `notify` flag transitioned `0 -> 1` (caller should send `SyncOwner`),
-/// `Ok(False)` when a sync notification is already pending, or `Error(Nil)` on
-/// owner mismatch or ETS error.
+/// Must run in `intent.owner`. Inserts a fresh versioned `delta` row before
+/// updating `desired`, then attempts a `0 -> 1` CAS on `notify`. Returns
+/// `Ok(True)` when this call won the notification flip (caller must send
+/// `SyncOwner`), `Ok(False)` when a sync wakeup is already pending, or
+/// `Error(Nil)` on owner mismatch or ETS failure.
 @internal
 pub fn update_intent(
   intent: Intent,
@@ -85,9 +102,11 @@ pub fn update_intent(
   Ok(atomic.compare_exchange(intent.notify, 0, 1) == Ok(Nil))
 }
 
-/// Full-snapshot reconciliation read of `intent`: resets `notify`, snapshots
-/// `delta` versions before reading `desired`, acknowledges matching delta rows,
-/// and returns the complete list of desired topics.
+/// Full-snapshot reconciliation read of `intent`.
+///
+/// Clears `notify`, snapshots `delta` before `desired`, removes only delta
+/// entries whose published flag matches the snapshot, verifies both tables
+/// still exist, and returns the complete list of desired topics.
 @internal
 pub fn take_intent(intent: Intent) -> Result(List(String), Nil) {
   // Reset before capture so a concurrent commit can queue another wake.
@@ -107,9 +126,11 @@ pub fn take_intent(intent: Intent) -> Result(List(String), Nil) {
   Ok(topics)
 }
 
-/// Incremental reconciliation read of `intent`: resets `notify`, reads pending
-/// `delta` entries, checks current `desired` membership for each topic,
-/// acknowledges matching delta versions, and returns `#(topic, joined)` edges.
+/// Incremental reconciliation read of `intent`.
+///
+/// Clears `notify`, reads pending `delta` rows, checks `table.member` on
+/// `desired` for each topic, removes matching delta versions, verifies both
+/// tables still exist, and returns `#(topic, joined)` edges.
 @internal
 pub fn drain_intent(intent: Intent) -> Result(List(#(String, Bool)), Nil) {
   atomic.put(intent.notify, 0)
@@ -125,12 +146,16 @@ pub fn drain_intent(intent: Intent) -> Result(List(#(String, Bool)), Nil) {
   Ok(changes)
 }
 
+/// Verifies both ETS tables in `intent` are still live so a dead owner's
+/// deleted tables do not look like an empty membership snapshot.
 fn check_intent_storage(intent: Intent) -> Result(Nil, Nil) {
   use _ <- result.try(table.size(intent.desired))
   use _ <- result.try(table.size(intent.delta))
   Ok(Nil)
 }
 
+/// Deletes a `delta` row only when the observed `joined` state in `desired`
+/// matches the `published` boolean stored with `version`.
 fn acknowledge_intent(
   intent: Intent,
   entry: #(String, #(reference.Reference, Bool)),
@@ -145,6 +170,8 @@ fn acknowledge_intent(
 
 // rasa 2.1 has no atomic conditional delete. Its Table is {table, Ref},
 // NOT a raw ETS id. Delta rows are {Topic, {Reference, Bool}}.
+/// Conditionally deletes `{topic, #(version, joined)}` from `delta` using
+/// `ets:select_delete/2` so newer same-topic writes are preserved.
 @external(erlang, "beryl_pubsub_ffi", "acknowledge_membership_intent")
 fn acknowledge_version(
   delta: table.Table(String, #(reference.Reference, Bool)),
@@ -153,8 +180,9 @@ fn acknowledge_version(
   joined: Bool,
 ) -> Result(Nil, Nil)
 
-/// Handle to a running membership registry actor and its shared `Readiness`
-/// token for direct `:pg` member queries.
+/// Handle to a running membership registry actor pairing its captured `owner`
+/// PID, private `subject`, and shared `readiness` ETS table for lock-free
+/// `:pg` member lookups.
 pub opaque type Registry {
   Registry(
     owner: process.Pid,
@@ -166,34 +194,46 @@ pub opaque type Registry {
 /// Failure returned by registry operations (`ready`, `members`, `join`,
 /// `leave`).
 pub type RegistryError {
-  /// Synchronous actor call failed (unavailable, timeout, or exited).
+  /// Synchronous actor call failed (unavailable, timed out, or actor exited).
   CallFailed(error.CallError)
-  /// The `:pg` scope is unavailable or currently replaying memberships.
+  /// The `:pg` scope is unregistered or still replaying local memberships.
   ScopeRecovering
-  /// An underlying `:pg` operation failed.
+  /// An underlying `:pg` operation failed with `reason`.
   PgUnavailable(reason: pubsub_native.PgError)
-  /// Caller attempted to join or leave a non-local PID.
+  /// Caller passed a non-local PID to `join` or `leave`.
   OwnerNotLocal
 }
 
 /// Internal message protocol handled by the membership registry actor.
 pub opaque type Message {
+  /// Ensures `:pg` recovery is complete and readiness is published.
   Ready(reply: process.Subject(Result(Nil, RegistryError)))
+  /// Subscribes `owner` to `topic`, replying on `reply` when synchronous.
   Join(
     topic: String,
     owner: process.Pid,
     reply: Option(process.Subject(Result(Nil, RegistryError))),
   )
+  /// Unsubscribes `owner` from `topic`, replying on `reply` when synchronous.
   Leave(
     topic: String,
     owner: process.Pid,
     reply: Option(process.Subject(Result(Nil, RegistryError))),
   )
+  /// Monitor notification for either the tracked `:pg` process or a local
+  /// subscriber owner.
   ProcessDown(process.Down)
+  /// Coalesced notification that `owner` updated its `Intent` tables.
   SyncOwner(owner: process.Pid, intent: Intent)
+  /// Scheduled retry tick attempting to attach to `:pg` and replay state.
   Recover
 }
 
+/// Authoritative subscription record for one monitored local subscriber PID.
+///
+/// `intent` is `Some(intent)` while incremental `drain_intent` matches
+/// `topics`; direct `join`/`leave` mutations clear it to `None` so the next
+/// `SyncOwner` takes a full snapshot.
 type Owner {
   Owner(
     pid: process.Pid,
@@ -203,10 +243,12 @@ type Owner {
   )
 }
 
+/// Monitored PID of the currently attached `:pg` scope process.
 type PgGeneration {
   PgGeneration(pid: process.Pid, monitor: process.Monitor)
 }
 
+/// Internal state of the membership registry actor.
 type State {
   State(
     scope: atom.Atom,
@@ -218,6 +260,8 @@ type State {
   )
 }
 
+/// Synchronous call helper backed by `beryl_ffi:actor_call/3` (reply alias +
+/// owner monitor).
 @external(erlang, "beryl_ffi", "actor_call")
 fn call(
   subject: process.Subject(Message),
@@ -225,6 +269,8 @@ fn call(
   request: fn(process.Subject(reply)) -> Message,
 ) -> Result(reply, error.CallError)
 
+/// Verifies `registry` is hosted on the local node, then runs a 5000 ms
+/// synchronous call returning a flattened `Result(reply, RegistryError)`.
 fn call_operation(
   registry: Registry,
   request: fn(process.Subject(Result(reply, RegistryError))) -> Message,
@@ -238,6 +284,8 @@ fn call_operation(
   |> result.flatten
 }
 
+/// Sends `message` to `registry.subject` only when its owner still matches
+/// `registry.owner`, resides on the local node, and is alive.
 fn send(registry: Registry, message: Message) -> Bool {
   let subject = registry.subject
   case process.subject_owner(subject) {
@@ -260,7 +308,7 @@ fn send(registry: Registry, message: Message) -> Bool {
 }
 
 /// Starts the membership registry actor for `:pg` scope `scope` and schedules
-/// an immediate recovery attempt (10 ms retry interval while recovering).
+/// an initial `Recover` tick after `recovery_delay_ms` (10 ms).
 pub fn start(
   scope: atom.Atom,
 ) -> Result(actor.Started(Registry), actor.StartError) {
@@ -295,22 +343,22 @@ pub fn pid(registry: Registry) -> process.Pid {
 }
 
 // nolint: unused_exports -- query compatibility adapter invoked from Erlang
-/// Returns `True` if `registry` belongs to the local node and its actor PID
-/// is alive.
+/// Returns `True` when `registry` runs on the local node and its actor PID is
+/// alive.
 pub fn is_alive(registry: Registry) -> Bool {
   let owner = pid(registry)
   pubsub_native.is_local_pid(owner) && process.is_alive(owner)
 }
 
-/// Synchronously ensures the `:pg` scope is attached, recovered, and marked
-/// ready for `registry`.
+/// Waits for `:pg` scope attachment, membership replay, and readiness
+/// publication on `registry`.
 pub fn ready(registry: Registry) -> Result(Nil, RegistryError) {
   call_operation(registry, Ready)
 }
 
-/// Reads current subscribers for `topic` in `scope` (`local_only` limits to
-/// the local node) without routing through the registry mailbox, gated on
-/// `registry.readiness`.
+/// Queries current subscribers for `topic` in `scope` (`local_only` restricts
+/// to local-node PIDs) using `registry.readiness` without passing through the
+/// registry mailbox.
 pub fn members(
   registry: Registry,
   scope: atom.Atom,
@@ -337,9 +385,8 @@ pub fn members(
   })
 }
 
-/// Synchronously records `owner` as a member of `topic` and joins it to `:pg`
-/// once (idempotent if already joined). Returns `Error(OwnerNotLocal)` for
-/// remote PIDs.
+/// Records `owner` in `topic` and joins it to `:pg` once (avoiding duplicate
+/// `:pg` entries). Returns `Error(OwnerNotLocal)` for remote PIDs.
 pub fn join(
   registry: Registry,
   topic: String,
@@ -350,9 +397,9 @@ pub fn join(
   })
 }
 
-/// Synchronously removes `owner` from `topic` in both the registry and `:pg`.
-/// If `:pg` is temporarily unavailable, records a pending leave to replay on
-/// recovery.
+/// Removes `owner` from `topic` in the registry and leaves `:pg`. When `:pg`
+/// is unavailable, records `#(owner, topic)` in `pending_leaves` for replay
+/// during recovery.
 pub fn leave(
   registry: Registry,
   topic: String,
@@ -363,8 +410,8 @@ pub fn leave(
   })
 }
 
-/// Asynchronously updates `intent` for `topic` (`joined`) from `intent.owner`
-/// and sends a coalesced `SyncOwner` notification to `registry` when needed.
+/// Updates `intent` for `topic` (`joined`) from `intent.owner` and sends a
+/// coalesced `SyncOwner` message to `registry` when `notify` flips `0 -> 1`.
 pub fn set_membership(
   registry: Registry,
   intent: Intent,
@@ -386,12 +433,16 @@ pub fn set_membership(
   }
 }
 
+/// Builds the actor selector listening on `registry.subject` and process
+/// monitors (`ProcessDown`).
 fn selector(registry: Registry) -> process.Selector(Message) {
   process.new_selector()
   |> process.select(registry.subject)
   |> process.select_monitors(ProcessDown)
 }
 
+/// Dispatches synchronous calls, coalesced `SyncOwner` reads, `Recover` ticks,
+/// and monitor `ProcessDown` notifications.
 fn handle_message(
   state: State,
   message: Message,
@@ -413,6 +464,7 @@ fn handle_message(
   }
 }
 
+/// Validates that `owner` is local before delegating to `leave_local`.
 fn handle_leave(
   state: State,
   topic: String,
@@ -425,6 +477,9 @@ fn handle_leave(
   }
 }
 
+/// Removes `topic` from `owner`'s authoritative set, adds `#(owner, topic)` to
+/// `pending_leaves` before calling `:pg:leave`, and clears the pending entry
+/// only if `synchronise` succeeds.
 fn leave_local(
   state: State,
   topic: String,
@@ -448,6 +503,9 @@ fn leave_local(
   #(outcome, state)
 }
 
+/// Reconciles `owner`'s `Intent` incrementally (`drain_intent`) when `owner`
+/// already tracks that exact `intent`, or takes a full snapshot
+/// (`take_intent`) otherwise.
 fn sync_owner(
   state: State,
   owner: process.Pid,
@@ -467,6 +525,8 @@ fn sync_owner(
   }
 }
 
+/// Computes `desired`, `removed`, and `added` sets from incremental
+/// `drain_intent` edges and clears `pending_leaves` for re-joined topics.
 fn sync_changes(
   state: State,
   owner: process.Pid,
@@ -509,6 +569,8 @@ fn sync_changes(
   )
 }
 
+/// Diffs a full `take_intent` snapshot against `owner`'s previous topics and
+/// clears `pending_leaves` for topics still desired.
 fn sync_topics(
   state: State,
   owner: process.Pid,
@@ -538,6 +600,9 @@ fn sync_topics(
   )
 }
 
+/// Updates `state.owners` (monitoring new owners or demonitoring owners with
+/// empty `desired`), records `removed` in `pending_leaves`, and applies leaves
+/// then joins through `synchronise`.
 fn apply_topics(
   state: State,
   owner: process.Pid,
@@ -604,6 +669,8 @@ fn apply_topics(
   reply_with(None, #(outcome, state))
 }
 
+/// Validates that `owner` is local, clears any pending leave for `#(owner,
+/// topic)`, records ownership, and joins `:pg` via `synchronise`.
 fn handle_join(
   state: State,
   topic: String,
@@ -632,6 +699,8 @@ fn handle_join(
   }
 }
 
+/// Sends `result` to `reply` when synchronous, or logs a warning when an
+/// asynchronous reconciliation fails and is deferred to `Recover`.
 fn reply_with(
   reply: Option(process.Subject(Result(Nil, RegistryError))),
   outcome: #(Result(Nil, RegistryError), State),
@@ -649,6 +718,7 @@ fn reply_with(
   actor.continue(state)
 }
 
+/// Formats `error` as a short string for deferred-reconciliation log metadata.
 fn describe_error(error: RegistryError) -> String {
   case error {
     CallFailed(reason) -> error.describe_call_error(reason)
@@ -658,6 +728,8 @@ fn describe_error(error: RegistryError) -> String {
   }
 }
 
+/// Routes a `ProcessDown` event: if the tracked `:pg` scope died, clears
+/// readiness and schedules recovery; otherwise removes the exited subscriber.
 fn handle_process_down(
   state: State,
   monitor: process.Monitor,
@@ -675,6 +747,9 @@ fn handle_process_down(
   }
 }
 
+/// Inserts `topic` into `pid`'s owner record (monitoring `pid` if new).
+/// Invalidates `owner.intent` when `topic` was not already in `owner.topics`
+/// so the next `SyncOwner` performs a full snapshot.
 fn add_owner(state: State, topic: String, pid: process.Pid) -> State {
   case dict.get(state.owners, pid) {
     Ok(owner) -> {
@@ -700,6 +775,9 @@ fn add_owner(state: State, topic: String, pid: process.Pid) -> State {
   }
 }
 
+/// Removes `topic` from `pid`'s owner record, demonitoring and deleting `pid`
+/// when its topic set becomes empty, or invalidating `owner.intent` when
+/// `topic` was removed.
 fn remove_topic(state: State, topic: String, pid: process.Pid) -> State {
   case dict.get(state.owners, pid) {
     Error(Nil) -> state
@@ -728,6 +806,8 @@ fn remove_topic(state: State, topic: String, pid: process.Pid) -> State {
   }
 }
 
+/// Deletes an exited subscriber from `state.owners` and drops its
+/// `pending_leaves` entries when `monitor` matches the current record.
 fn remove_down_owner(
   state: State,
   monitor: process.Monitor,
@@ -745,6 +825,9 @@ fn remove_down_owner(
   }
 }
 
+/// Core barrier for every `:pg` operation: verifies the scope is registered,
+/// recovers a new `:pg` generation if needed, runs `operation`, and publishes
+/// readiness only if the generation stayed stable throughout.
 fn synchronise(
   state: State,
   operation: fn(State) -> Result(Nil, RegistryError),
@@ -757,6 +840,7 @@ fn synchronise(
   }
 }
 
+/// Runs generation recovery for `pg_pid` before executing `operation`.
 fn synchronise_registered(
   state: State,
   pg_pid: process.Pid,
@@ -768,6 +852,8 @@ fn synchronise_registered(
   }
 }
 
+/// Replays memberships when `pg_pid` differs from the tracked `state.pg`, or
+/// returns `Ok(state)` unchanged when already synchronized with `pg_pid`.
 fn recover_generation(
   state: State,
   pg_pid: process.Pid,
@@ -779,6 +865,8 @@ fn recover_generation(
   }
 }
 
+/// Checks scope stability, monitors `pg_pid`, executes `operation`, and
+/// delegates final readiness publication to `finish_operation`.
 fn run_synchronised(
   state: State,
   pg_pid: process.Pid,
@@ -793,6 +881,9 @@ fn run_synchronised(
   }
 }
 
+/// Publishes `{ready, pg_pid}` after `operation` succeeds and `pg_pid` is
+/// still the registered live scope process; otherwise marks the scope
+/// unavailable and schedules recovery.
 fn finish_operation(
   state: State,
   pg_pid: process.Pid,
@@ -811,6 +902,8 @@ fn finish_operation(
   }
 }
 
+/// Replays `pending_leaves` first and then missing owner subscriptions into
+/// `pg_pid`, clearing `pending_leaves` only if `pg_pid` stays stable.
 fn replay(state: State, pg_pid: process.Pid) -> Result(State, RegistryError) {
   use _ <- result.try(
     state.pending_leaves
@@ -827,6 +920,8 @@ fn replay(state: State, pg_pid: process.Pid) -> Result(State, RegistryError) {
   }
 }
 
+/// Groups authoritative local owners by topic, queries `:pg` local members per
+/// topic, and joins only missing PIDs in one `try_join_many` batch per topic.
 fn replay_owners(
   scope: atom.Atom,
   owners: Dict(process.Pid, Owner),
@@ -856,6 +951,8 @@ fn replay_owners(
   })
 }
 
+/// Joins `owner` to `topic` in `scope` only when `owner` is not already in
+/// `:pg`'s local member list, preventing duplicate `:pg` counts.
 fn join_once(
   scope: atom.Atom,
   topic: String,
@@ -873,6 +970,8 @@ fn join_once(
   }
 }
 
+/// Returns `True` when `scope` is still registered to `expected` and
+/// `expected` is alive.
 fn stable_scope(scope: atom.Atom, expected: process.Pid) -> Bool {
   case pubsub_native.registered_scope(scope) {
     Ok(current) -> current == expected && process.is_alive(current)
@@ -880,6 +979,8 @@ fn stable_scope(scope: atom.Atom, expected: process.Pid) -> Bool {
   }
 }
 
+/// Removes dead subscriber PIDs from `state.owners` (demonitoring each) and
+/// `state.pending_leaves` before replaying into a new `:pg` generation.
 fn prune_dead_owners(state: State) -> State {
   let owners =
     dict.fold(state.owners, dict.new(), fn(owners, pid, owner) {
@@ -901,6 +1002,8 @@ fn prune_dead_owners(state: State) -> State {
   )
 }
 
+/// Installs a monitor on `pid` if it is not already the tracked `state.pg`,
+/// forgetting any previous generation first.
 fn watch_pg(state: State, pid: process.Pid) -> State {
   case state.pg {
     Some(PgGeneration(pid: current, ..)) if current == pid -> state
@@ -914,6 +1017,8 @@ fn watch_pg(state: State, pid: process.Pid) -> State {
   }
 }
 
+/// Clears tracked `:pg` readiness, arms a `Recover` retry timer, and returns
+/// `Error(error)`.
 fn unavailable(
   state: State,
   error: RegistryError,
@@ -921,6 +1026,7 @@ fn unavailable(
   #(Error(error), state |> forget_pg |> schedule_recovery)
 }
 
+/// Clears the `Readiness` table and demonitors the tracked `:pg` generation.
 fn forget_pg(state: State) -> State {
   pubsub_native.clear_readiness(state.registry.readiness)
   case state.pg {
@@ -932,6 +1038,8 @@ fn forget_pg(state: State) -> State {
   }
 }
 
+/// Schedules a single `Recover` tick after `recovery_delay_ms` when no retry
+/// timer is already armed.
 fn schedule_recovery(state: State) -> State {
   case state.retry {
     Some(_) -> state

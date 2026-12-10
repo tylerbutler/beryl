@@ -1,18 +1,23 @@
-//// Atomic named-process subject and PID registry backed by a protected,
-//// heirless ETS table owned by the publishing actor (`beryl_endpoint_ffi`).
+//// Named-process subject and PID registry backed by a protected, heirless
+//// ETS table owned by the publishing actor (`beryl_endpoint_ffi`).
 ////
-//// Because the table is deleted automatically when its owner exits, `lookup`
-//// returns a consistent `#(subject, owner_pid)` pair or `Error(Nil)` and
-//// cannot pair a stale subject with a restarted actor's PID.
+//// Each actor writes `{beryl_endpoint_ffi, Subject, OwnerPid}` into the named
+//// ETS table for its `process.Name`. That key does not collide with the
+//// `{queue, Queue}` row that `beryl/work_queue` writes to the same table.
+//// Because the table has no heir, Erlang deletes it when the owning actor
+//// exits, so `lookup` returns either a matched `#(subject, owner_pid)` pair
+//// from one live incarnation or `Error(Nil)`.
 
 import gleam/erlang/process
 import gleam/result
 
-/// Creates a fresh private `Subject` owned by the calling process and
-/// publishes `#(subject, process.self())` in the named ETS table `name`.
+/// Allocates a private `Subject` owned by `process.self()` and writes
+/// `#(subject, process.self())` to the named ETS table for `name`.
 ///
-/// The calling process must own `name` (or create it fresh as a `set`,
-/// `protected`, `heir = none` table), ensuring automatic cleanup on exit.
+/// Creates `name` as a `named_table`, `protected`, `set` table with no heir
+/// when absent, or reuses it when `process.self()` owns it with those same
+/// table options. Raises in Erlang if another process owns `name` or if the
+/// existing table options differ.
 pub fn publish(name: process.Name(message)) -> process.Subject(message) {
   let subject = process.new_subject()
   publish_owned(name, subject)
@@ -25,8 +30,10 @@ fn publish_owned(
   subject: process.Subject(message),
 ) -> Nil
 
-/// Atomically reads `#(subject, owner_pid)` published under `name`, or
-/// returns `Error(Nil)` if no actor owns the table or the actor exited.
+/// Reads `#(subject, owner_pid)` published under `name` in one ETS lookup.
+///
+/// Returns `Error(Nil)` when no actor owns the table, the endpoint row is
+/// absent, or the owner exited and Erlang deleted the table.
 @external(erlang, "beryl_endpoint_ffi", "lookup")
 pub fn lookup(
   name: process.Name(message),
@@ -35,8 +42,8 @@ pub fn lookup(
 /// Resolves `subject` to `#(concrete_subject, owner_pid)`.
 ///
 /// For a named subject, delegates to `lookup` so the returned subject and PID
-/// belong to the same live incarnation; for an unnamed subject, looks up its
-/// owner via `process.subject_owner`.
+/// match the same live incarnation. For an unnamed subject, resolves its owner
+/// through `process.subject_owner`.
 pub fn capture(
   subject: process.Subject(message),
 ) -> Result(#(process.Subject(message), process.Pid), Nil) {

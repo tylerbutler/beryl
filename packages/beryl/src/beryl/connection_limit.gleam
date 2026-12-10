@@ -1,19 +1,31 @@
 //// Connection admission and per-IP rate limiter with ETS checkpoint recovery
 //// across actor restarts.
 ////
-//// Supervised by `supervised` as a `RestForOne` pair:
-//// 1. A checkpoint manager (`start_checkpoint_manager`) that owns a public
-////    cancellation index (`OrderedSet`) and acts as the `beryl_heirloom` heir
-////    for a private checkpoint ETS table storing active reservations and
-////    per-IP rate buckets.
-//// 2. The limiter actor (`start_named`), which claims the checkpoint table on
-////    startup, restores live reservations and rate buckets, monitors permit
-////    holders, and persists changes before replying.
+//// ## Supervision topology
 ////
-//// Permits follow a three-step lifecycle: `acquire_optional` (during HTTP
+//// `supervised` starts a `RestForOne` pair:
+//// 1. A checkpoint manager (`start_checkpoint_manager`) that owns a public
+////    `OrderedSet` cancellation index and acts as the `beryl_heirloom` heir
+////    for a private checkpoint `Set` storing active reservations and per-IP
+////    rate buckets.
+//// 2. The limiter actor (`start_named`), which claims the checkpoint table on
+////    startup, restores live reservations and rate buckets, reclaims durable
+////    cancellations, re-arms the manager as heir (`EstablishedCheckpoint`),
+////    and persists mutations before replying.
+////
+//// ## Permit lifecycle and crash safety
+////
+//// Permits move through three steps: `acquire_optional` (during HTTP
 //// upgrade), `bind_optional` (transferring monitor ownership to the
-//// WebSocket connection process), and `release_optional` (durable
-//// cancellation publication followed by asynchronous slot release).
+//// WebSocket connection process), and `release_optional` (writing to the
+//// public cancellation table, revoking the atomic token, and sending
+//// `Release`).
+////
+//// Each permit holds a three-state atomic `ReservationToken` (`pending`,
+//// `accepted`, `cancelled`). If an `Acquire` caller times out, crashes, or
+//// releases during a limiter restart, the cancelled token and durable
+//// cancellation table let `reclaim_cancelled_holders`, `RecoverQueue`, or
+//// restart recovery reclaim the slot without losing capacity.
 
 import beryl/endpoint
 import beryl/log
@@ -36,51 +48,72 @@ import gleam/result
 import rasa/atomic
 import rasa/monotonic
 
+/// Timeout in milliseconds for synchronous `Acquire` and `Bind` calls through
+/// the limiter work queue.
 const registry_call_timeout_ms = 100
 
+/// Total timeout budget in milliseconds for claiming the cancellation table
+/// and ETS checkpoint transfer from the checkpoint manager during startup.
 const checkpoint_handoff_timeout_ms = 900
 
+/// Interval in milliseconds between idle rate-bucket sweeps.
 const bucket_sweep_interval_ms = 60_000
 
+/// Interval in milliseconds between periodic `RecoverQueue` ticks that
+/// reclaim durable cancellations and restart stalled queue drains.
 const queue_recovery_interval_ms = 100
 
+/// Nanoseconds per second used to compute `bucket_ttl_ns`.
 const one_second_ns = 1_000_000_000
 
+/// Returns the current Erlang monotonic timestamp in nanoseconds.
 fn monotonic_time_ns() -> Int {
   monotonic.time(monotonic.Nanosecond)
 }
 
+/// Three-state atomic lifecycle flag shared between a caller, its `Permit`,
+/// and the limiter's `Reservation` row (`pending_token` -> `accepted_token`
+/// or `cancelled_token`).
 type ReservationToken =
   atomic.Atomic
 
+/// Initial token state while an `Acquire` call is in flight; restart recovery
+/// CAS-cancels pending tokens so stale replies cannot grant reclaimed slots.
 const pending_token = 0
 
+/// Token state after the `Acquire` caller receives and accepts its `Permit`.
 const accepted_token = 1
 
+/// Terminal token state set on timeout, recovery revocation, or release.
 const cancelled_token = 2
 
+/// Allocates a new `ReservationToken` initialized to `pending_token` (`0`).
 fn new_reservation_token() -> ReservationToken {
   atomic.new()
 }
 
+/// Transitions `token` to `cancelled_token`. Returns `True` when this call
+/// changed the state from active to cancelled, or `False` if cancelled before.
 fn cancel_reservation_token(token: ReservationToken) -> Bool {
   atomic.exchange(token, cancelled_token) != cancelled_token
 }
 
+/// Returns `True` when `token` has not transitioned to `cancelled_token`.
 fn reservation_token_active(token: ReservationToken) -> Bool {
   atomic.get(token) != cancelled_token
 }
 
-/// Handle referencing a named connection limiter actor and its work queue.
+/// Handle referencing a named connection limiter actor and its `work_queue`.
 pub opaque type ConnectionLimiter {
   ConnectionLimiter(subject: Subject(Message), name: process.Name(Message))
 }
 
 /// Held connection capacity permit tying an upgrade reservation reference to
-/// its atomic cancellation token and durable cancellation ETS table.
+/// its atomic `ReservationToken` and durable `CancellationTable`.
 ///
-/// Must be bound to the WebSocket connection process via `bind_optional` and
-/// released via `release_optional` (or automatically on holder exit).
+/// Transports bind the permit to the WebSocket connection process with
+/// `bind_optional` and release it with `release_optional` (or let monitor
+/// exit release it).
 pub opaque type Permit {
   Permit(
     limiter: ConnectionLimiter,
@@ -90,41 +123,67 @@ pub opaque type Permit {
   )
 }
 
+/// Per-IP token bucket paired with the monotonic nanosecond timestamp of its
+/// last access for idle-bucket expiration.
 type RateBucket {
   RateBucket(bucket: rate_limit.Bucket, last_seen_ns: Int)
 }
 
+/// Active connection slot tracked by the limiter and mirrored in the
+/// checkpoint ETS table.
 type Reservation {
   Reservation(ip: String, owner: Pid, monitor: Monitor, token: ReservationToken)
 }
 
+/// Private `heirloom` `Set` storing `CheckpointReady`, active reservations,
+/// and per-IP rate buckets across limiter restarts.
 type CheckpointTable =
   heirloom.Table(CheckpointKey, CheckpointValue)
 
+/// Keys stored in `CheckpointTable`.
 type CheckpointKey {
+  /// Sentinel key proving the table finished initial persistence.
   CheckpointReady
+  /// Key for one active `Reservation` row.
   ReservationKey(reference.Reference)
+  /// Key for one per-IP `RateBucket` row.
   BucketKey(String)
 }
 
+/// Values stored in `CheckpointTable`; each variant pairs with its matching
+/// `CheckpointKey`.
 type CheckpointValue {
+  /// Value paired with `CheckpointReady`.
   Ready
+  /// Value paired with `ReservationKey`.
   SavedReservation(Reservation)
+  /// Value paired with `BucketKey`.
   SavedBucket(RateBucket)
 }
 
+/// Deferred ETS write accumulated during one state transition and flushed in
+/// insertion order by `persist`.
 type CheckpointChange {
+  /// Inserts or replaces `CheckpointKey` with `CheckpointValue`.
   Save(CheckpointKey, CheckpointValue)
+  /// Deletes `CheckpointKey` from `CheckpointTable`.
   Remove(CheckpointKey)
 }
 
+/// Public `OrderedSet` owned by the checkpoint manager so permit holders can
+/// publish cancellations even while the limiter actor is restarting.
 type CancellationTable =
   heirloom.Table(CancellationKey, ReservationToken)
 
+/// Key stored in `CancellationTable` identifying one cancelled reservation.
 type CancellationKey {
+  /// Marks `reference.Reference` as pending reclamation.
   Cancelled(reference.Reference)
 }
 
+/// Inserts `#(Cancelled(reservation), token)` into `table` with
+/// `ets:insert_new/2`. Returns `Ok(True)` on first insertion or `Ok(False)`
+/// if already indexed.
 @external(erlang, "beryl_connection_limit_ffi", "cancel")
 fn index_cancellation(
   table: CancellationTable,
@@ -132,6 +191,8 @@ fn index_cancellation(
   token: ReservationToken,
 ) -> Result(Bool, heirloom.TableError)
 
+/// Reads the first `#(reservation, token)` entry from `table`, or `Ok(None)`
+/// when the cancellation index is empty.
 @external(erlang, "beryl_connection_limit_ffi", "first_cancelled")
 fn first_cancelled(
   table: CancellationTable,
@@ -140,37 +201,57 @@ fn first_cancelled(
   heirloom.TableError,
 )
 
+/// Deletes `Cancelled(reservation)` from `table` after its slot is reclaimed.
 @external(erlang, "beryl_connection_limit_ffi", "remove_cancelled")
 fn remove_cancelled(
   table: CancellationTable,
   reservation: reference.Reference,
 ) -> Result(Nil, heirloom.TableError)
 
+/// Returns all `#(CheckpointKey, CheckpointValue)` rows currently stored in
+/// `table` for startup state reconstruction.
 @external(erlang, "beryl_connection_limit_ffi", "checkpoint_entries")
 fn checkpoint_entries(
   table: CheckpointTable,
 ) -> Result(List(#(CheckpointKey, CheckpointValue)), heirloom.TableError)
 
+/// Deletes `key` from `table`.
 @external(erlang, "beryl_connection_limit_ffi", "remove_checkpoint_entry")
 fn remove_checkpoint_entry(
   table: CheckpointTable,
   key: CheckpointKey,
 ) -> Result(Nil, heirloom.TableError)
 
+/// Provenance flag passed through `heirloom` heir data (`Bool`) telling the
+/// starting limiter whether the checkpoint table should already hold
+/// `CheckpointReady`.
 type CheckpointOrigin {
+  /// Brand-new checkpoint table (`False`) created on first startup.
   FreshCheckpoint
+  /// Recovered checkpoint table (`True`) handed back after a limiter restart.
   EstablishedCheckpoint
 }
 
+/// Internal failures during checkpoint handoff, state restoration, or ETS
+/// persistence; any error stops the limiter abnormally for supervisor restart.
 type CheckpointError {
+  /// An `EstablishedCheckpoint` lacked the `CheckpointReady` sentinel row.
   MissingCheckpointState
+  /// A checkpoint key held an unexpected value variant.
   InvalidCheckpointState
+  /// Reading from the checkpoint or cancellation ETS table failed.
   CheckpointLookupFailed(heirloom.TableError)
+  /// Writing to or deleting from an ETS table failed.
   CheckpointWriteFailed(heirloom.TableError)
+  /// Setting the checkpoint manager as table heir failed.
   CheckpointHeirFailed(heirloom.OwnershipError)
+  /// Decoding the `Bool` heir payload from an ETS transfer failed.
   CheckpointTransferFailed(heirloom.TransferDecodeError)
+  /// The checkpoint manager was unreachable or exited during handoff.
   CheckpointManagerUnavailable
+  /// Startup handoff exceeded `checkpoint_handoff_timeout_ms`.
   CheckpointHandoffTimedOut
+  /// Received an ETS transfer from an unexpected owner or without ownership.
   UnexpectedCheckpointTransfer
 }
 
@@ -178,23 +259,34 @@ type CheckpointError {
 /// ETS table ownership across limiter restarts.
 @internal
 pub opaque type CheckpointMessage {
+  /// Limiter startup request asking the manager to transfer the checkpoint
+  /// table to `Pid`.
   ClaimCheckpoint(Pid)
+  /// Limiter startup request fetching the shared public `CancellationTable`.
   GetCancellations(Subject(CancellationTable))
+  /// ETS heir transfer notification delivering the checkpoint table back to
+  /// the manager after a limiter exits.
   CheckpointTransferred(
     Result(
       heirloom.Transfer(CheckpointKey, CheckpointValue, Bool),
       heirloom.TransferDecodeError,
     ),
   )
+  /// Monitor notification that a queued `PendingClaim` process exited before
+  /// taking ownership.
   CheckpointClaimantDown(process.Down)
 }
 
+/// Ownership state machine of the checkpoint manager actor.
 type CheckpointState {
+  /// Manager owns `table` and can hand it to the next claimant at once.
   CheckpointAvailable(
     table: CheckpointTable,
     origin: CheckpointOrigin,
     cancellations: CancellationTable,
   )
+  /// `holder` owns `table`; at most one live `pending` claimant waits for
+  /// `holder` to return it via ETS heir transfer.
   CheckpointHeld(
     table: CheckpointTable,
     holder: Pid,
@@ -203,10 +295,13 @@ type CheckpointState {
   )
 }
 
+/// Queued replacement limiter waiting for the previous limiter to return the
+/// checkpoint table via heir transfer.
 type PendingClaim {
   PendingClaim(pid: Pid, monitor: Monitor)
 }
 
+/// Internal state of the connection limiter actor.
 type State {
   State(
     inbox: work_queue.Queue(Message),
@@ -228,6 +323,7 @@ type State {
 
 /// Internal message protocol for the connection limiter actor.
 pub opaque type Message {
+  /// Enqueued upgrade admission request checking capacity and per-IP rate.
   Acquire(
     reservation: reference.Reference,
     ip: String,
@@ -236,20 +332,32 @@ pub opaque type Message {
     token: ReservationToken,
     reply: fn(Result(Permit, Nil)) -> Nil,
   )
+  /// Enqueued request transferring permit monitoring to `owner`.
   Bind(
     reservation: reference.Reference,
     owner: Pid,
     reply: fn(Result(Nil, Nil)) -> Nil,
   )
+  /// Work-queue cleanup item activated after an `Acquire` call finishes;
+  /// releases `reservation` if `token` was cancelled before acceptance.
   Complete(reservation: reference.Reference, token: ReservationToken)
+  /// Self-sent wakeup instructing the actor to pop one item from `inbox`.
   Drain(subject: Subject(Message))
+  /// Periodic tick (100 ms) reclaiming durable cancellations and kicking
+  /// `Drain` if idle.
   RecoverQueue(subject: Subject(Message))
+  /// Direct asynchronous release sent after publishing to `cancellations`.
   Release(reservation: reference.Reference)
+  /// Monitor exit notification for a tracked permit owner.
   HolderDown(down: process.Down)
+  /// Periodic tick (60 s) evicting rate buckets idle for `bucket_ttl_ns`.
   Sweep(subject: Subject(Message))
+  /// Synchronous shutdown request replying `Nil` before stopping the actor.
   Stop(reply: Subject(Nil))
 }
 
+/// Flushes accumulated `checkpoint_changes` to `state.checkpoint` in
+/// insertion order (reversing the newest-first list) and clears the buffer.
 fn persist(state: State) -> Result(State, CheckpointError) {
   // Debit rate history before saving a grant. A cancelled token is durable
   // before removal; each reservation row is the sole source of its count.
@@ -267,6 +375,8 @@ fn persist(state: State) -> Result(State, CheckpointError) {
   Ok(State(..state, checkpoint_changes: []))
 }
 
+/// Calls `persist` only when `changed` is `True`; otherwise returns `state`
+/// unchanged.
 fn persist_if_changed(
   state: State,
   changed: Bool,
@@ -275,6 +385,8 @@ fn persist_if_changed(
   persist(state)
 }
 
+/// Persists checkpoint deletions if `state.total` dropped from `previous`,
+/// stopping abnormally on ETS write failure.
 fn continue_released(
   previous: State,
   state: State,
@@ -285,6 +397,8 @@ fn continue_released(
   }
 }
 
+/// Validates `CheckpointReady` against `origin` and folds all checkpoint rows
+/// into `initial` via `restore_checkpoint_entry`.
 fn open_state(
   initial: State,
   origin: CheckpointOrigin,
@@ -308,6 +422,12 @@ fn open_state(
   }
 }
 
+/// Restores one checkpoint row during startup.
+///
+/// For `SavedReservation`, atomically CAS-cancels any `pending_token` so
+/// pre-crash replies cannot later accept a discarded reservation; live
+/// accepted owners receive fresh monitors, and dead or cancelled rows queue
+/// deletion.
 fn restore_checkpoint_entry(
   state: State,
   entry: #(CheckpointKey, CheckpointValue),
@@ -362,6 +482,7 @@ fn restore_checkpoint_entry(
   }
 }
 
+/// Formats `error` as a human-readable abnormal-stop reason or log message.
 fn checkpoint_error_message(error: CheckpointError) -> String {
   case error {
     MissingCheckpointState -> "Connection limiter checkpoint state is missing"
@@ -384,6 +505,8 @@ fn checkpoint_error_message(error: CheckpointError) -> String {
   }
 }
 
+/// Formats a `beryl_heirloom` `OwnershipError` for logs and actor stop
+/// reasons.
 fn ownership_error_message(error: heirloom.OwnershipError) -> String {
   case error {
     heirloom.OwnershipTableDoesNotExist ->
@@ -401,11 +524,16 @@ fn ownership_error_message(error: heirloom.OwnershipError) -> String {
   }
 }
 
+/// Decodes the boolean heir-transfer flag (`True` -> `EstablishedCheckpoint`,
+/// `False` -> `FreshCheckpoint`).
 fn checkpoint_origin(established: Bool) -> CheckpointOrigin {
   use <- bool.guard(established, EstablishedCheckpoint)
   FreshCheckpoint
 }
 
+/// Transfers `table` to `claimant` via `heirloom.give_away`, transitioning to
+/// `CheckpointHeld` on success or remaining `CheckpointAvailable` if
+/// `claimant` already exited.
 fn give_checkpoint(
   table: CheckpointTable,
   origin: CheckpointOrigin,
@@ -421,6 +549,9 @@ fn give_checkpoint(
   }
 }
 
+/// Records `claimant` as the single monitored `PendingClaim` while `holder`
+/// still owns `table`, ignoring duplicate claims while an existing live
+/// claimant waits.
 fn retain_checkpoint_claim(
   table: CheckpointTable,
   holder: Pid,
@@ -461,6 +592,9 @@ fn retain_checkpoint_claim(
   }
 }
 
+/// Message handler for the checkpoint manager actor coordinating
+/// `GetCancellations`, `ClaimCheckpoint`, ETS heir `CheckpointTransferred`
+/// returns, and `CheckpointClaimantDown` exits.
 fn handle_checkpoint_message(
   state: CheckpointState,
   message: CheckpointMessage,
@@ -587,6 +721,10 @@ pub fn claim_checkpoint(
   process.send(manager, ClaimCheckpoint(claimant))
 }
 
+/// Runs the limiter startup handoff with `manager` within
+/// `checkpoint_handoff_timeout_ms`: captures the manager PID, fetches the
+/// `CancellationTable`, claims the checkpoint table, and verifies ownership
+/// and sender identity.
 fn receive_checkpoint(
   manager: Subject(CheckpointMessage),
 ) -> Result(
@@ -632,6 +770,8 @@ fn receive_checkpoint(
   }
 }
 
+/// Synchronously fetches the shared `CancellationTable` from `manager` while
+/// monitoring `owner` against manager crash during startup.
 fn receive_cancellations(
   manager: Subject(CheckpointMessage),
   owner: Pid,
@@ -690,6 +830,8 @@ pub fn supervised(
   |> static_supervisor.supervised
 }
 
+/// Delivers `outcome` to an `Acquire` caller and activates the reserved
+/// work-queue cleanup entry on denial so the slot is not held open.
 fn reply_to_acquire(
   inbox: work_queue.Queue(Message),
   reservation: reference.Reference,
@@ -703,6 +845,12 @@ fn reply_to_acquire(
   }
 }
 
+/// Main message handler for the connection limiter actor.
+///
+/// `Drain` pops one item per cycle from `state.inbox`, executes it, releases
+/// the work-queue lease, and self-sends the next `Drain` so direct control
+/// messages (`Release`, `HolderDown`, `Stop`) interleave between queued
+/// requests.
 fn handle_message(
   state: State,
   message: Message,
@@ -812,6 +960,12 @@ fn handle_message(
   }
 }
 
+/// Evaluates an `Acquire` request against per-IP capacity, total capacity,
+/// and per-IP connection rate.
+///
+/// When at capacity, drains `state.cancellations` first so pending releases
+/// free slots before rejecting. Re-checks `reservation_token_active` after
+/// debiting the rate bucket to avoid granting an already-cancelled permit.
 fn acquire_slot(
   state: State,
   reservation: reference.Reference,
@@ -875,6 +1029,8 @@ fn acquire_slot(
   }
 }
 
+/// Returns `True` when `ip` reached `max_per_ip` or total active reservations
+/// reached `max_total` (zero disables either cap).
 fn at_capacity(state: State, ip: String) -> Bool {
   let current = dict.get(state.counts, ip) |> result.unwrap(0)
   state.max_per_ip > 0
@@ -883,6 +1039,8 @@ fn at_capacity(state: State, ip: String) -> Bool {
   && state.total >= state.max_total
 }
 
+/// Debits one token from `ip`'s connection-rate bucket when `connection_rate`
+/// is enabled and records the updated `RateBucket` in `checkpoint_changes`.
 fn take_connection_token(
   state: State,
   ip: String,
@@ -911,6 +1069,8 @@ fn take_connection_token(
   }
 }
 
+/// Deletes rate buckets whose `last_seen_ns` is at least `bucket_ttl_ns` old
+/// and queues matching `Remove(BucketKey(ip))` checkpoint deletions.
 fn sweep_idle_buckets(state: State) -> State {
   let now = monotonic_time_ns()
   dict.fold(state.rate_buckets, state, fn(state, ip, entry) {
@@ -923,6 +1083,8 @@ fn sweep_idle_buckets(state: State) -> State {
   })
 }
 
+/// Schedules the next `Sweep` tick after `bucket_sweep_interval_ms` when
+/// `connection_rate` is enabled.
 fn schedule_sweep(
   subject: Subject(Message),
   connection_rate: Option(rate_limit.RateLimitConfig),
@@ -937,6 +1099,12 @@ fn schedule_sweep(
   }
 }
 
+/// Transfers monitor ownership of `reservation` from its upgrade caller to
+/// `owner` (the WebSocket connection process).
+///
+/// Rejects and releases the reservation if its token or durable cancellation
+/// entry is already cancelled; monitors the new `owner` before demonitoring
+/// `current_monitor` so there is no unmonitored gap.
 fn bind_holder(
   state: State,
   reservation: reference.Reference,
@@ -981,6 +1149,9 @@ fn bind_holder(
   }
 }
 
+/// Cancels `reservation`'s token, activates its work-queue cleanup, demonitors
+/// its holder, decrements per-IP and total counts, and queues checkpoint
+/// deletion.
 fn release_reservation(
   state: State,
   reservation: reference.Reference,
@@ -1004,6 +1175,8 @@ fn release_reservation(
   }
 }
 
+/// Loops over `state.cancellations`, revoking each token, releasing its
+/// tracked reservation if present, and removing the durable cancellation row.
 fn reclaim_cancelled_holders(state: State) -> Result(State, CheckpointError) {
   use cancelled <- result.try(
     first_cancelled(state.cancellations)
@@ -1024,11 +1197,15 @@ fn reclaim_cancelled_holders(state: State) -> Result(State, CheckpointError) {
   }
 }
 
+/// Reclaims all pending durable cancellations and persists checkpoint
+/// deletions if `total` decreased.
 fn persist_cancelled_holders(state: State) -> Result(State, CheckpointError) {
   use recovered <- result.try(reclaim_cancelled_holders(state))
   persist_if_changed(recovered, recovered.total != state.total)
 }
 
+/// Decrements `state.total` (clamped at zero) and removes or decrements the
+/// per-IP counter for `ip`.
 fn release_slot(state: State, ip: String) -> State {
   let total = int.max(state.total - 1, 0)
   case dict.get(state.counts, ip) {
@@ -1043,6 +1220,9 @@ fn release_slot(state: State, ip: String) -> State {
   }
 }
 
+/// Submits an `Acquire` call with a reserved `Complete` cleanup item through
+/// `limiter`'s work queue and CAS-accepts the returned `Permit` token from
+/// `pending_token` to `accepted_token`.
 fn request(limiter: ConnectionLimiter, ip: String) -> Result(Permit, Nil) {
   use inbox <- result.try(
     work_queue.lookup(limiter.name) |> result.replace_error(Nil),
@@ -1082,6 +1262,8 @@ fn request(limiter: ConnectionLimiter, ip: String) -> Result(Permit, Nil) {
   outcome
 }
 
+/// Activates the reserved `Complete` cleanup item for `reservation` in
+/// `inbox`, logging a warning on unexpected queue errors.
 fn complete_request(
   inbox: work_queue.Queue(Message),
   reservation: reference.Reference,
@@ -1097,6 +1279,7 @@ fn complete_request(
   }
 }
 
+/// Schedules the next `RecoverQueue` tick after `queue_recovery_interval_ms`.
 fn schedule_queue_recovery(subject: Subject(Message)) -> Nil {
   let _timer =
     process.send_after(
@@ -1107,6 +1290,10 @@ fn schedule_queue_recovery(subject: Subject(Message)) -> Nil {
   Nil
 }
 
+/// Constructs the `actor.Builder` for the connection limiter actor, computing
+/// `bucket_ttl_ns` so idle rate buckets remain for at least one full burst refill
+/// window (minimum 60 seconds), claiming and restoring the checkpoint table,
+/// reclaiming durable cancellations, and re-arming `manager` as table heir.
 fn build(
   max_per_ip: Int,
   max_total: Int,
@@ -1244,6 +1431,7 @@ pub fn enabled(max_per_ip: Int, max_total: Int, connection_rate: Int) -> Bool {
   max_per_ip > 0 || max_total > 0 || connection_rate > 0
 }
 
+/// Delegates permit acquisition for `ip` to `request`.
 fn acquire(limiter: ConnectionLimiter, ip: String) -> Result(Permit, Nil) {
   request(limiter, ip)
 }
@@ -1263,6 +1451,8 @@ pub fn acquire_optional(
   }
 }
 
+/// Runs `bind_request` and invokes `release_with_cancel_hook` if binding
+/// fails so no orphaned reservation leaks.
 fn bind(permit: Permit, after_cancel: fn() -> Nil) -> Result(Nil, Nil) {
   let outcome = bind_request(permit)
   case outcome {
@@ -1274,6 +1464,8 @@ fn bind(permit: Permit, after_cancel: fn() -> Nil) -> Result(Nil, Nil) {
   }
 }
 
+/// Sends a synchronous `Bind` request for `permit.reservation` through the
+/// limiter work queue with `registry_call_timeout_ms`.
 fn bind_request(permit: Permit) -> Result(Nil, Nil) {
   use inbox <- result.try(
     work_queue.lookup(permit.limiter.name) |> result.replace_error(Nil),
@@ -1289,7 +1481,7 @@ fn bind_request(permit: Permit) -> Result(Nil, Nil) {
 }
 
 /// Transfers permit monitor ownership to `process.self()` when `permit` is
-/// `Some(_)`, releasing the permit automatically if binding fails.
+/// `Some(_)`, releasing the permit on bind failure.
 pub fn bind_optional(permit: Option(Permit)) -> Result(Nil, Nil) {
   bind_optional_with_cancel_hook(permit, fn() { Nil })
 }
@@ -1307,9 +1499,9 @@ pub fn bind_optional_with_cancel_hook(
   }
 }
 
-/// Releases `permit` idempotently by publishing its reservation to the
-/// durable cancellation ETS table, revoking its atomic token, invoking
-/// `after_cancel`, and sending `Release` to the live limiter process.
+/// Releases `permit` idempotently by writing its reservation to the durable
+/// cancellation table, revoking its atomic token, invoking `after_cancel`,
+/// and sending `Release` to the live limiter process.
 @internal
 pub fn release_with_cancel_hook(
   permit: Permit,
@@ -1335,6 +1527,8 @@ pub fn release_with_cancel_hook(
   }
 }
 
+/// Invokes `after_cancel`, then sends `Release(permit.reservation)` directly
+/// to the limiter's published endpoint if the limiter is alive.
 fn notify_release(permit: Permit, after_cancel: fn() -> Nil) -> Nil {
   after_cancel()
   // Cancel before resolving the owner so live and restart recovery can reclaim it.
