@@ -28,20 +28,22 @@ core configuration.
 
 ## Processes in the child specification
 
-```text
-beryl internal supervisor (one-for-one, 3 restarts / 5 seconds)
-|- socket factory supervisor (Permanent)
-|  `- socket actor (one per connection, Temporary)
-|     `- topic worker supervisor (channel layer only, linked to the socket actor)
-|        `- topic worker (one per accepted socket/topic join, Temporary)
-|- router actor (Transient, significant)
-`- limiter supervisor (optional, Permanent, rest-for-one, 3 restarts / 5 seconds)
-   |- checkpoint manager (Permanent)
-   `- connection limiter (Permanent)
+The **beryl internal supervisor** uses a one-for-one strategy. It supervises
+these processes:
 
-transport connection process (outside the beryl subtree)
-`- owns the WebSocket and performs frame writes
-```
+- **Socket factory supervisor** (`Permanent`)
+  - **Socket actor** (`Temporary`): one per WebSocket connection.
+    - **Topic worker supervisor**: linked to the socket actor when you use `beryl/channel`.
+      - **Topic worker** (`Temporary`): one per accepted topic join on that socket.
+- **Router actor** (`Transient`, significant)
+- **Limiter supervisor** (`Permanent`, optional): uses rest-for-one, with a limit of 3 restarts in 5 seconds.
+  - **Checkpoint manager** (`Permanent`)
+  - **Connection limiter** (`Permanent`)
+
+The **transport connection process** runs outside this tree. It owns the
+WebSocket and writes frames.
+
+### What happens on restart
 
 - **Router actor (`Transient`, significant):** maintains the socket table and
   topic subscriber index behind a stable registered name. After a router
@@ -49,7 +51,7 @@ transport connection process (outside the beryl subtree)
   connections close (sends during the brief restart window return an
   `overload.AdmissionError`). A graceful `beryl.stop` shuts down the entire
   subtree without restarting.
-- **Socket factory and socket actors (`Temporary`):** the factory starts one
+- **Socket factory and socket actors:** the factory starts one
   socket actor per WebSocket connection and registers it with the router before
   `init` runs, so a slow `init` never stalls other connections. If the factory
   crashes, active sockets close and the replacement factory accepts new
