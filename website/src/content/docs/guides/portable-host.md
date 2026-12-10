@@ -3,45 +3,48 @@ title: Host the channel protocol yourself
 description: Run the channel protocol on Erlang or JavaScript with host-owned I/O.
 ---
 
-`beryl_protocol` provides pure channel lifecycle transitions on Erlang and
-JavaScript. A host supplies decoded inputs and time, then executes the returned
-actions in order. The core does not read a clock, write a socket, authenticate
-a user, or run an application callback.
+`beryl_protocol` provides pure channel lifecycle transitions for both Erlang
+and JavaScript. The host supplies decoded inputs and timestamps, then executes
+the returned actions in order; the protocol core itself never reads a clock,
+writes to a socket, authenticates a user, or runs application callbacks.
 
-The `beryl` package runs on the same transitions, with its own actors,
-supervision, queue budgets, PubSub, and presence. Use `beryl_protocol`
-directly when you write your own host. The
-[Durable Object example](https://github.com/tylerbutler/beryl/tree/main/examples/portable_channels)
-is one: it runs one Durable Object per match, with a counter and a persistent
-roster, and works with the official Phoenix JavaScript client.
+The `beryl` BEAM package builds on these exact transitions and layers OTP
+actors, supervision, queue budgets, PubSub, and presence on top. Use
+`beryl_protocol` directly when you write your own host runtime. For a complete
+reference implementation, see the
+[Durable Object example](https://github.com/tylerbutler/beryl/tree/main/examples/portable_channels),
+which runs one Cloudflare Durable Object per match with a counter, a persistent
+roster, and full compatibility with the official Phoenix JavaScript client.
 
 ## Execute actions in order
 
-Keep one protocol state per connection. Process an input, store the next state,
-then execute its actions in order. Feed application decisions and host cleanup
-completions back through the core. Do not let a later input overtake unfinished
-cleanup for that connection.
+Keep one protocol state per connection: process an input, save the next state,
+execute its returned actions in order, and feed application decisions and host
+cleanup completions back through the core without letting a later input
+overtake unfinished cleanup.
 
-The host must finish the old topic instance's cleanup before it authorizes a
-replacement join. Send the successful join reply before initial pushes.
-Subscription admission, callback failure, send failure, and persistence failure
-need explicit host handling. Do not continue with a partially executed action
-list after an error.
+Finish cleaning up any closed topic instance before authorizing a replacement
+join, and send successful join replies ahead of initial pushes. Handle
+subscription admission, callback failure, send failure, and persistence failure
+explicitly rather than continuing through a partially executed action list
+after an error.
 
-The portable pending-operation limit bounds the core's ledger. A host must
-also bound inbound frames, application queues, and retained bytes. On the
-BEAM, beryl adds count and byte admission budgets; see
-[Handle overload](/guides/overload/).
+While the portable pending-operation limit caps the core's internal ledger,
+your host is still responsible for capping inbound frames, application queues,
+and retained bytes. On the BEAM, beryl enforces count and byte admission
+budgets; see [Handle overload](/guides/overload/).
 
 ## Framing
 
-The core works with normalized messages rather than bytes. On the BEAM, beryl
-frames messages with its pluggable codec API, including Phoenix text and binary
-support. The JavaScript example uses Roost for Phoenix framing.
+Because the protocol core operates on normalized messages rather than raw
+bytes, your host owns framing. On the BEAM, beryl uses its pluggable codec API
+(including Phoenix text and binary frames); the JavaScript Durable Object
+example uses Roost for Phoenix framing.
 
 ## Configure limits
 
-Use a focused builder to change one setting and keep the other defaults:
+Adjust individual limits with focused builders while preserving the remaining
+defaults:
 
 ```gleam
 import beryl_protocol as protocol
@@ -52,58 +55,59 @@ let assert Ok(config) =
 ```
 
 `with_max_topic_bytes`, `with_max_event_bytes`, `with_max_channels`, and
-`with_max_pending` follow the same pattern. Each builder keeps earlier
-overrides and the topicless-event setting. Use `with_limits` to set all five
-limits together. Both forms return `Error(InvalidConfig(limit, value))` for an
-unsupported value, with a typed `ConfigLimit` that identifies the setting.
+`with_max_pending` follow the same builder pattern, preserving earlier
+overrides and the topicless-event setting. Use `with_limits` to configure all
+five together; both forms return `Error(InvalidConfig(limit, value))` with a
+typed `ConfigLimit` when a value is unsupported.
 
 ## Reply capabilities
 
-Join and reply handles identify one operation in one channel generation and
-connection. They do not derive identity from client-supplied references.
-Reply handles are single use. Completion, discard, and final topic cleanup
-release their capacity.
+Join and reply handles identify one specific operation within one channel
+generation and connection rather than relying on client-supplied wire
+references. Reply handles are single-use capabilities whose capacity is
+released when you complete, discard, or clean up the topic.
 
-`Operation(kind)` separates four kinds of capability. Return the `JoinKind`
-handle from `DeliverJoin` in `AcceptJoin`, `RejectJoin`, or `CallbackFinished`.
-Return the separate `AdmissionKind` handle from `AdmitJoin` in
-`AdmissionFinished`. `DeliverMessage` supplies an optional `ReplyKind` handle
-for `Reply` or `Discard`. `CloseChannel` supplies a `CleanupKind` handle for
-`DrainFinished` and `CleanupFinished`. The compiler rejects a handle of the
-wrong kind; a stale handle of the correct kind is a successful no-op.
+`Operation(kind)` separates four capability kinds at compile time:
 
-On the BEAM, applications see these handles as the opaque `JoinReference` and
-`ReplyReference` types. Applications return the exact handle they received. A
-stale completion must not consume a newer request, even if the client reuses
-its wire references.
+- Return the `JoinKind` handle from `DeliverJoin` in `AcceptJoin`,
+  `RejectJoin`, or `CallbackFinished`.
+- Return the `AdmissionKind` handle from `AdmitJoin` in `AdmissionFinished`.
+- Return the optional `ReplyKind` handle from `DeliverMessage` in `Reply` or
+  `Discard`.
+- Return the `CleanupKind` handle from `CloseChannel` in `DrainFinished` and
+  `CleanupFinished`.
+
+The compiler rejects mismatched handle kinds, and a stale handle of the right
+kind is a safe no-op. On the BEAM, applications interact with these handles as
+the opaque `JoinReference` and `ReplyReference` types, preventing stale
+completions from consuming newer requests even if a client reuses wire refs.
 
 ## Deadlines and restoration
 
-The host schedules the next required deadline and supplies time when it runs
-the expiry transition. Application traffic does not refresh the heartbeat
-deadline. A delayed or duplicate timer must consult current protocol state.
+Your host schedules the next required deadline and passes the current time when
+running expiry transitions. Application messages never extend the heartbeat
+deadline, so delayed or duplicate timers must always check current protocol
+state before acting.
 
-Persist the core's versioned export together with a host save time.
-Restore connection identity, channel generations, and operation counters before
-accepting new work. Account for elapsed time during hibernation and rebase
-deadlines onto the new runtime's clock. Do not compare monotonic timestamps
-from different runtime instances.
+When hibernating or persisting state, store the core's versioned export
+alongside a host save timestamp so you can restore connection identity, channel
+generations, and operation counters before admitting new work. Account for
+elapsed hibernation time and rebase deadlines onto the new runtime clock
+instead of comparing monotonic timestamps across runtime instances.
 
-Do not serialize callbacks, credentials, process handles, or queue reservations.
-Invalidate application work that the host cannot recover. Require affected
-channels to rejoin and authorize them again; return a fresh authoritative
-snapshot. Invalid attachments require a reconnect.
+Never serialize callbacks, credentials, process handles, or queue reservations.
+Invalidate any in-flight application work the host cannot recover, require
+affected channels to rejoin and reauthorize with a fresh snapshot, and force a
+reconnect if saved attachments are invalid.
 
 ## Application authority and command retries
 
-Channel leave and transport disconnect do not imply that a player left an
-application roster. The application owns that rule.
+A channel leave or transport disconnect does not automatically mean a user left
+an application roster; your application owns that rule.
 
-Phoenix references correlate protocol replies. A stable application command
-ID and a durable deduplication record protect mutations against retries after
-a lost reply or reconnect. Persist the mutation and its deduplication record
-in the same transaction. The core cannot provide exactly-once application
-execution or replace authorization and sequence checks.
-
-The Durable Object example demonstrates hibernation, retries, and rejoin
-recovery.
+Phoenix references correlate protocol replies, whereas durable mutations need a
+stable application command ID stored alongside a deduplication record in the
+same transaction so retries after a lost reply or reconnect stay safe. The
+protocol core cannot provide exactly-once application execution or replace
+authorization and sequence checks. See the Durable Object example for a
+working pattern covering hibernation, command retries, and rejoin recovery.

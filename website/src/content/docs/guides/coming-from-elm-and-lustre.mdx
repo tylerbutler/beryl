@@ -89,8 +89,8 @@ actor, and with `beryl/channel` each joined topic gets its own worker process.
 Because beryl has no `view` function, changing a socket's model or a channel's
 state never writes a WebSocket frame on its own. Data leaves the server only
 when your callback explicitly returns a reply, push, or broadcast value. That
-separation lets you keep internal bookkeeping—such as joined topics, pending
-request references, or cached session IDs—inside your state without ever
+separation lets you keep internal bookkeeping (such as joined topics, pending
+request references, or cached session IDs) inside your state without ever
 serializing it to clients.
 
 Try the simulation below to see the difference. Increment the server model a few
@@ -102,7 +102,7 @@ created, not the later model value.
 
 In the demo, **Increment model** stands for a typed server-side
 `Info(Increment)`, while **Request count** represents a client `get_count`
-request carrying a `ReplyReference`. The underlying raw-dispatch counter handler
+request with a `ReplyReference`. The underlying raw-dispatch counter handler
 comes from
 [`tutorial_counter.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/test/tutorial_counter.gleam):
 
@@ -112,7 +112,7 @@ comes from
 
 When you choose raw dispatch with `beryl.supervised`, beryl captures your
 generic `Model` and `Message` types in monomorphic closures behind an opaque
-`beryl.Sockets` handle—nothing is converted to `Dynamic` except decoded client
+`beryl.Sockets` handle, keeping everything strongly typed except decoded client
 payloads.
 
 The live poll example includes a complete raw-dispatch implementation in
@@ -133,9 +133,9 @@ has to wrap untrusted wire data.
 ### Explicit joins, references, and ordered effects
 
 Every `socket.Join` includes a `socket.JoinReference`, and client requests that
-expect a reply carry an `Option(socket.ReplyReference)`. Both are opaque,
-single-use runtime tokens that you pass back verbatim—never reconstruct them
-from wire strings.
+expect a reply include an `Option(socket.ReplyReference)`. Both are opaque,
+single-use runtime tokens that you pass back verbatim without ever
+reconstructing them from wire strings.
 
 When a client joins a valid `poll:*` topic, `raw.update` records the topic in
 the socket's `Model` and returns `socket.AcceptJoin` with the exact reference:
@@ -157,10 +157,10 @@ is released promptly.
 
 ### Server-side messages and cleanup
 
-External processes—such as a timer actor expiring a poll after 60 seconds—send
+External processes (such as a timer actor expiring a poll after 60 seconds) send
 typed events back into the socket through `socket.notify`. Unlike a channel's
-`on_info`, raw `socket.Info` carries no topic, so `ClosePoll` includes both the
-topic string and an `expiry_token` to guard against stale timers:
+`on_info`, raw `socket.Info` includes no topic name, so `ClosePoll` includes
+both the topic string and an `expiry_token` to guard against stale timers:
 
 ```gleam file="examples/live_poll/src/live_poll/raw.gleam#info-branch"
 ```
@@ -191,9 +191,9 @@ browser frontend.
 In Elm or Lustre, your application usually owns a single root `Model`. In
 beryl, `init` runs once for every WebSocket connection, so each socket actor
 stores its own isolated `Model`. If two browser tabs need to agree on poll
-totals, chat history, or rate counters, that shared state cannot live in any
-socket's `Model`—it belongs in a separate OTP actor, an ETS table, a database,
-or [`beryl/presence`](/guides/presence/).
+totals, chat history, or rate counters, that shared state belongs in a separate
+OTP actor, an ETS table, a database, or [`beryl/presence`](/guides/presence/),
+not inside any socket's `Model`.
 
 ### 2. Effect list order is wire order
 
@@ -206,20 +206,13 @@ Putting `AcceptJoin` before `Push`, `PresenceTrack` before `PushPresence`, or
 ### 3. Crash isolation narrows failures instead of crashing the whole app
 
 If an Elm or Lustre update throws, the entire UI stops. On the BEAM, beryl
-catches callback panics and closes the narrowest scope that was compromised
-while every other connected socket keeps running:
-
-| Crash location | Runtime behavior |
-| --- | --- |
-| Raw `init` | The socket is not registered and the connection closes. |
-| Raw `Join`, or channel `join` | Only that join is rejected. |
-| Raw `Message` or `Binary`, or channel `on_message`, `on_info`, or `on_presence` | Only that joined topic closes. |
-| Raw `Info` | The whole socket closes, because beryl does not know which topic a raw `Info` targets. |
-| Raw `Closed` or channel `on_terminate` | The crash is logged and teardown completes without further actions. |
-
-Notice the subtle difference on `Info`: because a channel's `on_info` belongs
-to one topic worker, a panic there closes only that topic, whereas a panic in
-raw `socket.Info` closes the entire connection.
+catches callback panics and closes only the narrowest affected scope (the
+rejected join, single topic, or single socket) while every other connection
+keeps running. One key contrast between beryl's two APIs: a panic in a
+channel's `on_info` closes only that topic worker, whereas a panic in raw
+`socket.Info` closes the whole socket because beryl cannot tell which topic it
+targeted. See [When callbacks panic](/guides/error-handling/#when-callbacks-panic)
+for the complete crash-isolation tables.
 
 ### 4. Supervision restores the service, not socket state
 
@@ -235,10 +228,10 @@ lives outside socket memory.
 Each raw socket actor processes its mailbox one message at a time. Blocking
 inside raw `update` stalls every topic and heartbeat check on that connection
 (though other sockets continue normally). With `beryl/channel`, each joined
-topic runs in its own worker process, so slow work delays only that topic—while
-still waiting during `join` and teardown. Either way, keep slow database calls,
-HTTP requests, and timers in dedicated processes and send a small typed result
-back through `socket.notify` or `channel.notify`.
+topic runs in its own worker process so slow work delays only that topic, while
+the socket still waits during `join` and teardown. Either way, keep slow
+database calls, HTTP requests, and timers in dedicated processes and send a
+small typed result back through `socket.notify` or `channel.notify`.
 
 ## Next steps
 

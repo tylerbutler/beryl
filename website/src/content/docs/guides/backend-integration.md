@@ -3,16 +3,15 @@ title: Connect beryl to an existing backend
 description: Keep authentication and database writes in your backend, then send real-time updates through beryl.
 ---
 
-beryl does not need to manage your full application. An existing Phoenix,
-Rails, or Gleam backend can manage **authentication and database writes**.
-beryl can send real-time updates to connected clients.
+beryl does not have to replace your application backend. An existing Phoenix,
+Rails, Go, or Gleam service can stay the source of truth for **authentication
+and database writes**, while beryl maintains live WebSocket connections and
+fans out updates:
 
-This guide uses this design:
-
-1. The backend authenticates users and issues a token.
-2. beryl verifies the token when the socket connects.
-3. The backend calls an internal publish endpoint when application data changes.
-4. The endpoint sends the change with `beryl.broadcast`.
+1. Your backend authenticates users and issues a signed token.
+2. beryl verifies that token in `on_connect` when the browser connects.
+3. Whenever domain data changes, your backend posts to a private publish endpoint.
+4. That endpoint pushes the change to subscribers with `beryl.broadcast`.
 
 ```text
 Browser ──WebSocket──► beryl ◄──HTTP POST /internal/publish── Backend
@@ -20,16 +19,15 @@ Browser ──WebSocket──► beryl ◄──HTTP POST /internal/publish─�
                          └── broadcasts to topic subscribers     └── owns auth + DB
 ```
 
-Your backend stays the source of truth for authentication and database
-writes. Trusted HTTP handlers, workers, and webhook consumers can publish
-updates. With PubSub, one `beryl.broadcast` reaches subscribers on every
-connected node. Either API can provide the `beryl.Sockets` handle:
-`beryl.supervised` and `channel.supervised` return the same type.
+Any trusted HTTP handler, background worker, or webhook consumer can publish
+through the same `beryl.Sockets` handle (identical whether started with
+`channel.supervised` or `beryl.supervised`), and adding PubSub extends one
+`beryl.broadcast` call across every connected node.
 
 ## Add a private publish endpoint
 
-Run the endpoint on the Ewe listener that serves the WebSocket transport.
-Protect it with a shared secret. Only the backend must be able to publish.
+Serve the publish endpoint on the same Ewe listener that handles WebSocket
+upgrades, guarded by a shared secret so only your backend can call it:
 
 ```gleam
 import beryl
@@ -60,9 +58,10 @@ fn empty_response(status: Int) -> Response(ewe.Body) {
 }
 ```
 
-Return `400` for an invalid request and `413` if the body or broadcast is too
-large. If beryl is unavailable or its queue is full, return `503`. A `202`
-means beryl accepted the update, not that every subscriber received it.
+Map admission and validation outcomes to clear HTTP statuses: `400` for
+malformed JSON, `413` if the body or broadcast exceeds limits, `503` when
+beryl is unavailable or overloaded, and `202` once beryl accepts the broadcast
+(confirming router admission, not client receipt):
 
 ```gleam
 import beryl/overload
@@ -115,6 +114,10 @@ fn broadcast_update(
 
 ## Protect the endpoint
 
+Compare the shared secret in constant time with `crypto.secure_compare` and
+keep the route on a private network or behind a reverse proxy that blocks
+public browser traffic:
+
 ```gleam
 import gleam/crypto
 
@@ -130,38 +133,23 @@ fn authorized_internal(http_request: Request(body)) -> Bool {
 }
 ```
 
-Keep this endpoint on a private network or behind a trusted proxy. Do not let
-browsers access it.
-
 ## Send typed updates to one socket
 
-Use `beryl.broadcast` when the backend sends JSON payloads by topic.
+Use `beryl.broadcast` when your backend publishes JSON updates by topic. When
+a long-lived process in the same BEAM node needs to send a typed message to
+one specific connection, pass `channel.JoinContext.self` and call
+`channel.notify(sender, message)` so it arrives in that join's `on_info`
+callback (or pass `socket.ConnectInfo.self` and call `socket.notify` for raw
+dispatch `socket.Info`).
 
-For typed updates from a long-lived application actor, pass
-`socket.ConnectInfo.self` to the producer and call
-`socket.notify(sender, message)`. The socket's `update` callback receives
-`socket.Info(message)`. With channel handlers, pass `channel.JoinContext.self`
-and call `channel.notify(sender, message)` to deliver to that join's `on_info`
-callback.
-
-Both functions return an admission `Result`. `Ok(Nil)` means queued, not
-handled. The producer must handle rejection when the target is closed,
-unavailable, or full, or when the message is too large. A channel sender
-belongs to one join and cannot deliver to a later join of the same topic.
-
-Direct notification works when the producer accepts a typed sender or a
-callback that can map its event to your application message and return the
-notification result. Neither `socket.Sender` nor `channel.Sender` is a
-`Subject`; you cannot pass one to an interface that accepts only
-`Subject(event)`.
-
-For a Subject-only producer, change its subscription interface if you control
-it, or keep the adaptation in your application. Any application-owned
-forwarder must handle message conversion, admission errors, unsubscription,
-and cleanup when the socket or join ends. Direct notification does not supply
-that lifecycle policy.
+Both notification functions return an admission `Result(Nil, overload.AdmissionError)`
+and are not BEAM `Subject` handles, so adapt Subject-only producers inside an
+application-owned forwarder that handles conversion, admission errors, and
+cleanup when the join or socket ends. See
+[Read `JoinContext`](/guides/channels/#read-joincontext-and-use-its-typed-sender)
+and [Handle send results](/guides/overload/#handle-send-results).
 
 ## Next steps
 
-- [Authentication](/guides/authentication/): verify the tokens your backend issues when the socket connects
-- [PubSub](/guides/pubsub/#connect-beryl-to-pubsub): reach subscribers on every node with one `beryl.broadcast`
+- [Authentication](/guides/authentication/): verify tokens issued by your backend during WebSocket upgrade
+- [PubSub](/guides/pubsub/#connect-beryl-to-pubsub): distribute `beryl.broadcast` across multiple BEAM nodes
