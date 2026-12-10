@@ -187,6 +187,18 @@ importers:
         specifier: ^1.63.0
         version: 1.64.1
 
+  livebook_widget:
+    devDependencies:
+      '@playwright/test':
+        specifier: ^1.64.1
+        version: 1.64.1
+      esbuild:
+        specifier: ^0.28.1
+        version: 0.28.2
+      phoenix:
+        specifier: 1.8.17
+        version: 1.8.17
+
   lustre_presence:
     dependencies:
       phoenix:
@@ -909,6 +921,9 @@ packages:
   phoenix@1.8.16:
     resolution: {integrity: sha512-bNNJkYBnES2MHo8XjBg6ROK7iU7FeYfkANpTnYzh2ecOipI+8ZF1wiiWdvqv2YfV4MVb9yFJBE2BPF+RXgXXuw==}
 
+  phoenix@1.8.17:
+    resolution: {integrity: sha512-lu+Cnz+o6QGG3rmTg4rAJbnBLSEjKDTtkD3PeTC3DLBP0zjBfEmQ7yOZniMTRpmMowlrUVRfoC693xxv+Yqa4Q==}
+
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
 
@@ -1577,6 +1592,8 @@ snapshots:
   pathe@2.0.3: {}
 
   phoenix@1.8.16: {}
+
+  phoenix@1.8.17: {}
 
   picocolors@1.1.1: {}
 
