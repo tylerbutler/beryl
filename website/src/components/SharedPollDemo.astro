@@ -12,9 +12,9 @@ import "../styles/tutorial-demos.css";
 				{["Alice", "Bob"].map((name) => (
 					<section class="demo-panel" data-client={name} aria-label={`${name}'s socket`}>
 						<div class="demo-heading"><strong>{name}</strong></div>
-						<p class="demo-label" data-connection>Connected; subscribed to poll:demo</p>
-						<span class="demo-label">Private model subset (sender omitted)</span>
-						<pre class="demo-code" data-private>topics: {"{"}"poll:demo"{"}"}</pre>
+						<p class="demo-label" data-connection>Connected; joined poll:demo</p>
+						<span class="demo-label">Private channel state</span>
+						<pre class="demo-code" data-private>"demo"</pre>
 						<div class="demo-controls">
 							<button type="button" data-vote="gleam">Vote Gleam</button>
 							<button type="button" data-vote="erlang">Vote Erlang</button>
@@ -26,7 +26,7 @@ import "../styles/tutorial-demos.css";
 					</section>
 				))}
 			</div>
-			<p class="demo-route" data-route>Each join was accepted without totals, then get_state fetched them.</p>
+			<p class="demo-route" data-route>Each join returned channel.accept("demo"), then get_state fetched the totals.</p>
 			<svg class="demo-paths" viewBox="0 0 600 64" preserveAspectRatio="none" aria-hidden="true">
 				{[
 					{ name: "Alice", path: "M150 0 V22 Q150 32 160 32 H290 Q300 32 300 42 V64" },
@@ -44,18 +44,18 @@ import "../styles/tutorial-demos.css";
 				<p class="demo-totals" data-totals>Gleam 0 / Erlang 0</p>
 				<p data-members>Room members: 2</p>
 			</section>
-			<p class="demo-label">Ordered output effects (pseudocode)</p>
-			<pre class="demo-code" data-effects>Join: AcceptJoin(ref, None)
-Fetch: ReplyOk(get_state ref, totals)</pre>
+			<p class="demo-label">Ordered channel actions (pseudocode)</p>
+			<pre class="demo-code" data-effects>Join: channel.accept("demo")
+Fetch: channel.reply_ok(reply, totals)</pre>
 			<button type="button" data-reset>Reset</button>
 		</fieldset>
 		<p class="demo-status" role="status" aria-atomic="true" data-status>
-			Alice and Bob have separate socket models. Both fetched the shared totals.
+			Alice and Bob have separate channel states. Both fetched the shared totals.
 		</p>
 		<p class="demo-caption">Local simulation, not a BEAM server. Each valid click adds a vote;
-			there is no one-vote-per-person rule. This Voting checkpoint has no poll-closing timer.</p>
+			there is no one-vote-per-person rule.</p>
 		<noscript><p>The voter receives a reply; the other subscribed socket receives a broadcast.
-			One disconnect discards that socket's model. The store keeps the poll while another member
+			One disconnect stops that channel worker. The store keeps the poll while another member
 			remains, then deletes the room when its last member leaves.</p></noscript>
 	</figure>
 </shared-poll-demo>
@@ -99,9 +99,9 @@ Fetch: ReplyOk(get_state ref, totals)</pre>
 				this.dataset["busy"] = String(busy);
 				for (const client of clients) {
 					element(client.panel, "[data-connection]", HTMLElement).textContent = client.connected
-						? "Connected; subscribed to poll:demo" : "Disconnected; no subscription";
+						? "Connected; joined poll:demo" : "Disconnected; no subscription";
 					element(client.panel, "[data-private]", HTMLElement).textContent = client.connected
-						? 'topics: {"poll:demo"}' : "No model: socket stopped";
+						? '"demo"' : "No channel: socket stopped";
 					element(client.panel, "[data-receipt]", HTMLElement).textContent = totalsText(client.received);
 					element(client.panel, "[data-delivery]", HTMLElement).textContent = client.connected
 						? client.delivery : `${client.delivery} (offline; no new updates)`;
@@ -126,9 +126,9 @@ Fetch: ReplyOk(get_state ref, totals)</pre>
 					client.received = { ...room };
 					client.delivery = "Reply to get_state";
 				}
-				route.textContent = "Each join was accepted without totals, then get_state fetched them.";
-				effects.textContent = "Join: AcceptJoin(ref, None)\nFetch: ReplyOk(get_state ref, totals)";
-				status.textContent = "Alice and Bob have separate socket models. Both fetched the shared totals.";
+				route.textContent = 'Each join returned channel.accept("demo"), then get_state fetched the totals.';
+				effects.textContent = 'Join: channel.accept("demo")\nFetch: channel.reply_ok(reply, totals)';
+				status.textContent = "Alice and Bob have separate channel states. Both fetched the shared totals.";
 				render();
 			};
 			for (const client of clients) {
@@ -147,14 +147,14 @@ Fetch: ReplyOk(get_state ref, totals)</pre>
 						}));
 						busy = true;
 						render();
-						route.textContent = `${client.name} -> update -> shared store: vote ${choice}`;
+						route.textContent = `${client.name} -> on_decoded_message -> shared store: vote ${choice}`;
 						status.textContent = `${client.name} voted. The store serialized the update: ${totalsText(payload)}.`;
-						effects.textContent = `Next(model, [\n  ReplyOk(vote ref, ${totalsText(payload)}),\n  BroadcastFrom("poll:demo", "poll_state", same totals)\n])`;
+						effects.textContent = `channel.next("demo", [\n  channel.reply_ok(reply, ${totalsText(payload)}),\n  channel.broadcast_from("poll_state", same totals)\n])`;
 						animate(client.packet, [
 							{ strokeDashoffset: "110", opacity: 1 },
 							{ strokeDashoffset: "-10", opacity: 1 },
 						], 250, () => {
-							route.textContent = `${client.name}: reply; other subscribed socket: broadcast. Effects run in that order, not a cross-client arrival guarantee.`;
+							route.textContent = `${client.name}: reply; other subscribed socket: broadcast. Actions run in that order, not a cross-client arrival guarantee.`;
 							let remaining = targets.length;
 							for (const { recipient, generation, delivery } of targets) {
 								animate(recipient.packet, [
@@ -184,14 +184,14 @@ Fetch: ReplyOk(get_state ref, totals)</pre>
 						room ??= { gleam: 0, erlang: 0 };
 						client.received = { ...room };
 						client.delivery = "Reply to get_state";
-						route.textContent = `${client.name}: connect -> AcceptJoin(ref, None) -> get_state -> reply`;
-						status.textContent = `${client.name} created a fresh socket model and fetched ${
+						route.textContent = `${client.name}: connect -> channel.accept("demo") -> get_state -> reply`;
+						status.textContent = `${client.name} started a fresh channel worker and fetched ${
 							created ? "a new poll with zero totals." : "the existing room totals."}`;
 					} else {
 						const empty = clients.every((member) => !member.connected);
 						if (empty) room = null;
-						route.textContent = `${client.name}: disconnect -> Closed("poll:demo") -> store.leave`;
-						status.textContent = `${client.name}'s socket model ended. ${empty
+						route.textContent = `${client.name}: disconnect -> on_terminate -> store.leave`;
+						status.textContent = `${client.name}'s channel worker stopped. ${empty
 							? "The last member left: the room was deleted. The store actor is still running."
 							: "The other member keeps the room and its totals."}`;
 					}

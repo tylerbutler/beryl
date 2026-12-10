@@ -3,16 +3,19 @@ title: Broadcast to groups of topics
 description: Name sets of topics and send one event to every topic in a set.
 ---
 
-Groups are **named sets of topics on the server**. Use one group broadcast
-to send an event to many topics. You do not need to track subscriptions. Groups
-are similar to Socket.IO rooms and SignalR groups.
+Groups are **named sets of topics on the server** that let you broadcast one
+event across many rooms without tracking individual subscriptions, much like
+Socket.IO rooms or SignalR groups.
 
 :::note[Server-side only]
-Only the server uses groups. Clients join individual topics with `phx_join`.
-Clients do not receive group information.
+Only the server knows about groups; clients still join individual topics with
+`phx_join` and never see group names.
 :::
 
 ## Start the groups actor
+
+Start `group.supervised()` under your application supervisor before using the
+returned `Groups` handle:
 
 ```gleam
 import beryl/group
@@ -25,123 +28,143 @@ let assert Ok(_root) =
   |> static_supervisor.start()
 ```
 
-`group.supervised()` returns a stable `Groups` handle. Add its child
-specification to the application supervisor before you use the handle.
-
-Synchronous group operations wait up to 5 seconds for the actor by default.
-Configure a different timeout when starting the actor:
+Synchronous calls wait up to 5 seconds by default; pass a custom timeout
+(`1..4_294_967_295` ms) via `group.supervised_with_config`:
 
 ```gleam
-let config =
+let custom_config =
   group.default_config()
   |> group.with_call_timeout(10_000)
-let #(groups, groups_specification) = group.supervised_with_config(config)
-let assert Ok(_root) =
+let #(custom_groups, custom_spec) = group.supervised_with_config(custom_config)
+let assert Ok(_custom_root) =
   static_supervisor.new(static_supervisor.OneForOne)
-  |> static_supervisor.add(groups_specification)
+  |> static_supervisor.add(custom_spec)
   |> static_supervisor.start()
 ```
 
-`create`, `delete`, `add`, `remove`, `topics`, and `list_groups` return
-`Error(GroupCallFailed(reason))` if the actor is unavailable, exits during the
-call, or does not reply within this timeout. A timed-out mutation may still
-take effect. `broadcast` first
-performs the same synchronous topic lookup, then sends each topic broadcast
-without waiting for delivery.
-
 ## Create and delete groups
 
+All group operations share the single `group.GroupError` type
+(`GroupAlreadyExists`, `GroupNotFound`, and `GroupCallFailed`), so exhaustive
+matches handle every variant even when a specific call cannot produce one of
+them:
+
 ```gleam
+import beryl/error
+import beryl/group
+
 // Create a group
 let assert Ok(Nil) = group.create(groups, "team:engineering")
 
-// The error includes the name that is already in use.
-case group.create(groups, "team:engineering") {
-  Ok(Nil) -> Nil
-  Error(group.GroupAlreadyExists(name)) -> Nil
-  Error(group.GroupNotFound(_)) -> Nil  // cannot occur for create
-  Error(group.GroupCallFailed(reason)) -> handle_call_failure(reason)
-}
-
-// Delete a group (removes it and all its topic memberships)
+// Delete a group and all of its topic memberships
 let assert Ok(Nil) = group.delete(groups, "team:engineering")
 
-// The error includes the name that was not found.
-case group.delete(groups, "team:gone") {
-  Ok(Nil) -> Nil
-  Error(group.GroupNotFound(name)) -> Nil
-  Error(group.GroupAlreadyExists(_)) -> Nil  // cannot occur for delete
-  Error(group.GroupCallFailed(reason)) -> handle_call_failure(reason)
+fn describe_group_error(failure: group.GroupError) -> String {
+  case failure {
+    group.GroupAlreadyExists(name) -> "group already exists: " <> name
+    group.GroupNotFound(name) -> "group not found: " <> name
+    group.GroupCallFailed(reason) -> error.describe_call_error(reason)
+  }
 }
 ```
 
 ## Add and remove topics
 
-Topics are strings that match channel topics. Groups do not check whether a
-topic has subscribers. They store sets of strings.
+Groups store plain topic strings in a set without checking whether any socket
+is subscribed. Adding the same topic twice or removing a topic that is absent
+from an existing group both return `Ok(Nil)`, while calling `add` or `remove`
+for a missing group returns `Error(group.GroupNotFound(name))`:
 
 ```gleam
+let assert Ok(Nil) = group.create(groups, "team:engineering")
 let assert Ok(Nil) = group.add(groups, "team:engineering", "room:frontend")
 let assert Ok(Nil) = group.add(groups, "team:engineering", "room:backend")
 let assert Ok(Nil) = group.add(groups, "team:engineering", "room:infra")
 
-// Remove one topic
+// Remove one topic (removing an absent topic from an existing group is also Ok(Nil))
 let assert Ok(Nil) = group.remove(groups, "team:engineering", "room:infra")
-
-// Both add and remove return Error(GroupNotFound) if the group doesn't exist
 ```
-
-Adding the same topic twice does nothing because the group stores a set.
 
 ## Read groups
 
 ```gleam
+import gleam/set
+
 // List all topics in a group
-case group.topics(groups, "team:engineering") {
-  Ok(topic_set) -> set.to_list(topic_set)  // ["room:frontend", "room:backend"]
-  Error(group.GroupNotFound(_)) -> []
-  Error(group.GroupAlreadyExists(_)) -> []  // cannot occur for topics
-  Error(group.GroupCallFailed(reason)) -> handle_lookup_failure(reason)
+let team_topics = case group.topics(groups, "team:engineering") {
+  Ok(topic_set) -> set.to_list(topic_set)
+  Error(_reason) -> []
 }
 
 // List all group names
-let assert Ok(names) = group.list_groups(groups)  // ["team:engineering", "team:design"]
+let assert Ok(names) = group.list_groups(groups)
 ```
 
 ## Send an event to every topic in a group
 
-`group.broadcast` asks the groups actor for the topic set. The calling process
-waits for that lookup, then sends the event to each topic with
-`beryl.broadcast`. The actor does not send the broadcasts itself. The function
-returns a router admission Result, not confirmation of receipt by clients.
-A missing group returns
-`GroupLookupFailed(GroupNotFound(name))`.
+`group.broadcast` looks up the group's topics in the groups actor and then
+calls `beryl.broadcast` for each topic from the calling process without waiting
+for client delivery:
 
 ```gleam
-let assert Ok(Nil) = group.broadcast(
-  groups,
-  sockets,
-  "team:engineering",
-  "deploy_started",
-  json.object([#("env", json.string("production"))]),
-)
+import beryl
+import beryl/group
+import gleam/json
+
+pub fn announce_deploy(
+  groups: group.Groups,
+  sockets: beryl.Sockets,
+  environment: String,
+) -> Result(Nil, group.BroadcastError) {
+  group.broadcast(
+    groups,
+    sockets,
+    "team:engineering",
+    "deploy_started",
+    json.object([#("env", json.string(environment))]),
+  )
+}
 ```
 
-This has the same effect as one `beryl.broadcast` call for each group topic.
+An empty group returns `Ok(Nil)`, while a missing group or actor failure
+returns `GroupLookupFailed(GroupNotFound(name))` or
+`GroupLookupFailed(GroupCallFailed(reason))`.
 
 :::note[Fan-out can be partial]
 `BroadcastRejected(admitted_topics, rejected_topic, remaining_topics, reason)`
-reports how many earlier topics entered the router, which topic was rejected,
-and which topics were not yet attempted. `remaining_topics` excludes the
-rejected topic and keeps the original traversal order. Earlier admissions remain
-valid. To retry only the remainder, call `beryl.broadcast` for each topic in
-`[rejected_topic, ..remaining_topics]` with the same event and payload. Handle
-each retry's admission result. Do not retry the full group or read its
-membership again: this can duplicate earlier admissions or use changed membership.
-An empty group returns `Ok(Nil)`. An actor-call failure returns
-`GroupLookupFailed(GroupCallFailed(reason))`.
-See [overload handling](/guides/overload/).
+reports how many earlier topics entered the router, which topic failed, and
+which topics have not been attempted yet (keeping traversal order and excluding
+`rejected_topic`). Earlier admissions remain valid, so retry only
+`[rejected_topic, ..remaining_topics]` with `beryl.broadcast` instead of
+retrying the whole group. See [Overload handling](/guides/overload/).
 :::
+
+### Connect groups to channels
+
+Because `group.supervised()` runs before `channel.supervised(...)`, channel
+handlers can capture the `Groups` handle to register topics as clients join,
+while HTTP endpoints or background jobs hold both `groups` and `sockets` to
+broadcast across the group:
+
+```gleam
+import beryl/channel
+import beryl/group
+
+pub fn room_handler(groups: group.Groups) -> channel.Handler {
+  channel.handler("room:*", fn(context) {
+    case group.add(groups, "team:engineering", context.topic) {
+      Ok(Nil) -> channel.accept(context.topic)
+      Error(reason) -> {
+        // Log `describe_group_error(reason)` on the server.
+        let _detail = describe_group_error(reason)
+        channel.reject(
+          json.object([#("reason", json.string("group_unavailable"))]),
+        )
+      }
+    }
+  })
+}
+```
 
 ## Group errors
 
@@ -149,56 +172,30 @@ See [overload handling](/guides/overload/).
 |-------|------|
 | `GroupAlreadyExists(name)` | `create` called for a name already in use |
 | `GroupNotFound(name)` | `delete`, `add`, `remove`, or `topics` called for an unknown group name |
-| `GroupCallFailed(reason)` | The actor is unavailable, exits during a call, or exceeds the call timeout |
+| `GroupCallFailed(reason)` | The timeout is invalid, or the actor is unavailable, exits during a call, or misses its call deadline |
 
-`beryl/error.CallError` distinguishes `CallUnavailable`, `CallDown(reason)`,
-and `CallTimedOut`. The actor-down error retains its exit reason.
-
-## Complete example: team rooms
-
-```gleam
-import beryl
-import beryl/group
-import gleam/json
-import gleam/otp/static_supervisor
-
-// At startup
-let #(groups, groups_specification) = group.supervised()
-let assert Ok(_root) =
-  static_supervisor.new(static_supervisor.OneForOne)
-  |> static_supervisor.add(groups_specification)
-  |> static_supervisor.start()
-let assert Ok(Nil) = group.create(groups, "team:eng")
-let assert Ok(Nil) = group.add(groups, "team:eng", "room:frontend")
-let assert Ok(Nil) = group.add(groups, "team:eng", "room:backend")
-
-// Later: broadcast deployment notice to all engineering rooms
-let assert Ok(Nil) = group.broadcast(
-  groups,
-  sockets,
-  "team:eng",
-  "deploy_complete",
-  json.object([
-    #("version", json.string("1.4.2")),
-    #("deployed_by", json.string("ci")),
-  ]),
-)
-
-// When a team is disbanded
-let assert Ok(Nil) = group.delete(groups, "team:eng")
-```
+`beryl/error.CallError` has four variants: `CallUnavailable`,
+`CallDown(reason)` (retaining the exit reason), `CallTimedOut`, and
+`CallInvalidTimeout(timeout_milliseconds)` (when the configured timeout is
+outside `1..4_294_967_295` ms). Exhaustive matches must cover all four
+variants, even when your timeout is a valid constant; pass the error to
+`error.describe_call_error` for logs, and keep in mind that a timed-out
+mutation may still complete in the actor.
 
 ## Restarts and node limits
 
-Start the groups actor with `group.supervised`. Its handle uses a stable
-registered name and reaches the replacement actor after a supervised restart.
-The actor keeps group definitions and topic memberships in memory. A restart
-clears them.
+Because the `Groups` handle uses a stable local registered name, it reaches the
+replacement actor after a supervised restart, though in-memory group
+definitions and memberships clear on restart.
 
-The registered name is node-local. Keep a `Groups` handle on the node where its
-child specification runs. From another BEAM node, synchronous operations cannot
-reach the owning actor and return a call error. `broadcast` wraps that error in
-`GroupLookupFailed`. Group definitions and memberships are not
-replicated between nodes.
+Keep each `Groups` handle on the node where its child specification runs:
+group state is not replicated across nodes, and calls from another BEAM node
+fail with `GroupCallFailed(error.CallUnavailable)` (wrapped in
+`GroupLookupFailed` by `broadcast`). See
+[Supervise beryl](/guides/supervision/) for supervision setup.
 
-See the [Supervision guide](/guides/supervision/) for the overall startup pattern.
+## Next steps
+
+- [Supervise beryl](/guides/supervision/): wire `group.supervised()` alongside `channel.supervised()` in your supervisor tree
+- [Overload handling](/guides/overload/): retry partial `BroadcastRejected` results and tune router limits
+- [Handle errors](/guides/error-handling/): match beryl's typed errors across subsystems

@@ -1,8 +1,8 @@
 // @ts-check
 import { defineConfig } from "@playwright/test";
 
-const raw = process.env.LIVE_POLL_MODE === "raw";
-const port = raw ? 8103 : 8104;
+const step = process.env.LIVE_POLL_STEP === "4" ? 4 : 5;
+const port = 8100 + step;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -15,7 +15,7 @@ export default defineConfig({
     browserName: "chromium",
   },
   webServer: {
-    command: `gleam run -m live_poll/step_0${raw ? 3 : 4}`,
+    command: `gleam run -m live_poll/step_0${step}`,
     url: `http://localhost:${port}`,
     reuseExistingServer: false,
     timeout: 30_000,

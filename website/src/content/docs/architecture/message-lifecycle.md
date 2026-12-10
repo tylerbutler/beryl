@@ -195,7 +195,7 @@ runs the channel's callbacks and sends their actions back to the socket actor.
 
 If `on_terminate` panics, beryl logs it and finishes the close without its
 actions. The worker stops either way, so its sender delivers nothing
-afterwards. See [crash behavior](/guides/channels/#crash-behavior).
+afterwards. See [what closes after a callback crash](/architecture/runtime/#what-closes-after-a-callback-crash).
 
 Each channel action maps to one core effect, and the runtime keeps their
 order. An asynchronous presence effect can pause one socket while other

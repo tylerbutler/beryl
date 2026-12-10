@@ -109,15 +109,24 @@ test("reordered snapshots and callbacks cannot overwrite the current poll", asyn
   }
 });
 
-test("voting, closure, reconnect and a new room use authoritative snapshots", async ({ page, context }) => {
+test("voting, presence, guide tip, closure, reconnect and a new room use authoritative snapshots", async ({ page, context, request }) => {
   const peer = await context.newPage();
   const room = `poll-${Date.now()}`;
+  await page.goto("/");
+  await page.locator("#room").fill(room);
+  await page.locator("#join").click();
+  await expect(page.locator("#status")).toHaveText("Poll open");
+  await expect(page.locator("#viewers")).toHaveText("Viewers online: 1");
+  await expect(page.locator("#tip")).toContainText("second channel handler");
+
+  await peer.goto("/");
+  await peer.locator("#room").fill(room);
+  await peer.locator("#join").click();
+  await expect(peer.locator("#status")).toHaveText("Poll open");
   for (const tab of [page, peer]) {
-    await tab.goto("/");
-    await tab.locator("#room").fill(room);
-    await tab.locator("#join").click();
-    await expect(tab.locator("#status")).toHaveText("Poll open");
+    await expect(tab.locator("#viewers")).toHaveText("Viewers online: 2");
   }
+
   await page.getByRole("button", { name: "Vote Gleam", exact: true }).click();
   for (const tab of [page, peer]) {
     await expect(tab.locator("#counts")).toHaveText("Gleam 1 / Erlang 0");
@@ -135,10 +144,24 @@ test("voting, closure, reconnect and a new room use authoritative snapshots", as
   await expect(page.locator("#status")).toHaveText("Poll closed");
   await expect(page.locator("#counts")).toHaveText("Gleam 1 / Erlang 1");
   await expect(page.getByRole("button", { name: "Vote Gleam", exact: true })).toBeDisabled();
+
+  // Closing the second tab removes its presence entry automatically.
+  await peer.close();
+  await expect(page.locator("#viewers")).toHaveText("Viewers online: 1");
+
   await page.locator("#room").fill(`${room}-new`);
   await page.locator("#join").click();
   await expect(page.locator("#status")).toHaveText("Poll open");
   await expect(page.locator("#counts")).toHaveText("Gleam 0 / Erlang 0");
-  await page.getByRole("button", { name: "Vote Erlang", exact: true }).click();
+  await expect(page.locator("#viewers")).toHaveText("Viewers online: 1");
+  await page.evaluate(() => window.livePoll.push("vote", { option: "erlang" }));
   await expect(page.locator("#counts")).toHaveText("Gleam 0 / Erlang 1");
+
+  const health = await request.get("/healthz");
+  if (process.env.LIVE_POLL_STEP === "4") {
+    expect(health.status()).toBe(404);
+  } else {
+    expect(health.status()).toBe(200);
+    expect(await health.text()).toBe("ok");
+  }
 });

@@ -3,17 +3,19 @@ title: Route socket events in one update function
 description: Handle joins, messages, binary frames, closed topics, and typed server messages in one update function.
 ---
 
-**Raw dispatch** is beryl's core programming model. Build one
-supervised runtime with `beryl.supervised`. Build a per-socket model in `init`.
-Route each socket event in one `update` function. For multi-channel or
-Phoenix-style apps, use the recommended
-[`beryl/channel` layer](/guides/channels/).
+Most applications start with [channel handlers](/guides/channels/). Use **raw
+dispatch** (`beryl.supervised`) when an endpoint needs one socket-wide `Model`,
+strict wire ordering across multiple topics in one turn, undecoded raw binary
+frames (`socket.Binary`), or whole-socket shutdown with `socket.Stop`.
 
-Your application handles `socket.Input` values and returns
-`socket.Next(model, effects)`. You do not need a registry or one module for
-each topic.
+With raw dispatch, you provide an `init` function that builds per-socket state
+and one `update` function that handles every `socket.Input(msg)` for that
+connection, returning `socket.Next(model, effects)` or `socket.Stop(reason)`.
 
 ## Start the runtime
+
+Pass your `init` and `update` functions (defined in the example below) to
+`beryl.supervised`, then add the returned child specification to a supervisor:
 
 ```gleam
 import beryl
@@ -33,12 +35,9 @@ let assert Ok(_root) =
   |> static_supervisor.start()
 ```
 
-- `init` runs once per socket connection and returns `#(model, List(socket.Effect))`.
-- `update` receives every `socket.Input(msg)` for that socket and returns either:
-  - `socket.Next(model, effects)` to continue, or
-  - `socket.Stop(reason)` to close the whole socket.
-
-`socket.Input(msg)` has these variants:
+`init` runs once per WebSocket connection and returns `#(model, List(socket.Effect))`.
+Afterward, every event for that socket reaches `update` as one of five
+`socket.Input(msg)` variants:
 
 - `socket.Join(topic, payload, reference)`
 - `socket.Message(topic, event, payload, reference)`
@@ -48,8 +47,8 @@ let assert Ok(_root) =
 
 ## Topics and patterns
 
-Topics are colon-delimited strings. Use `beryl/topic` to route them in
-`update`.
+Topics are colon-delimited strings. While channel handlers parse patterns for
+you, raw dispatch lets you parse and match them directly with `beryl/topic`:
 
 ```gleam
 import beryl/topic
@@ -73,22 +72,18 @@ topic.extract_wildcards(
 // -> Ok(["tenant-a", "doc-42"])
 ```
 
-A single trailing `*` captures the remaining suffix, including colons.
-Otherwise, each `*` must fill a complete colon-delimited segment.
-Unsupported combinations such as `room:*:sub*` and `room:sub**` are exact
-literals; they do not enable wildcard matching. `extract_id` returns
-`Error(NoWildcard)` for patterns without a wildcard, including a manually
-constructed `SegmentWildcard` with no `*` segments.
-
-For one namespace, match in `update`. When several namespaces share a socket,
-use [`beryl/channel`](/guides/channels/). See
-[Use channels for several topic groups](#use-channels-for-several-topic-groups).
+A trailing `*` captures the rest of the topic including later colons, while
+interior `*` wildcards each match one complete colon-delimited segment.
+Unsupported forms such as `room:*:sub*` and `room:sub**` parse as exact
+literals, and `extract_id` returns `Error(NoWildcard)` when a pattern contains
+no wildcard segment.
 
 ## Single-topic example
 
-This example accepts `room:*` joins and replies to `ping`. It broadcasts
-`typing` to all clients except the sender. The model tracks joined topics. The
-app also handles typed server-side `Info` messages.
+This handler parses `room:*` once in `init`, accepts matching joins, answers
+`ping` with `socket.reply_ok`, broadcasts `typing` to other subscribers, tracks
+joined topics in a `Set`, and pushes server-side `Tick` notifications to every
+joined room:
 
 ```gleam
 import beryl/socket
@@ -96,30 +91,41 @@ import beryl/topic
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/set.{type Set}
 
 pub type Message {
   Tick(Int)
+  SessionRevoked
 }
 
 pub type Model {
-  Model(joined_topics: List(String), self: socket.Sender(Message))
+  Model(
+    room_pattern: topic.TopicPattern,
+    joined_topics: Set(String),
+    self: socket.Sender(Message),
+  )
 }
 
 fn init(info: socket.ConnectInfo(Message)) -> #(Model, List(socket.Effect)) {
-  #(Model(joined_topics: [], self: info.self), [])
+  #(
+    Model(
+      room_pattern: topic.parse_pattern("room:*"),
+      joined_topics: set.new(),
+      self: info.self,
+    ),
+    [],
+  )
 }
 
 fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
-  let room_pattern = topic.parse_pattern("room:*")
-
   case input {
     socket.Join(topic_name, _payload, reference) ->
-      case topic.extract_id(room_pattern, topic_name) {
+      case topic.extract_id(model.room_pattern, topic_name) {
         Ok(room_id) ->
           socket.Next(
             Model(
-              joined_topics: [topic_name, ..model.joined_topics],
-              self: model.self,
+              ..model,
+              joined_topics: set.insert(model.joined_topics, topic_name),
             ),
             [
               socket.AcceptJoin(
@@ -150,15 +156,13 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
           )
       }
 
-    socket.Message(_topic_name, "ping", _payload, Some(reference)) ->
+    socket.Message(_topic_name, "ping", _payload, reference) ->
       socket.Next(
         model,
-        [
-          socket.ReplyOk(
-            reference,
-            json.object([#("status", json.string("ok"))]),
-          ),
-        ],
+        socket.reply_ok(
+          reference,
+          json.object([#("status", json.string("ok"))]),
+        ),
       )
 
     socket.Message(topic_name, "typing", _payload, reference) ->
@@ -174,16 +178,16 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
       socket.Next(
         Model(
           ..model,
-          joined_topics: list.filter(model.joined_topics, fn(topic) {
-            topic != topic_name
-          }),
+          joined_topics: set.delete(model.joined_topics, topic_name),
         ),
         [],
       )
 
     socket.Info(Tick(at)) -> {
       let effects =
-        list.map(model.joined_topics, fn(topic_name) {
+        model.joined_topics
+        |> set.to_list
+        |> list.map(fn(topic_name) {
           socket.Push(
             topic_name,
             "tick",
@@ -192,6 +196,8 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
         })
       socket.Next(model, effects)
     }
+
+    socket.Info(SessionRevoked) -> socket.Stop(socket.Normal)
 
     socket.Binary(_topic_name, _data) ->
       socket.Next(model, [])
@@ -202,62 +208,114 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
 }
 ```
 
-A few important details:
+Keep these raw-dispatch rules in mind as your `update` function grows:
 
-- Joins are explicit: return `socket.AcceptJoin(reference, reply)` or `socket.RejectJoin(reference, reason)`.
-- Message replies are explicit too: `socket.reply_ok` and `socket.reply_error` take the optional reference and return an effect list, empty for `None`.
-- Use `socket.discard_reply(reference)` for messages you will not answer. It also returns an empty list for `None`. Pending references consume socket capacity until you reply, discard them, or close the topic. An empty effects list alone does not discard a pending reference.
-- `socket.Closed(topic, reason)` replaces per-topic cleanup hooks. Prune topic-local state there.
-- `socket.Info(msg)` is a typed message from your own server code.
+- **Answer joins explicitly** with `socket.AcceptJoin(reference, reply)` or
+  `socket.RejectJoin(reference, reason)`; unanswered joins are rejected.
+- **Use the reply helpers for `Option(ReplyReference)`:** `socket.reply_ok`,
+  `socket.reply_error`, and `socket.discard_reply` each return a one-element
+  list for `Some(reference)` and `[]` for `None`. Always reply to or discard
+  unused references, because pending references hold socket capacity until you
+  answer them, discard them, or close the topic.
+- **Prune topic state on `socket.Closed(topic, reason)`**, which fires on every
+  exit path (client leave, disconnect, heartbeat timeout, `KickTopic`, crash,
+  admission rejection, encoding failure, and graceful stop). Frames pushed to
+  the closing topic during `Closed` are dropped, while broadcasts still reach
+  remaining subscribers.
+- **Match `socket.Info(msg)` for server events** rather than mixing untrusted
+  wire payloads into your internal message type.
+
+## Handle binary frames and stop the socket
+
+### Raw binary frames (`socket.Binary`)
+
+When the configured codec has a binary decoder (such as `wire.phoenix_codec()`,
+which decodes Phoenix V2 binary frames), binary payloads arrive as normal
+`socket.Message` inputs. `socket.Binary(topic, data)` fires when a custom codec
+omits a binary decoder and forwards the raw `BitArray` directly.
+
+Because raw binary frames have no topic header for the codec to decode, codecs
+without a binary decoder deliver the same raw frame **once per joined topic**.
+If a socket can join several topics, filter `socket.Binary` to the topic that
+owns binary traffic so you do not process the same bytes multiple times:
+
+```gleam
+import gleam/bit_array
+
+fn handle_binary(
+  model: Model,
+  topic_name: String,
+  data: BitArray,
+) -> socket.Next(Model) {
+  case topic_name {
+    "stream:audio" ->
+      socket.Next(model, [
+        socket.Push(topic_name, "ack", json.int(bit_array.byte_size(data))),
+      ])
+    _ -> socket.Next(model, [])
+  }
+}
+```
+
+### Whole-socket shutdown (`socket.Stop`)
+
+Returning `socket.Stop(reason)` (as the `SessionRevoked` branch above does with
+`socket.Stop(socket.Normal)`) tears down the entire socket connection. The
+runtime delivers `socket.Closed(topic, reason)` for every joined topic, sends
+any configured terminal frames, and closes the underlying WebSocket transport.
 
 ## Use channels for several topic groups
 
-Use [`beryl/channel`](/guides/channels/). Register a list of channel handlers
-and the layer routes every socket event to the channel that owns its topic.
-Each channel keeps its own private state and server-side message type, so
-channels that share no types compose in one list, and there is no socket-wide
-model, message union, or `update` function to write.
+When several namespaces share one socket, maintaining one large `Model` and a
+single `update` function quickly gets repetitive. Switch to
+[`beryl/channel`](/guides/channels/) so each topic pattern owns private state,
+its own server-message type, and an isolated worker process.
 
-The `showcase` example composes three topic families with `beryl/channel`.
-The `cursors` example stays on raw dispatch and matches its single
-`cursor:*` pattern directly with `beryl/topic`.
+For instance, the `showcase` example composes four topic handlers (`lobby`,
+`cursor:*`, `room:*`, and `document:*`) with `beryl/channel`, while the
+`cursors` example stays on raw dispatch because it serves only `cursor:*`.
 
 ## Typed server-side messages
 
-`socket.ConnectInfo.self` gives each socket a typed `socket.Sender(msg)`. A
-process can keep the sender. It can later call `socket.notify` to deliver
-`socket.Info(msg)`.
+`socket.ConnectInfo.self` provides a typed `socket.Sender(msg)` that external
+processes can store and notify with `socket.notify`, delivering `socket.Info(msg)`
+to that socket's `update` function:
 
 ```gleam
 import beryl/overload
-import beryl/socket
 
-pub type Message {
+pub type JobMessage {
   JobFinished(String)
 }
 
 fn notify_socket(
-  sender: socket.Sender(Message),
+  sender: socket.Sender(JobMessage),
   job_id: String,
 ) -> Result(Nil, overload.AdmissionError) {
   socket.notify(sender, JobFinished(job_id))
 }
 ```
 
-`Ok(Nil)` means the message was admitted, not that its callback has completed.
-If the socket has disconnected or its queue cannot accept the message,
-`socket.notify` returns an admission error.
+`Ok(Nil)` means the socket queued the message, not that `update` finished
+processing it; if the socket has closed or saturated its queue, handle the
+returned `overload.AdmissionError` rather than retrying indefinitely. Because a
+`socket.Sender` is not a BEAM `Subject`, adapt Subject-only producers in an
+application-owned process; see
+[Overload handling](/guides/overload/#handle-send-results) and
+[Backend integration](/guides/backend-integration/#send-typed-updates-to-one-socket).
 
-Pass the sender to an external producer that can call `socket.notify` or a
-callback that returns its admission result. A sender is not a `Subject` and
-cannot directly replace a Subject-only subscription. See
-[backend integration](/guides/backend-integration/#send-typed-updates-to-one-socket)
-for producer-interface and lifecycle requirements.
+## Effect ordering
 
-## Effects run in list order
+Every `socket.Next(model, effects)` returns a `List(socket.Effect)` covering
+join decisions (`AcceptJoin`, `RejectJoin`), replies (`ReplyOk`, `ReplyError`,
+`DiscardReply`), topic delivery (`Push`, `Broadcast`, `BroadcastFrom`),
+presence (`PresenceTrack`, `PresenceUntrack`, `PushPresence`,
+`BroadcastPresence`), and topic teardown (`KickTopic`). See the
+[`beryl/socket` API reference](/reference/api/beryl-socket/) for every variant
+and signature.
 
-The runtime applies effects in list order, except that `KickTopic` closes its
-topic at the end of the list. Therefore:
+The socket actor applies returned effects in list order, with three rules that
+affect wire output:
 
 ```gleam
 socket.Next(model, [
@@ -266,18 +324,22 @@ socket.Next(model, [
 ])
 ```
 
-The client sees the join acknowledgment first and the `ready` push second.
-
-The same rule matters for replies:
-
-- order `socket.Push` after the `socket.AcceptJoin` it depends on,
-- order `socket.ReplyOk` / `socket.ReplyError` where you want them emitted.
-
-On a joined topic, `[KickTopic(topic), Push(topic, "last", payload)]` sends
-the final push before the topic's `Closed` input and terminal close frame.
+- **Join before push:** ordering `AcceptJoin` before `Push` writes the join
+  reply onto that WebSocket connection ahead of `ready`, so on an intact
+  connection the client receives the join reply first. beryl drops `Push`
+  frames for unjoined topics and logs a warning.
+- **`KickTopic` runs last:** returning `[socket.KickTopic(topic_name), socket.Push(topic_name, "last", payload)]`
+  on a joined topic sends `last` before delivering `Closed(topic_name, Shutdown)`
+  and the terminal close frame.
+- **Presence mutations complete in order:** `PresenceTrack` and
+  `PresenceUntrack` wait for their mutation acknowledgement before later
+  effects on the same socket run, so `PushPresence` or `BroadcastPresence`
+  placed after them encodes the updated roster (and requires
+  `with_presence_handle`).
 
 ## Next steps
 
-- [WebSocket transport](/guides/websocket/): connect browsers and set `ConnectInfo.seed.metadata`
-- [Presence](/guides/presence/): keep synchronous presence work outside runtime actors
-- [Runtime](/architecture/runtime/): socket behavior, effect order, and shutdown details
+- [Channel handlers](/guides/channels/): isolate multiple topic families with private state and workers
+- [Error handling](/guides/error-handling/): callback panics, heartbeat timeouts, and rejected joins
+- [WebSocket transport](/guides/websocket/): connect Ewe or Mist and inspect `ConnectSeed`
+- [Runtime architecture](/architecture/runtime/): socket actors, effect ordering, and crash boundaries

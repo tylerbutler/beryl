@@ -1,11 +1,12 @@
 ---
 title: Run the live poll
-description: Download the tutorial app and connect a browser to its first runnable checkpoint.
+description: Download the live-poll example and try channels, presence, and supervision in your browser.
 ---
 
-Run the first checkpoint of the [live-poll tutorial](/tutorial/) on your
-machine. The example includes the Gleam server, Ewe WebSocket transport, and
-browser client, so you do not need to assemble a server from snippets.
+Run the finished [live-poll tutorial](/tutorial/) app on your machine in under
+two minutes. The example bundles the Gleam server, `beryl/channel`,
+`beryl/presence`, the Ewe WebSocket transport, and a Phoenix JavaScript browser
+client, so you can see every feature working before reading the code.
 
 ## Prerequisites
 
@@ -23,35 +24,39 @@ cd beryl/examples/live_poll
 gleam deps download
 ```
 
-If you already have a clone, change to its `examples/live_poll` directory.
+If you already have a clone, change into its `examples/live_poll` directory.
 
-## Run the first checkpoint
+## Run the live poll
 
 ```sh
-gleam run -m live_poll/step_01
+gleam run -m live_poll/step_05
 ```
 
-Keep the server running and open `http://localhost:8101`. Leave the room as `demo`
-and select **Join poll**. You should see an open poll with zero votes.
-The browser joins the `poll:demo` topic and requests the current state over
-the WebSocket connection.
+Keep the server running and open `http://localhost:8105` in **two browser
+tabs**. Leave the room set to `demo` and click **Join poll** in both tabs:
 
-This checkpoint is read-only. Voting and **Close poll now** do not change
-the poll, and their requests time out. You will add voting and broadcasts
-in [chapter 2](/tutorial/one-update-function-many-socket-events/).
+- Vote in either tab and watch totals update live in both.
+- Watch **Viewers online** increment from `1` to `2` via `beryl/presence`, then
+  drop back to `1` when you close one tab.
+- Notice the welcome tip pushed on the separate `guide` channel right below the
+  status line.
+- Click **Close poll now** (or wait 60 seconds) to close voting across every
+  tab in the room.
+- Run `curl http://localhost:8105/healthz` from another shell to confirm the
+  health check returns `ok`.
 
-Stop the server with Ctrl-C before you run another checkpoint.
+Stop the server with Ctrl-C when you are ready to move on.
 
-## Learn how it works
+## Build it step by step
 
-Start with [chapter 1: The Elm architecture, without a DOM](/tutorial/the-elm-architecture-without-a-dom/).
-You will learn how beryl handles state, inputs, and effects, then add voting
-and typed server messages to the same app.
+Start with [Chapter 1: Join a poll channel](/tutorial/join-a-poll-channel/) to
+build the live poll incrementally across five runnable checkpoints, starting
+from a single read-only channel handler and finishing with presence, timers,
+rate limits, and a `RestForOne` supervision tree.
 
-The tutorial starts with raw dispatch to show the core model. For most new
-apps, use channel handlers. In
-[chapter 4](/tutorial/composition-raw-dispatch-and-channels/), you will move
-the poll to that API without changing the browser client.
-
-When you are ready to build your own app, follow the
-[installation guide](/installation/) and [channel guide](/guides/channels/).
+If you are coming from Elm, Lustre, or Phoenix Channels, you can also compare
+concepts directly in
+[Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/) or
+[Coming from Phoenix](/guides/coming-from-phoenix/). When you are ready to add
+beryl to your own project, follow the [installation guide](/installation/) and
+[channel handlers guide](/guides/channels/).

@@ -11,6 +11,18 @@ export default defineConfig({
 	site: "https://beryl.tylerbutler.com",
 	redirects: {
 		"/reference/api/beryl-stats/": "/reference/api/beryl-snapshot/",
+		"/tutorial/the-elm-architecture-without-a-dom/":
+			"/guides/coming-from-elm-and-lustre/",
+		"/tutorial/one-update-function-many-socket-events/":
+			"/tutorial/vote-and-broadcast/",
+		"/tutorial/typed-messages-from-your-gleam-system/":
+			"/tutorial/timers-and-multiple-channels/",
+		"/tutorial/composition-raw-dispatch-and-channels/":
+			"/tutorial/timers-and-multiple-channels/",
+		"/tutorial/where-the-analogy-ends/":
+			"/tutorial/limits-and-supervision/",
+		"/tutorial/supervising-beryl/":
+			"/tutorial/limits-and-supervision/",
 	},
 	prefetch: {
 		defaultStrategy: "hover",
@@ -86,10 +98,6 @@ export default defineConfig({
 							slug: "introduction",
 						},
 						{
-							label: "Build a live poll",
-							slug: "tutorial",
-						},
-						{
 							label: "Run the live poll",
 							slug: "quick-start",
 						},
@@ -115,28 +123,24 @@ export default defineConfig({
 							slug: "tutorial",
 						},
 						{
-							label: "1. Elm architecture without a DOM",
-							slug: "tutorial/the-elm-architecture-without-a-dom",
+							label: "1. Join a poll channel",
+							slug: "tutorial/join-a-poll-channel",
 						},
 						{
-							label: "2. One update function",
-							slug: "tutorial/one-update-function-many-socket-events",
+							label: "2. Vote and broadcast across tabs",
+							slug: "tutorial/vote-and-broadcast",
 						},
 						{
-							label: "3. Typed system messages",
-							slug: "tutorial/typed-messages-from-your-gleam-system",
+							label: "3. Track live viewers with presence",
+							slug: "tutorial/track-live-viewers-with-presence",
 						},
 						{
-							label: "4. Raw dispatch and channels",
-							slug: "tutorial/composition-raw-dispatch-and-channels",
+							label: "4. Timers and multiple channels",
+							slug: "tutorial/timers-and-multiple-channels",
 						},
 						{
-							label: "5. Runtime boundaries",
-							slug: "tutorial/where-the-analogy-ends",
-						},
-						{
-							label: "6. Supervision",
-							slug: "tutorial/supervising-beryl",
+							label: "5. Limits and supervision",
+							slug: "tutorial/limits-and-supervision",
 						},
 					],
 				},
@@ -147,12 +151,12 @@ export default defineConfig({
 							label: "Core concepts",
 							items: [
 								{
-									label: "Raw dispatch",
-									slug: "guides/dispatch",
-								},
-								{
 									label: "Channel handlers",
 									slug: "guides/channels",
+								},
+								{
+									label: "Raw dispatch",
+									slug: "guides/dispatch",
 								},
 								{
 									label: "Presence",
@@ -166,6 +170,10 @@ export default defineConfig({
 									label: "Groups",
 									slug: "guides/groups",
 								},
+								{
+									label: "Error handling",
+									slug: "guides/error-handling",
+								},
 							],
 						},
 						{
@@ -177,10 +185,6 @@ export default defineConfig({
 									slug: "guides/websocket",
 								},
 								{
-									label: "Portable channel hosts",
-									slug: "guides/portable-host",
-								},
-								{
 									label: "Authentication",
 									slug: "guides/authentication",
 								},
@@ -189,8 +193,8 @@ export default defineConfig({
 									slug: "guides/backend-integration",
 								},
 								{
-									label: "Coming from Phoenix",
-									slug: "guides/coming-from-phoenix",
+									label: "Portable channel hosts",
+									slug: "guides/portable-host",
 								},
 							],
 						},
@@ -203,20 +207,30 @@ export default defineConfig({
 									slug: "guides/supervision",
 								},
 								{
-									label: "Error handling",
-									slug: "guides/error-handling",
-								},
-								{
-									label: "Observability",
-									slug: "guides/observability",
-								},
-								{
 									label: "Production hardening",
 									slug: "guides/production-hardening",
 								},
 								{
 									label: "Overload handling",
 									slug: "guides/overload",
+								},
+								{
+									label: "Observability",
+									slug: "guides/observability",
+								},
+							],
+						},
+						{
+							label: "From other frameworks",
+							collapsed: true,
+							items: [
+								{
+									label: "Coming from Phoenix",
+									slug: "guides/coming-from-phoenix",
+								},
+								{
+									label: "Coming from Elm and Lustre",
+									slug: "guides/coming-from-elm-and-lustre",
 								},
 							],
 						},

@@ -1,0 +1,205 @@
+---
+title: Coming from Elm and Lustre
+description: Map Elm and Lustre Model, Msg, init, update, and Effect onto beryl raw dispatch and channel handlers.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import SocketLoopDemo from '../../../components/SocketLoopDemo.astro';
+import counterSource from '../../../../../examples/live_poll/test/tutorial_counter.gleam?raw';
+
+If you have built an application in Elm, [Lustre](https://lustre.hexdocs.pm/),
+or with Gleam OTP actors, beryl's update loop will already feel familiar. Each
+one initializes private state, handles one typed input at a time, and returns
+the next state alongside explicit descriptions of side effects instead of
+performing I/O inline.
+
+beryl offers two APIs built on that loop:
+
+- **`beryl/channel` (recommended default)**: register one handler per topic
+  pattern, and let beryl isolate each joined topic in its own worker with its
+  own state, info type, and presence integration. If you want to build an app
+  with channel handlers first, start with the [live poll tutorial](/tutorial/).
+- **`beryl` raw dispatch**: pass a single `init` and `update` pair to
+  `beryl.supervised`. Every socket event arrives at that one `update` function,
+  and your code owns topic routing and per-socket state directly.
+
+[Choose an API](/choosing-an-api/) compares both layers in detail. This guide
+maps Elm and Lustre concepts onto beryl, walks through a raw-dispatch example,
+and points out where the frontend analogy stops matching BEAM runtime behavior.
+
+## Compare the model-update loop
+
+In Elm and Lustre, a counter starts with an initial model, enumerates every
+message that can change it, computes the next model inside `update`, and renders
+the model through `view`:
+
+{/* snippet-check: skip */}
+```gleam
+type CounterModel =
+  Int
+
+fn init(_flags: Nil) -> CounterModel {
+  0
+}
+
+type Message {
+  Incr
+  Decr
+}
+
+fn update(model: CounterModel, message: Message) -> CounterModel {
+  case message {
+    Incr -> model + 1
+    Decr -> model - 1
+  }
+}
+
+fn view(model: CounterModel) -> element.Element(Message) {
+  let count = int.to_string(model)
+
+  html.div([], [
+    html.button([event.on_click(Incr)], [element.text(" + ")]),
+    html.p([], [element.text(count)]),
+    html.button([event.on_click(Decr)], [element.text(" - ")]),
+  ])
+}
+```
+
+When work cannot finish inside `update`, such as an HTTP request or a timer,
+Lustre returns an `Effect(Message)`. The runtime runs that effect and feeds any
+result back into `update` as a new `Message`. A Gleam OTP actor uses the same
+shape without a DOM: its `on_message` callback handles one mailbox message at a
+time and returns `actor.continue(next_state)`.
+
+beryl applies that pattern to WebSocket connections, except there is no DOM to
+diff and no global singleton model. Every connected client gets its own socket
+actor, and with `beryl/channel` each joined topic gets its own worker process.
+
+| Role | Elm / Lustre | beryl channel layer (`beryl/channel`) | beryl raw dispatch (`beryl`) |
+| --- | --- | --- | --- |
+| State | One application `Model` | Private `state` per joined topic | One `Model` per connected socket |
+| Inputs | `Msg` | `channel.Message`, channel `info`, `presence.Event` | `socket.Input(msg)` |
+| Transition | `update(model, msg)` | `on_message`, `on_info`, `on_presence`, `on_terminate` | One `update(model, input)` function |
+| Side effects | `Effect(msg)` | Ordered `List(channel.Action)` | Ordered `List(socket.Effect)` |
+| Server-side push | `effect.from` / dispatch | `channel.notify(context.self, info)` | `socket.notify(info.self, msg)` |
+| Output to client | `view(model)` | None; explicit replies, pushes, and broadcasts | None; explicit replies, pushes, and broadcasts |
+
+## There is no view
+
+Because beryl has no `view` function, changing a socket's model or a channel's
+state never writes a WebSocket frame on its own. Data leaves the server only
+when your callback explicitly returns a reply, push, or broadcast value. That
+separation lets you keep internal bookkeeping (such as joined topics, pending
+request references, or cached session IDs) inside your state without ever
+serializing it to clients.
+
+Try the simulation below to see the difference. Increment the server model a few
+times, then request the count. Increment again while the reply travels across
+the wire: the client receives the snapshot captured when the reply effect was
+created, not the later model value.
+
+<SocketLoopDemo />
+
+In the demo, **Increment model** stands for a typed server-side
+`Info(Increment)`, while **Request count** represents a client `get_count`
+request with a `ReplyReference`. The underlying raw-dispatch counter handler
+comes from
+[`tutorial_counter.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/test/tutorial_counter.gleam):
+
+<Code code={counterSource} lang="gleam" title="Counter handler" />
+
+## Raw dispatch in practice
+
+When you choose raw dispatch with `beryl.supervised`, beryl captures your
+generic `Model` and `Message` types in monomorphic closures behind an opaque
+`beryl.Sockets` handle, keeping everything strongly typed except decoded client
+payloads.
+
+The live poll example includes a complete raw-dispatch implementation in
+[`examples/live_poll/src/live_poll/raw.gleam`](https://github.com/tylerbutler/beryl/blob/main/examples/live_poll/src/live_poll/raw.gleam)
+alongside its channel-handler implementation. It starts by defining a server-side
+`Message` type, a per-socket `Model`, and `init`:
+
+```gleam file="examples/live_poll/src/live_poll/raw.gleam#message,model,init"
+```
+
+Notice how `info.self` is a `socket.Sender(Message)`, not a general OTP
+`process.Subject`. Any `Message` submitted with `socket.notify(model.sender, ...)`
+arrives back in `update` as `socket.Info(Message)`, while client frames arrive
+as `socket.Join`, `socket.Message`, and `socket.Binary`, so your `Message` type
+never wraps untrusted wire data.
+
+In the rest of `raw.update`, each `socket.Join` provides an opaque, single-use
+`JoinReference` to pass back in `socket.AcceptJoin` or `socket.RejectJoin`,
+client messages provide an `Option(socket.ReplyReference)` to answer or release
+with `socket.discard_reply`, `socket.Info(ClosePoll(..))` checks an
+`expiry_token` against stale timers, and `socket.Closed` cancels timers and
+drops topic state. See
+[Route socket events in one update function](/guides/dispatch/) for a complete
+walkthrough of every `socket.Input` and effect rule. When an endpoint serves
+several unrelated topic families, maintaining one large `Model` and manual
+topic guards gets repetitive, so switch to [`beryl/channel`](/guides/channels/)
+for per-topic handlers, private state, and automatic `on_terminate` cleanup.
+
+## Where the Elm and Lustre analogy ends
+
+Model-update vocabulary helps organize callbacks, but five BEAM runtime
+realities make beryl behave unlike a browser frontend.
+
+### 1. One instance per connection, not one app
+
+An Elm or Lustre app owns one root `Model`. In beryl, `init` runs once per
+WebSocket connection, so each socket actor stores its own isolated `Model`. If
+two browser tabs must agree on poll totals, chat history, or rate counters,
+store that shared state in an OTP actor, an ETS table, a database, or
+[`beryl/presence`](/guides/presence/) instead of inside any socket's `Model`.
+
+### 2. Effect list order is wire order
+
+Frontend runtimes run batched `Effect` values in the background with no ordering
+promise between them. beryl executes each socket's returned
+`List(socket.Effect)` (or `List(channel.Action)`) in exact list order, so
+putting `AcceptJoin` before `Push`, `PresenceTrack` before `PushPresence`, or
+`ReplyOk` before `BroadcastFrom` preserves that sequence for that socket.
+
+### 3. Crash isolation narrows failures instead of crashing the whole app
+
+If an Elm or Lustre update throws, the entire UI stops. On the BEAM, beryl
+catches callback panics and closes only the narrowest affected scope (the
+rejected join, one topic, or one socket) while other connections keep running.
+A panic in a channel's `on_info` closes only that topic worker, whereas a panic
+in raw `socket.Info` closes the whole socket because beryl cannot tell which
+topic it targeted. See
+[When callbacks panic](/guides/error-handling/#when-callbacks-panic) for the
+complete crash-isolation tables.
+
+### 4. Supervision restores the service, not socket state
+
+An OTP supervisor restarts the beryl router if it exits, and your
+`beryl.Sockets` handle stays valid across restarts because it holds registered
+names rather than raw PIDs. A router restart still closes active socket actors
+and drops per-socket models, channel state, and pending references. Clients
+reconnect and rejoin, while durable state survives only outside socket memory.
+
+### 5. Callbacks run one at a time, so slow I/O belongs outside
+
+Each raw socket actor processes its mailbox one message at a time. Blocking
+inside raw `update` stalls every topic and heartbeat check on that connection
+while other sockets keep running. With `beryl/channel`, each joined topic runs
+in its own worker process so slow work delays only that topic (though the
+socket still waits during `join` and teardown). Keep slow database calls, HTTP
+requests, and timers in dedicated processes and send a small typed result back
+through `socket.notify` or `channel.notify`.
+
+## Next steps
+
+- [Build a live poll](/tutorial/): follow the 5-chapter hands-on tutorial using
+  `beryl/channel`, `beryl/presence`, and full OTP supervision
+- [Choose an API](/choosing-an-api/): decide when raw dispatch makes more sense
+  than channel handlers
+- [Raw dispatch guide](/guides/dispatch/): full reference for `beryl/socket`
+  events, effects, and shutdown semantics
+- [Channel handlers guide](/guides/channels/): per-topic state, decoders,
+  presence hooks, and worker lifecycle
+- [Socket processes & restarts](/architecture/runtime/): deeper look at the
+  router, socket actors, and crash boundaries

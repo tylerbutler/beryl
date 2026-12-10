@@ -6,7 +6,7 @@ test("each voter receives a reply and only its peer receives a broadcast", async
 	const alice = root.getByRole("region", { name: "Alice's socket" });
 	const bob = root.getByRole("region", { name: "Bob's socket" });
 	for (const client of [alice, bob]) {
-		await expect(client.locator("[data-private]")).toHaveText('topics: {"poll:demo"}');
+		await expect(client.locator("[data-private]")).toHaveText('"demo"');
 		await expect(client.locator("[data-delivery]")).toHaveText("Reply to get_state");
 	}
 	await alice.getByRole("button", { name: "Vote Gleam" }).click();
@@ -18,9 +18,9 @@ test("each voter receives a reply and only its peer receives a broadcast", async
 	await bob.getByRole("button", { name: "Vote Erlang" }).click();
 	for (const client of [alice, bob]) {
 		await expect(client.locator("[data-receipt]")).toHaveText("Gleam 1 / Erlang 2");
-		await expect(client.locator("[data-private]")).toHaveText('topics: {"poll:demo"}');
+		await expect(client.locator("[data-private]")).toHaveText('"demo"');
 	}
-	await expect(root.locator("[data-effects]")).toContainText('BroadcastFrom("poll:demo"');
+	await expect(root.locator("[data-effects]")).toContainText('channel.broadcast_from("poll_state"');
 });
 
 test("reconnect fetches existing totals; final disconnect removes the room", async ({ page }) => {
@@ -31,7 +31,7 @@ test("reconnect fetches existing totals; final disconnect removes the room", asy
 	await alice.getByRole("button", { name: "Vote Gleam" }).click();
 	await root.getByRole("button", { name: "Disconnect Alice" }).click();
 	await expect(alice.getByRole("button", { name: "Vote Gleam" })).toBeDisabled();
-	await expect(alice.locator("[data-private]")).toContainText("No model");
+	await expect(alice.locator("[data-private]")).toContainText("No channel");
 	await bob.getByRole("button", { name: "Vote Erlang" }).click();
 	await expect(alice.locator("[data-receipt]")).toHaveText("Gleam 1 / Erlang 0");
 	await expect(root.locator("[data-members]")).toHaveText("Room members: 1");

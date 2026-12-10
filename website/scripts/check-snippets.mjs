@@ -57,6 +57,7 @@ gleam_http = ">= 4.0.0 and < 5.0.0"
 ewe = ">= 9.0.0 and < 10.0.0"
 mist = ">= 6.0.0 and < 7.0.0"
 beryl = { path = "../../packages/beryl" }
+beryl_protocol = { path = "../../packages/beryl_protocol" }
 beryl_mist = { path = "../../packages/beryl_mist" }
 beryl_ewe = { path = "../../packages/beryl_ewe" }
 `;

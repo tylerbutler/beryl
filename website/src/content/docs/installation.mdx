@@ -10,44 +10,54 @@ beryl is pre-1.0. Minor releases can change the API. See the
 [stability policy](/reference/#versioning-before-10) before you adopt it.
 :::
 
-Install beryl packages from
-[GitHub](https://github.com/tylerbutler/beryl). They are not on Hex. Add them
-as Git dependencies in `gleam.toml`:
+beryl packages install as Git dependencies from
+[GitHub](https://github.com/tylerbutler/beryl) because they are not published
+on Hex. Since `gleam add` handles only Hex packages, add these entries to your
+`gleam.toml` by hand:
 
 <InstallDependencies />
 
-Download the dependencies:
+Then download the dependencies:
 
 ```bash
 gleam deps download
 ```
 
-`gleam add` installs only Hex packages. Add these entries by hand.
+Most beryl apps import JSON, OTP supervision, Erlang process, and HTTP modules
+in application code. Gleam resolves those packages as transitive dependencies
+of `beryl`, yet the compiler allows imports only from entries listed in your
+own `gleam.toml`. Add whichever ones your code imports with `gleam add`:
 
-`beryl` includes the core runtime and the recommended `beryl/channel` API.
-The quick start and browser examples use [Ewe](https://hex.pm/packages/ewe)
-with `beryl_ewe`. If your app already serves HTTP with Mist, keep your `mist`
-dependency instead of adding `ewe`. Use `beryl_mist` in place of `beryl_ewe`,
-with `path = "packages/beryl_mist"`.
-Use the same `git` and `ref` values as `beryl`. See the
-[Mist setup](/guides/websocket/#mist) for a complete listener.
+```bash
+gleam add gleam_erlang gleam_http gleam_json gleam_otp
+```
+
+The `beryl` package includes the core runtime and the recommended
+`beryl/channel` API. [Run the live poll](/quick-start/), the
+[live-poll tutorial](/tutorial/), and the browser examples serve WebSockets
+through [Ewe](https://hex.pm/packages/ewe) with `beryl_ewe`. If your app serves
+HTTP with [Mist](https://hex.pm/packages/mist) 6 (`>= 6.0.0 and < 7.0.0`), keep
+your `mist` dependency instead of adding `ewe`, and replace `beryl_ewe` with
+`beryl_mist` using `path = "packages/beryl_mist"` and the same `git` and `ref`
+values as `beryl`. See the [Mist setup](/guides/websocket/#mist) for a complete
+listener.
 
 ## Packages
 
-A typical application needs beryl and one WebSocket transport.
+Most BEAM apps add `beryl` plus one WebSocket transport package.
 
-| Package | Add it when |
-|---------|-------------|
-| `beryl` | Always — the runtime, raw dispatch API, `beryl/channel`, wire codec, presence, PubSub, and groups |
-| `beryl_ewe` | You serve HTTP with [Ewe](https://hex.pm/packages/ewe) |
-| `beryl_mist` | You serve HTTP with [Mist](https://hex.pm/packages/mist) |
-| `beryl_protocol` | You [host the channel protocol yourself](/guides/portable-host/), on Erlang or JavaScript, without the beryl runtime |
+| Package | When to add it |
+|---------|----------------|
+| `beryl` | For BEAM apps: the runtime, `beryl/channel`, raw dispatch, wire codec, presence, PubSub, and groups |
+| `beryl_ewe` | Your app serves HTTP with [Ewe](https://hex.pm/packages/ewe) (`path = "packages/beryl_ewe"`) |
+| `beryl_mist` | Your app serves HTTP with [Mist](https://hex.pm/packages/mist) 6 (`path = "packages/beryl_mist"`) |
+| `beryl_protocol` | You [host the channel protocol yourself](/guides/portable-host/) on Erlang or JavaScript without the beryl runtime (`path = "packages/beryl_protocol"`) |
 
-Import `beryl/channel` for the recommended channel model, or `beryl/socket`
-for raw dispatch. See [Choose an API](/choosing-an-api/) for the tradeoff.
-
-`beryl`, `beryl_ewe`, and `beryl_mist` run only on the **Erlang (BEAM)**
-target. `beryl_protocol` also runs on JavaScript.
+Start with `beryl/channel` for the recommended channel model, or use `beryl`
+with `beryl/socket` for raw dispatch; [Choose an API](/choosing-an-api/)
+compares both. `beryl`, `beryl_ewe`, and `beryl_mist` target only the
+**Erlang (BEAM)** runtime, whereas `beryl_protocol` targets both Erlang and
+JavaScript.
 
 ## Requirements
 
@@ -56,10 +66,10 @@ target. `beryl_protocol` also runs on JavaScript.
 
 ### If `gleam deps download` cannot parse `gleam.toml`
 
-The dependency entries use the `path` field to select a package directory in
-the repository. Gleam supports this field from version 1.18. On an older
-Gleam, `gleam deps download` fails while parsing your `gleam.toml` rather
-than reporting a version problem:
+The Git dependency entries use the `path` field to select a package directory
+inside the repository, which Gleam supports from version 1.18 onward. Older
+Gleam versions fail while parsing `gleam.toml` instead of reporting a version
+mismatch:
 
 ```
 error: File IO failure
@@ -74,39 +84,52 @@ An error occurred while trying to parse this file:
 data did not match any variant of untagged enum Requirement
 ```
 
-If you see `data did not match any variant of untagged enum Requirement`,
-upgrade Gleam.
+Upgrade Gleam if you see
+`data did not match any variant of untagged enum Requirement`.
 
 ## Pin a Git ref
 
-The install example uses the highest published minor-series tag (`vMAJOR.MINOR`)
-at the time of the website build. Use this tag to stay on one API series rather
-than follow `main`. Check
-[repository tags](https://github.com/tylerbutler/beryl/tags) before you move to
-a newer minor release.
+The install snippet above points to the highest published minor-series tag
+(`vMAJOR.MINOR`) at the time the site builds, keeping your project on one API
+series instead of tracking `main`. Because minor-series tags move forward with
+new patch releases, check
+[repository tags](https://github.com/tylerbutler/beryl/tags) before switching
+to a newer minor series, or pin the exact commit SHA behind a tag for an
+immutable dependency.
 
-Minor-series tags can move to newer patch releases. For an immutable pin, use
-the commit SHA that the tag points to. These docs follow `main` and can describe
-features that are not in a release yet.
-
-Gleam resolves Git dependencies at the specified ref. Use the same ref for
-`beryl` and its transport package. Do not mix versions.
+Use the same `ref` on `beryl` and your transport package so their versions
+stay in lockstep. Keep in mind that this documentation site builds from `main`
+and may describe features ahead of the latest tag.
 
 ## Packages installed with beryl
 
-beryl brings in these Gleam packages automatically:
+Adding `beryl` brings these Gleam packages into `manifest.toml` as transitive
+dependencies (list any package your own modules import in `gleam.toml`):
 
 | Package | Purpose |
 |---------|---------|
-| `beryl_protocol` | Channel protocol transitions that the runtime executes |
+| `beryl_protocol` | Channel protocol transitions executed by the runtime |
 | `beryl_heirloom` | Typed ETS tables, heirs, and ownership transfers |
 | `gleam_stdlib` | Standard library |
 | `gleam_erlang` | Erlang interop |
 | `gleam_otp` | OTP actors |
-| `gleam_json` | JSON encoding/decoding |
-| `gleam_crypto` | Socket ID generation |
+| `gleam_json` | JSON encoding and decoding |
+| `gleam_crypto` | Random ID and reference generation |
 | `gleam_http` | HTTP request and response types for transports |
 | `lattice_presence` | CRDT-backed presence tracking |
 | `palabres` | Structured logging |
 | `rasa` | ETS tables, atomics, and monotonic time |
 | `telemetry` | `:telemetry` event emission |
+
+## Next steps
+
+- [Use a WebSocket transport](/guides/websocket/): wire Ewe or Mist to
+  `beryl.Sockets` and configure upgrade paths and authentication
+- [Build channel handlers](/guides/channels/): define typed topic handlers,
+  actions, and lifecycle callbacks
+- [Build a live poll](/tutorial/): learn channel handlers, presence, timers,
+  and supervision across five runnable checkpoints
+- [Choose an API](/choosing-an-api/): compare `beryl/channel` and raw dispatch
+  by app structure
+- [Host the channel protocol yourself](/guides/portable-host/): embed
+  `beryl_protocol` on Erlang or JavaScript without the beryl runtime

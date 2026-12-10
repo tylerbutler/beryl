@@ -1,32 +1,34 @@
 ---
 title: Use a WebSocket transport
-description: Connect Ewe or Mist to beryl, authenticate connections, and use the Phoenix wire protocol.
+description: Connect Ewe or Mist to beryl, read ConnectSeed request data, configure codecs, and tune heartbeats.
 ---
 
-The examples use [Ewe](https://hexdocs.pm/ewe/) to serve HTTP and WebSockets.
-If your application uses [Mist](https://hexdocs.pm/mist/), use the [Mist setup](#mist).
-Both transports use the same beryl runtime,
-configuration, authentication, origin checks, connection limits, and wire
-codecs.
+The examples use [Ewe](https://hexdocs.pm/ewe/) to serve HTTP and WebSockets;
+if your application already runs on [Mist](https://hexdocs.pm/mist/), jump to
+the [Mist setup](#mist). Both transports share the same beryl runtime,
+configuration builders, authentication hooks, origin checks, connection limits,
+and wire codecs.
 
 ## Add WebSocket upgrades
 
 ### Ewe
 
-Use `ewe_transport.handler` to combine WebSocket upgrades and regular HTTP
-routing in one Ewe listener:
+Use `beryl_ewe.handler` to combine WebSocket upgrades with regular HTTP
+routing on a single Ewe listener. Ewe handles both HTTP/1 WebSocket upgrades
+and HTTP/2 extended `CONNECT` requests, canceling open streams if the beryl
+runtime stops:
 
 ```gleam
 import beryl
 import beryl/transport/server
-import beryl_ewe as ewe_transport
+import beryl_ewe
 import ewe
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 
 pub fn start_ewe(sockets: beryl.Sockets) -> Nil {
   let assert Ok(_) =
-    ewe_transport.handler(
+    beryl_ewe.handler(
       sockets,
       server.default_config("/socket/websocket"),
       fn(
@@ -50,15 +52,31 @@ pub fn start_ewe(sockets: beryl.Sockets) -> Nil {
 }
 ```
 
-`handler` sends matching WebSocket requests through the beryl admission
-pipeline and sends every other request to the fallback function. Use
-`ewe_transport.upgrade` instead when an existing Ewe handler already controls
-the fallback.
+`beryl_ewe.handler` routes matching WebSocket upgrades through beryl's
+admission pipeline and forwards every other request to your fallback handler.
+If an existing Ewe router already controls HTTP responses, call
+`beryl_ewe.upgrade` inside your router instead (`beryl_mist.upgrade` provides
+the same callback shape for Mist):
+
+```gleam
+pub fn route_request(
+  http_request: Request(ewe.Connection),
+  sockets: beryl.Sockets,
+) -> Response(ewe.Body) {
+  use <- beryl_ewe.upgrade(
+    http_request,
+    sockets,
+    server.default_config("/socket/websocket"),
+  )
+  response.new(404) |> response.set_body(ewe.Empty)
+}
+```
 
 ### Mist
 
-If you already serve HTTP with Mist, pass your HTTP handler to `beryl_mist.handler`.
-Keep your beryl configuration and socket path:
+If your application serves HTTP with Mist, mount `beryl_mist.handler` with the
+same `beryl.Sockets` handle and `server.TransportConfig` builders. Mist handles
+HTTP/1 WebSocket upgrades:
 
 ```gleam
 import beryl
@@ -90,183 +108,114 @@ pub fn start_mist(sockets: beryl.Sockets) -> Nil {
 }
 ```
 
-Both transports work with both beryl APIs. A handle from
-`channel.supervised` is the same `beryl.Sockets` type as one from
-`beryl.supervised`, so the setup is identical for both.
+Both `channel.supervised` and `beryl.supervised` return the same
+`beryl.Sockets` handle, so transport wiring stays the same under either API.
 
 :::tip[Phoenix JS clients]
-The Phoenix JS client (`new Socket("/socket", ...)`) adds `/websocket` to the
-path. Configure the transport to use `/socket/websocket`:
-
-```gleam
-// Matches Phoenix JS: new Socket("/socket", ...)
-server.default_config("/socket/websocket")
-```
-
-Raw WebSocket clients connect directly to the configured path with no suffix appended.
+The official Phoenix JavaScript client (`new Socket("/socket", ...)`) appends
+`/websocket` to the base URL, so configure your transport path as
+`server.default_config("/socket/websocket")`. Raw WebSocket clients connect
+to the configured path without adding a suffix. Path matching normalizes
+trailing and doubled slashes, so `/socket/websocket/` matches
+`/socket/websocket`.
 :::
 
-## Authenticate before the upgrade
+## Upgrade admission order
 
-Use `with_on_connect` to authenticate a connection before the upgrade. It is
-similar to Phoenix `UserSocket.connect/3`. The hook runs once for each socket
-before any channel join. It can reject the connection.
+When a request hits the configured socket path, both transports run the shared
+admission pipeline in `beryl/transport/server` before the handshake finishes:
 
-```gleam
-let websocket_config =
-  server.default_config("/socket/websocket")
-  |> server.with_on_connect(fn(http_request: Request(ewe.Connection)) {
-    // Validate once; reject the whole connection on failure.
-    case validate_token(http_request) {
-      Ok(user_id) -> Ok([#("user_id", user_id)])
-      Error(_) -> Error(server.ConnectRejected) // Reject with 403
-    }
-  })
+1. **Origin policy:** applies `SameAuthority` by default, or your configured
+   origin policy, and returns HTTP `403` on failure.
+2. **Protocol version (`?vsn=`):** accepts requests with no `vsn` query
+   parameter or a `2.*` value (such as `vsn=2.0.0`), and rejects older values
+   like `vsn=1.0.0` with HTTP `403`.
+3. **Client IP resolution:** reads the TCP peer address or runs your
+   `server.with_client_ip_extractor` callback. When per-IP connection or rate
+   limits are active and no address is available, the transport rejects the
+   request with HTTP `403`.
+4. **Connection limits and rates:** acquires a connection permit and checks
+   per-IP and node-wide ceilings, returning HTTP `429` when a limit is full.
+5. **`on_connect` callback:** runs your authentication hook last so unauthenticated
+   floods stop at origin or rate checks first. Returning
+   `Error(server.ConnectRejected)` releases the permit and responds with HTTP
+   `403`.
 
-ewe_transport.handler(sockets, websocket_config, http_fallback)
-```
+Attach `server.with_on_connect` to verify tokens or cookies once before the
+WebSocket handshake completes, and configure `server.with_allowed_origins` to
+block Cross-Site WebSocket Hijacking (CSWSH) for browser cookie sessions.
+See [Authenticate WebSocket connections](/guides/authentication/) for token
+verification, fail-closed join authorization, and origin policy details.
 
-With Mist, use `Request(mist.Connection)` in the callback and pass the
-configuration to `beryl_mist.handler`. Both adapters use the same
-configuration builders.
+## Read request data from `ConnectSeed`
 
-Return `Ok(metadata)` to accept the connection. The metadata is a list of
-string pairs that reaches your app; see
-[Read request data from `ConnectSeed`](#read-request-data-from-connectseed).
-Return `Error(server.ConnectRejected)` to send HTTP 403 before the WebSocket
-upgrade. For a complete token check, see
-[Authenticate WebSocket connections](/guides/authentication/). For diagnostic
-steps, see [Authentication failures](/troubleshooting#authentication-failures).
-
-### Block cross-site WebSocket hijacking (CSWSH)
-
-Browsers include cookies on WebSocket handshakes. If your socket authentication
-uses cookies, a malicious site can open a WebSocket to your application from a
-victim's browser unless you validate the `Origin` header. This is Cross-Site
-WebSocket Hijacking (CSWSH).
-
-Use `with_allowed_origins` to allow only your application origins. Values match
-the full `Origin` header exactly: scheme, host, and port when present.
-
-```gleam
-let websocket_config =
-  server.default_config("/socket/websocket")
-  |> server.with_allowed_origins(["https://app.example.com"])
-  |> server.with_on_connect(fn(http_request: Request(ewe.Connection)) {
-    validate_cookie_session(http_request)
-  })
-```
-
-Requests with missing or non-matching origins are rejected with HTTP 403 before
-the WebSocket handshake. Without an explicit allow-list, the default
-`SameAuthority` policy compares the `Origin` authority (host and explicit port)
-with the request `Host`, without regard to case. It ignores the scheme, so
-`http://app.example.com` and `https://app.example.com` both match
-`Host: app.example.com`. Explicit ports must match: default ports are not
-normalized, so `https://app.example.com:443` does not match that `Host`.
-Requests without `Origin`, such as those from native clients, are admitted.
-
-Behind a reverse proxy, preserve the public `Host` header or configure
-`with_allowed_origins` with the public origins. beryl does not trust
-`X-Forwarded-Host` or other forwarded-host headers. Ewe's HTTP/2 extended
-CONNECT path uses the parsed `:authority` when `Host` is absent.
-
-Use `with_allowed_origins` when the scheme must also match.
-
-If you cannot use an origin allow-list, avoid cookie-based WebSocket
-authentication. Use a token passed explicitly to `on_connect` and reject invalid
-tokens before upgrading.
-
-### Read request data from `ConnectSeed`
-
-`on_connect` accepts or rejects the upgrade. The transport puts the request
-path, query parameters, and headers in a `ConnectSeed`, and your `init`
-function receives it as `ConnectInfo.seed`:
+After an upgrade succeeds, the transport builds a `socket.ConnectSeed` from
+the HTTP request and passes it to every channel handler's `join` callback as
+`channel.JoinContext.seed` (or to raw dispatch `init` as `ConnectInfo.seed`):
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `path` | `String` | The request path the client connected to. |
-| `query` | `List(#(String, String))` | Parsed query parameters. |
-| `headers` | `List(#(String, String))` | Request headers. |
-| `metadata` | `List(#(String, String))` | Whatever `on_connect` returned. |
+| `path` | `String` | Request path the client connected to |
+| `query` | `List(#(String, String))` | Parsed query parameters |
+| `headers` | `List(#(String, String))` | HTTP request headers |
+| `metadata` | `List(#(String, String))` | Verified string pairs returned by `on_connect` |
 
-Return `Ok([])` when there is nothing to pass on. The list keeps the order
-`on_connect` produced and keeps duplicate keys, so `list.key_find` returns the
-first pair for a key. Values are strings only: encode anything richer, such as
-a list of roles, into one. Transports never log metadata values, but the seed
-reaches every join callback on that socket, so put an identity there rather
-than a secret.
-
-`init` reads the metadata from `info.seed.metadata`, so it does not decode the
-request again. With the channel layer, the same seed arrives in every
-handler's `join` callback as `channel.JoinContext.seed`. See
-[Build the socket model from verified data](/guides/authentication/#4-build-the-socket-model-from-verified-data).
+`metadata` preserves insertion order and duplicate keys (so `list.key_find`
+returns the first matching pair), and holds strings only; return `Ok([])` from
+`on_connect` when you need no metadata. Transports never log `metadata`
+values, but because every join callback on the socket receives the same seed,
+store verified identities there rather than raw secrets.
 
 :::tip[Troubleshooting connections]
-If clients cannot connect, see [Clients cannot connect at all](/troubleshooting#clients-cannot-connect-at-all) for path mismatch, reverse proxy, and upgrade header checks.
+If clients fail to connect, see
+[Clients cannot connect at all](/troubleshooting/#clients-cannot-connect-at-all)
+for path mismatch, reverse-proxy header, and upgrade checks.
 :::
 
 ## Choose the wire protocol
 
-Pass `wire.phoenix_codec()` to `beryl.config` to use the Phoenix JSON array format:
-
-```json
-[join_ref, ref, topic, event, payload]
-```
-
-Applications can pass a custom codec to `beryl.config(codec)`. The codec can
-use another text or binary message format. The transport sends each outbound
-frame as the type that the codec returns.
-
-`wire.phoenix_codec()` uses beryl's Phoenix wire implementation and adds no
-dependencies. To use another message format, implement the public
-`beryl/wire/codec.Codec` API.
-
-For each field, the system events, and example reply, heartbeat, and
-presence frames, see [Phoenix frame format](/reference/#phoenix-frame-format).
-
-## Connection steps
-
-1. Client connects via WebSocket to the configured path
-2. The `on_connect` callback runs, if configured. Rejection returns HTTP 403.
-3. The transport connection process builds the `ConnectSeed`, generates a
-   unique socket ID, and starts a socket actor. The router admits and monitors
-   that actor, which runs your `init`.
-4. The client sends `phx_join` messages to subscribe to topics. Each one
-   arrives at `update` as a `Join` event.
-5. Messages are routed through the runtime to `update` as `Message` events
-6. On disconnect, `update` receives a `Closed` event for every joined topic
+Pass `wire.phoenix_codec()` to `beryl.config` to speak the Phoenix JSON array
+format (`[join_ref, ref, topic, event, payload]`) on text frames and Phoenix
+V2 binary framing on binary frames with no extra dependencies. Decoded binary
+frames enter the normal `Join` and `Message` paths; raw dispatch receives
+`socket.Binary` only when a custom `beryl/wire/codec.Codec` omits a binary
+decoder. Each outbound frame uses the frame type your codec produces. See
+[Phoenix frame format](/reference/#phoenix-frame-format) for system events and
+sample wire frames.
 
 ## Heartbeats
 
-Clients should send periodic heartbeat messages to stay connected:
-
-```json
-[null, "ref_123", "phoenix", "heartbeat", {}]
-```
-
-Configure heartbeat timing in the beryl config:
+Clients send periodic heartbeat frames (`[null, "ref_123", "phoenix", "heartbeat", {}]`)
+to keep connections alive, and beryl evicts sockets that stay silent past the
+configured timeout. The default is `60_000` milliseconds. Because the runtime
+checks at half that window, values below `2` fail `beryl.validate_config` with
+`HeartbeatTimeoutTooLow(2)`. The official Phoenix JavaScript client sends
+heartbeats every 30 seconds by default, so keep your server timeout well above
+the client interval (for example, twice the interval):
 
 ```gleam
+import beryl/wire
+
 let config =
   beryl.config(wire.phoenix_codec())
-  |> beryl.with_heartbeat(
-    timeout_milliseconds: 60_000,  // Server evicts after 60s silence (must be >= 2)
-  )
+  |> beryl.with_heartbeat(timeout_milliseconds: 60_000)
 ```
 
 ## Limit traffic and connections
 
-Rate limits, per-IP connection limits, and the client IP extractor for
-reverse proxies are part of the beryl and transport configuration. See
-[Evaluate deployment hardening](/guides/production-hardening/#choose-initial-limits)
-for the limits and
-[Limits behind proxies](/guides/production-hardening/#limits-behind-proxies-and-shared-ip-addresses)
-for `server.with_client_ip_extractor`.
+Configure message rates, connection limits, and runtime queues on
+`beryl.Config`, and configure reverse-proxy client IP extraction
+(`server.with_client_ip_extractor`) and per-connection outbound write budgets
+(`server.with_outbound_limits(max_frames:, max_bytes:)`, defaulting to `256`
+frames and `1_048_576` bytes and returning
+`Result(TransportConfig, OutboundConfigError)`) on `server.TransportConfig`.
+See [Choose initial limits](/guides/production-hardening/#choose-initial-limits)
+and
+[Limits behind proxies](/guides/production-hardening/#limits-behind-proxies-and-shared-ip-addresses).
 
 ## Next steps
 
-- [Error handling guide](/guides/error-handling/): rejected joins, malformed frames, and client errors
-- [Channels guide](/guides/channels/): use the transport with the channel layer
-- [Supervision guide](/guides/supervision/): understand runtime restarts and shutdown
-- [Troubleshooting](/troubleshooting/): diagnose connection, join, and message delivery failures
+- [Authentication](/guides/authentication/): verify tokens in `on_connect`, enforce `Origin` checks, and authorize joins
+- [Channel handlers](/guides/channels/): build topic handlers for your mounted transport
+- [Wire & transport architecture](/architecture/wire-and-transport/): custom codecs, transport SPI, and connection lifecycle
+- [Troubleshooting](/troubleshooting/): diagnose handshake, proxy, and message delivery failures
