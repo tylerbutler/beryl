@@ -20,14 +20,18 @@ Browser ──WebSocket──► beryl ◄──HTTP POST /internal/publish─�
 ```
 
 Any trusted HTTP handler, background worker, or webhook consumer can publish
-through the same `beryl.Sockets` handle (identical whether started with
-`channel.supervised` or `beryl.supervised`), and adding PubSub extends one
-`beryl.broadcast` call across every connected node.
+through the same `beryl.Sockets` handle from either `channel.supervised` or
+`beryl.supervised`. In a multi-node deployment wired with `beryl.with_pubsub`,
+your backend posts to **any single** beryl node (for example, behind an
+internal load balancer), and PubSub distributes that `beryl.broadcast` call to
+subscribers on every connected node.
 
 ## Add a private publish endpoint
 
 Serve the publish endpoint on the same Ewe listener that handles WebSocket
-upgrades, guarded by a shared secret so only your backend can call it:
+upgrades, passing in your shared secret so only your backend can call it
+(Mist applications use the same layout with `beryl_mist.handler` and
+`mist.read_body`):
 
 ```gleam
 import beryl
@@ -41,11 +45,12 @@ import gleam/http/response.{type Response}
 fn handler(
   sockets: beryl.Sockets,
   websocket_config: server.TransportConfig(ewe.Connection),
+  expected_secret: String,
 ) -> fn(Request(ewe.Connection)) -> Response(ewe.Body) {
   use http_request <- beryl_ewe.handler(sockets, websocket_config)
   case request.path_segments(http_request), http_request.method {
     ["internal", "publish"], Post ->
-      case authorized_internal(http_request) {
+      case authorized_internal(http_request, expected_secret) {
         True -> publish(http_request, sockets)
         False -> empty_response(403)
       }
@@ -58,15 +63,21 @@ fn empty_response(status: Int) -> Response(ewe.Body) {
 }
 ```
 
-Map admission and validation outcomes to clear HTTP statuses: `400` for
-malformed JSON, `413` if the body or broadcast exceeds limits, `503` when
-beryl is unavailable or overloaded, and `202` once beryl accepts the broadcast
-(confirming router admission, not client receipt):
+Validate incoming topic names before calling `beryl.broadcast`, because
+`beryl.broadcast` accepts any string without checking topic syntax or
+prefixes. Map admission and validation outcomes to clear HTTP statuses: `400`
+for malformed JSON or disallowed topics, `413` if the body or broadcast
+exceeds limits, `503` when beryl is unavailable or overloaded, and `202` once
+beryl admits the broadcast:
 
 ```gleam
 import beryl/overload
+import beryl/topic
+import gleam/bool
 import gleam/dynamic/decode
 import gleam/json
+import gleam/result
+import gleam/string
 
 pub type PublishRequest {
   PublishRequest(topic: String, order_id: String, status: String)
@@ -98,6 +109,11 @@ fn broadcast_update(
   sockets: beryl.Sockets,
   update: PublishRequest,
 ) -> Response(ewe.Body) {
+  use <- bool.guard(
+    when: result.is_error(topic.validate(update.topic))
+      || !string.starts_with(update.topic, "orders:"),
+    return: empty_response(400),
+  )
   let payload = json.object([
     #("order_id", json.string(update.order_id)),
     #("status", json.string(update.status)),
@@ -112,21 +128,35 @@ fn broadcast_update(
 }
 ```
 
+`Ok(Nil)` confirms router admission, not client receipt, and succeeds even when
+no sockets are subscribed to `update.topic`. Because broadcasts reach only
+currently connected subscribers, clients that reconnect after a missed update
+should fetch current state from your backend or during channel `join`.
+
+If your backend knows the initiating `socket_id` to exclude, call
+`beryl.broadcast_from(sockets, socket_id, topic, event, payload)` instead. To
+fan out to several related topics in one step from the same publish route, use
+`group.broadcast`.
+
 ## Protect the endpoint
 
-Compare the shared secret in constant time with `crypto.secure_compare` and
-keep the route on a private network or behind a reverse proxy that blocks
-public browser traffic:
+Compare the shared secret in constant time with `crypto.secure_compare`, fail
+closed if the configured secret is empty, and keep the route on a private
+network or behind a reverse proxy that blocks public browser traffic:
 
 ```gleam
 import gleam/crypto
 
-fn authorized_internal(http_request: Request(body)) -> Bool {
+fn authorized_internal(
+  http_request: Request(body),
+  expected_secret: String,
+) -> Bool {
+  use <- bool.guard(when: expected_secret == "", return: False)
   case request.get_header(http_request, "x-internal-secret") {
     Ok(provided) ->
       crypto.secure_compare(
         <<provided:utf8>>,
-        <<internal_secret():utf8>>,
+        <<expected_secret:utf8>>,
       )
     Error(_) -> False
   }
@@ -153,3 +183,5 @@ and [Handle send results](/guides/overload/#handle-send-results).
 
 - [Authentication](/guides/authentication/): verify tokens issued by your backend during WebSocket upgrade
 - [PubSub](/guides/pubsub/#connect-beryl-to-pubsub): distribute `beryl.broadcast` across multiple BEAM nodes
+- [Overload handling](/guides/overload/#handle-send-results): handle router and socket admission errors cleanly
+- [Production hardening](/guides/production-hardening/): tune limits and protect internal routes in production
