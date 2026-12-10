@@ -8,11 +8,6 @@ import { test, expect } from "@playwright/test";
 // ordering guarantees the design depends on (join ack before subsequent
 // frames, per-channel isolation).
 
-/**
- * Drive a raw Phoenix V2 socket from inside the page. Returns a transcript
- * of every received frame (parsed arrays) after running the given steps.
- * Each step is { send: frameArray } or { waitFor: eventName }.
- */
 async function driveSocket(page, steps) {
   return page.evaluate(async (steps) => {
     const ws = new WebSocket(

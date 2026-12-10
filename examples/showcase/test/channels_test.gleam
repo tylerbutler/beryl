@@ -1,10 +1,3 @@
-//// Behavioral coverage for the showcase's `beryl/channel` handler table.
-////
-//// These pin the wire formats the bundled browser clients depend on —
-//// the join acknowledgments, the `presence_list` rosters, the chat
-//// message/reply order, the typing indicator, and the document channel's
-//// tenant-token gate — through the transport SPI, i.e. exactly the frames
-//// the Playwright suite drives over a real socket.
 
 import beryl
 import beryl/overload
@@ -492,7 +485,6 @@ pub fn leaving_a_room_announces_the_departure_test() -> Nil {
   showcase_harness.stop(system)
 }
 
-/// `[1, 2, ..., count]`.
 fn seats(count: Int) -> List(Int) {
   case count {
     0 -> []

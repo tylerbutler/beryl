@@ -1,4 +1,3 @@
-//// The rescue boundary returns typed results and copied, length-limited UTF-8 text.
 
 import beryl/internal
 import gleam/bit_array
@@ -27,13 +26,11 @@ fn assert_bounded(description: String) -> Nil {
   { referenced_byte_size(description) <= 4096 } |> should.be_true
 }
 
-/// A successful callback keeps its exact typed result.
 pub fn rescue_preserves_success_result_test() -> Nil {
   internal.rescue(fn() { #("unchanged", 42) })
   |> should.equal(Ok(#("unchanged", 42)))
 }
 
-/// Each synchronous exception class retains its reason and call sites.
 pub fn rescue_preserves_exception_classes_and_reasons_test() -> Nil {
   list.each(["error", "exit", "throw"], fn(class) {
     let assert Error(description) =
@@ -45,7 +42,6 @@ pub fn rescue_preserves_exception_classes_and_reasons_test() -> Nil {
   })
 }
 
-/// A real BIF failure reports the operation, not its sensitive argument.
 pub fn rescue_reports_failing_operation_without_arguments_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_operation("private-request-payload") })
@@ -58,7 +54,6 @@ pub fn rescue_reports_failing_operation_without_arguments_test() -> Nil {
   assert_bounded(description)
 }
 
-/// Caller-supplied deep stacks retain only three argument-free call sites.
 pub fn rescue_limits_frames_and_omits_stack_arguments_and_metadata_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_with_stack("deep") })
@@ -73,7 +68,6 @@ pub fn rescue_limits_frames_and_omits_stack_arguments_and_metadata_test() -> Nil
   assert_bounded(description)
 }
 
-/// Large reasons cannot consume the call-site or retained-memory budget.
 pub fn rescue_reserves_call_site_budget_for_large_reasons_test() -> Nil {
   list.each(
     ["flat", "binary", "nested", "unicode", "emoji", "combining"],
@@ -87,7 +81,6 @@ pub fn rescue_reserves_call_site_budget_for_large_reasons_test() -> Nil {
   )
 }
 
-/// Four-byte Unicode source text remains valid and length-limited.
 pub fn rescue_bounds_unicode_source_locations_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_with_stack("long_location") })
@@ -96,7 +89,6 @@ pub fn rescue_bounds_unicode_source_locations_test() -> Nil {
   assert_bounded(description)
 }
 
-/// Function-valued frames use their module and function names.
 pub fn rescue_handles_function_stack_entries_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_with_stack("fun") })
@@ -105,7 +97,6 @@ pub fn rescue_handles_function_stack_entries_test() -> Nil {
   assert_bounded(description)
 }
 
-/// Long names cannot consume the arity and source-line budget.
 pub fn rescue_preserves_arity_and_line_with_long_names_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_with_stack("long_names") })
@@ -116,7 +107,6 @@ pub fn rescue_preserves_arity_and_line_with_long_names_test() -> Nil {
   assert_bounded(description)
 }
 
-/// Invalid caller-supplied source text must not escape the rescue boundary.
 pub fn rescue_handles_invalid_source_characters_test() -> Nil {
   let assert Error(description) =
     internal.rescue(fn() { fail_with_stack("invalid_location") })
@@ -125,7 +115,6 @@ pub fn rescue_handles_invalid_source_characters_test() -> Nil {
   assert_bounded(description)
 }
 
-/// Improper location tails stay contained, and only eight entries are read.
 pub fn rescue_handles_improper_stack_locations_test() -> Nil {
   list.each(["improper_location", "bounded_location"], fn(shape) {
     let assert Error(description) =

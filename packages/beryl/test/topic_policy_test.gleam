@@ -1,6 +1,3 @@
-//// Per-topic-pattern abuse config (`beryl.with_topic_rate`): the first
-//// matching pattern wins, unmatched topics fall back to the global
-//// channel rate, and no limits means unlimited.
 
 import app_test_helper
 import beryl

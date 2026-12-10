@@ -1,13 +1,3 @@
-//// Abuse controls for app-side dispatch: the join-rate limiter rejects
-//// excess joins, the message-rate limiter (runtime, post-decode) sheds
-//// flooded messages and protocol frames without ever consuming a token for
-//// joins, the per-socket topic cap rejects extra joins, and the
-//// channel-rate bucket cap bounds the number of distinct topic buckets a
-//// socket may allocate (retained until socket teardown, isolated per socket).
-//// These tests drive the runtime directly through `transport.route_decoded`
-//// (via the `app_test_helper` wrappers), the same path any transport uses
-//// after decoding a frame; frame-rate edge admission is covered separately
-//// in `transport_server_rate_test.gleam`.
 
 import app_test_helper
 import beryl

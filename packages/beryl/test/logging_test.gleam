@@ -294,7 +294,6 @@ fn get_metadata(captured: CapturedLog, key: String) -> Result(String, Nil) {
   dict.get(captured.metadata, key)
 }
 
-/// A start_app system that accepts every join, with the given config.
 fn start_accepting_app(config: beryl.Config) -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start_app(

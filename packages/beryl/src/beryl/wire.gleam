@@ -1,15 +1,3 @@
-//// Phoenix wire protocol: encoding and decoding helpers and the canonical
-//// `phoenix_codec()` for `beryl/wire/codec`.
-////
-//// Phoenix uses a JSON array format: `[join_ref, ref, topic, event, payload]`.
-//// This module parses and emits that format, and exposes a `Codec` value
-//// that plugs the Phoenix framing into the runtime.
-////
-//// Phoenix framing must be selected explicitly when constructing beryl:
-////
-//// ```gleam
-//// beryl.config(wire.phoenix_codec())
-//// ```
 
 import beryl/wire/codec.{
   type Codec, type DecodeError, type Frame, type Inbound, type InboundKind,
@@ -34,19 +22,6 @@ const max_json_nesting_depth = 64
 
 const max_decode_error_length = 256
 
-/// Return the canonical Phoenix wire codec.
-///
-/// Pass this codec to `beryl.config`.
-///
-/// The codec handles JSON array framing on text frames and Phoenix V2
-/// binary framing on binary frames (see `decode_binary_message`). Decoded
-/// binary frames follow the normal inbound path, producing `Join` or
-/// `Message` events according to their event name. The app receives a
-/// `Binary` event only for an undecoded frame from a codec without a binary
-/// decoder.
-///
-/// All outbound callbacks wrap the standalone text encoders in `Ok`, preserving
-/// their frame bytes. Standalone helpers retain their original return types.
 pub fn phoenix_codec() -> Codec {
   codec.new(
     decode_text: decode_message,
@@ -65,10 +40,6 @@ pub fn phoenix_codec() -> Codec {
   |> codec.with_binary_decoder(decode_binary_message)
 }
 
-/// Parse a JSON string into an `Inbound`.
-///
-/// Expected format: `[join_ref, ref, topic, event, payload]`. The `join_ref`
-/// and `ref` values can be `null`.
 pub fn decode_message(json_string: String) -> Result(Inbound, DecodeError) {
   case json.parse(from: json_string, using: decode.dynamic) {
     Ok(value) -> decode_inbound_value(value)
@@ -186,12 +157,6 @@ fn validate_inbound_depth(message: Inbound) -> Result(Inbound, DecodeError) {
   Ok(message)
 }
 
-/// Encode an `Inbound` as a Phoenix wire JSON string.
-///
-/// Returns `Error(Nil)` when the payload contains a value JSON cannot
-/// represent or exceeds the wire protocol's maximum JSON nesting depth.
-/// Conversion failures are not replaced with JSON `null`: a successful
-/// encoding preserves the payload.
 pub fn encode(message: Inbound) -> Result(String, Nil) {
   use payload_json <- result.try(
     dynamic_to_json(codec.inbound_payload(message)),
@@ -213,13 +178,6 @@ pub fn encode(message: Inbound) -> Result(String, Nil) {
   )
 }
 
-/// Classify a Phoenix event name into a structural kind.
-///
-/// `phx_join`/`phx_leave` are reserved event names on every topic, but
-/// `heartbeat` is only special on the reserved `"phoenix"` topic — an
-/// application is free to define its own `"heartbeat"` channel event, which
-/// must reach the app's `update` as a `Message` event rather than refresh
-/// the socket's liveness timer.
 fn classify_phoenix_event(topic: String, event: String) -> InboundKind {
   case topic, event {
     _, "phx_join" -> Join
@@ -238,10 +196,6 @@ fn phoenix_event_name(kind: InboundKind) -> String {
   }
 }
 
-/// Convert a `Dynamic` value decoded from JSON back to `json.Json`.
-///
-/// Returns `Error(Nil)` when the value exceeds the wire protocol's maximum
-/// JSON depth or contains a value that JSON cannot represent.
 pub fn dynamic_to_json(value: Dynamic) -> Result(json.Json, Nil) {
   dynamic_to_json_limited(value, max_json_nesting_depth)
 }
@@ -350,9 +304,6 @@ fn within_object_depth(value: Dynamic, remaining_depth: Int) -> Bool {
   }
 }
 
-/// Create a Phoenix `phx_reply` as a `codec.Frame`.
-///
-/// Returns `codec.TextFrame` containing the encoded JSON array.
 pub fn reply_json(
   join_reference: Option(String),
   reference: Option(String),
@@ -384,7 +335,6 @@ pub fn reply_json(
   )
 }
 
-/// Create a server-initiated push message.
 pub fn push(topic: String, event: String, payload: json.Json) -> Frame {
   TextFrame(
     json.to_string(
@@ -399,16 +349,10 @@ pub fn push(topic: String, event: String, payload: json.Json) -> Frame {
   )
 }
 
-/// Create a Phoenix `phx_close` frame for a normal channel termination.
-///
-/// Phoenix copies the channel's `join_ref` to the `ref` slot.
 pub fn channel_close(join_reference: Option(String), topic: String) -> Frame {
   terminal_event(join_reference, topic, "phx_close")
 }
 
-/// Create a Phoenix `phx_error` frame for an abnormal channel termination.
-///
-/// Phoenix clients respond by scheduling an automatic rejoin.
 pub fn channel_error(join_reference: Option(String), topic: String) -> Frame {
   terminal_event(join_reference, topic, "phx_error")
 }
@@ -432,7 +376,6 @@ fn terminal_event(
   )
 }
 
-/// Create a Phoenix heartbeat reply.
 pub fn heartbeat_reply(reference: Option(String)) -> Frame {
   TextFrame(
     json.to_string(
@@ -479,14 +422,6 @@ const binary_broadcast_kind = 2
 
 const expected_binary_message = "Expected Phoenix V2 binary push frame"
 
-/// Decode a Phoenix V2 binary push frame from a client into an `Inbound`.
-///
-/// The payload remains a `BitArray` wrapped in `Dynamic`. The decoded
-/// frame follows normal event classification and reaches the app as a
-/// `Join` or `Message` event rather than `Binary`. Decode the payload with
-/// `gleam/dynamic/decode.bit_array` if needed. Zero-length `join_ref` and
-/// `ref` components decode as `None`. Reserved protocol events use the same
-/// classification as text frames.
 pub fn decode_binary_message(data: BitArray) -> Result(Inbound, DecodeError) {
   case data {
     <<
@@ -534,19 +469,11 @@ fn required_utf8(bytes: BitArray, name: String) -> Result(String, DecodeError) {
   |> result.replace_error(InvalidFormat(name <> " is not valid UTF-8"))
 }
 
-/// An error returned when encoding a Phoenix binary frame.
 pub type BinaryEncodeError {
-  /// A metadata component is too large for the protocol's one-byte length.
   MetadataTooLong(component: String, byte_size: Int)
-  /// The payload contains a partial byte.
   PayloadNotByteAligned
 }
 
-/// Adapt a standalone Phoenix binary encoding error for a codec callback.
-///
-/// Use with `result.map_error` when a custom codec calls `binary_push`,
-/// `binary_reply`, or `binary_broadcast`. Component names and byte sizes are
-/// preserved rather than flattened into a string.
 pub fn binary_encode_error_to_encode_error(
   error: BinaryEncodeError,
 ) -> codec.EncodeError {
@@ -557,11 +484,6 @@ pub fn binary_encode_error_to_encode_error(
   }
 }
 
-/// Encode a Phoenix V2 binary server push: `(join_ref, topic, event, payload)`.
-///
-/// Returns `Error(MetadataTooLong(component, byte_size))` when a metadata
-/// component exceeds the framing's 255-byte limit, or
-/// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
 pub fn binary_push(
   join_reference join_reference: Option(String),
   topic topic: String,
@@ -589,11 +511,6 @@ pub fn binary_push(
   )
 }
 
-/// Encode a Phoenix V2 binary reply: `(join_ref, ref, topic, status, payload)`.
-///
-/// Returns `Error(MetadataTooLong(component, byte_size))` when a metadata
-/// component exceeds the framing's 255-byte limit, or
-/// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
 pub fn binary_reply(
   join_reference join_reference: Option(String),
   reference reference: Option(String),
@@ -632,11 +549,6 @@ pub fn binary_reply(
   )
 }
 
-/// Encode a Phoenix V2 binary broadcast: `(topic, event, payload)`.
-///
-/// Returns `Error(MetadataTooLong(component, byte_size))` when a metadata
-/// component exceeds the framing's 255-byte limit, or
-/// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
 pub fn binary_broadcast(
   topic topic: String,
   event event: String,
@@ -678,7 +590,6 @@ fn u8_component(
   }
 }
 
-/// Format a `DecodeError` as a human-readable string.
 pub fn format_decode_error(error: DecodeError) -> String {
   codec.format_decode_error(error)
 }

@@ -212,11 +212,6 @@ fn assert_no_text_message(client: WebsocketClient) -> Nil {
   |> should.equal(Error(Nil))
 }
 
-/// The app-dispatch `update` that implements the same observable Phoenix
-/// contract the coordinator-era `contract_channel` did: join replies with
-/// `{joined: true}`, `ping` replies `{pong: true}`, `push_me` pushes a
-/// server message, `broadcast_from_me` broadcasts to everyone but the
-/// sender, and topic close reports its reason to `terminated`.
 fn contract_update(
   terminated: process.Subject(socket.StopReason),
 ) -> fn(Nil, socket.Input(Nil)) -> socket.Next(Nil) {

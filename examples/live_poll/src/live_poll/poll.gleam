@@ -59,7 +59,6 @@ pub fn new() -> Poll {
   )
 }
 
-/// Accept one non-empty room segment in a `poll:<room>` topic.
 pub fn room_name(topic: String) -> Result(String, Nil) {
   case string.split(topic, ":") {
     ["poll", room] if room != "" -> Ok(room)
@@ -74,7 +73,6 @@ pub fn command(event: String, payload: Dynamic) -> Command {
   decode_command(event, payload) |> result.unwrap(Unsupported)
 }
 
-/// Decode client events for the typed channel; raw tutorial steps keep `command`.
 pub fn decode_command(
   event: String,
   payload: Dynamic,

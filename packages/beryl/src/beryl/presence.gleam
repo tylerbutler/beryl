@@ -1,60 +1,3 @@
-//// Distributed presence tracking with a CRDT
-////
-//// This module wraps the pure `lattice_presence/presence_state` CRDT in an
-//// OTP actor that:
-//// - Handles track/update/untrack calls
-//// - Publishes an actor-owned ETS read model
-//// - Requests snapshots at startup and periodically through PubSub
-//// - Receives remote snapshots and merges them internally
-//// - Hides unavailable remote replicas without forgetting their causal state
-//// - Invokes `on_diff` when local changes or merges produce non-empty diffs
-////
-//// Each actor owns its local entries. Remote snapshots are accepted only from
-//// a live owner answering an outstanding request, never through a relay.
-//// Unavailable state is retained for 60 seconds before safe compaction; see
-//// `with_pubsub` for the recovery and incarnation rules.
-////
-//// Presence is independent of the beryl runtime and runs under your
-//// application's supervision tree.
-////
-//// ## Read consistency
-////
-//// The presence actor is the only writer to a protected ETS read model.
-//// It atomically replaces each topic's snapshot after completing a mutation,
-//// merge, or prune. Synchronous mutations publish before replying, and
-//// runtime mutations acknowledge only after publishing, so a later read
-//// observes the completed mutation without waiting on the actor mailbox.
-//// A read-model deletion failure stops publication and enters the mutation or
-//// sync processing error path; it is never treated as a successful write.
-////
-//// A read concurrent with a queued or in-progress mutation can observe the
-//// previous or new complete snapshot. Reads of separate topics do not form
-//// one atomic view. If the actor stops, it also destroys the table, and reads
-//// return `Error(Nil)` instead of stale data.
-////
-//// ## Example
-////
-//// ```gleam
-//// let replication = pubsub.config_with_scope("my_app_presence")
-//// let config =
-////   presence.default_config("node1")
-////   |> presence.with_pubsub(replication)
-////   |> presence.with_broadcast_interval(1500)
-//// let #(presence_handle, presence_specification) = presence.supervised(config)
-//// let assert Ok(_root) =
-////   static_supervisor.new(static_supervisor.OneForOne)
-////   |> static_supervisor.add(presence_specification)
-////   |> static_supervisor.start()
-//// let reference =
-////   presence.track(
-////     presence_handle,
-////     "room:lobby",
-////     "user:1",
-////     "socket-1",
-////     metadata,
-////   )
-//// let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
-//// ```
 
 import beryl/endpoint
 import beryl/internal
@@ -82,10 +25,8 @@ import gleam/string
 import lattice_presence/presence_state as state
 import rasa/monotonic
 
-/// Well-known PubSub topic for presence state replication
 const sync_topic = "beryl:presence:sync"
 
-/// PubSub event name for presence sync messages
 const sync_event = "presence_sync"
 
 const replica_retention_ms = 60_000
@@ -96,41 +37,6 @@ fn monotonic_time_ms() -> Int {
   monotonic.time(monotonic.Millisecond)
 }
 
-/// A running Presence instance.
-///
-/// This handle is opaque. Callers cannot forge actor subjects or depend on
-/// the runtime representation. It contains the actor's stable registered
-/// subject and the name of its actor-owned ETS read model.
-///
-/// ## Mutation errors
-///
-/// Synchronous mutations return `overload.CallError` values:
-///
-/// - `AdmissionRejected(reason)` when queue lookup or admission fails. The
-///   reason is `Unavailable`, `Closed`, `Overloaded(boundary)`, or
-///   `ItemTooLarge(boundary)`.
-/// - `RequestTimedOut` when the actor does not reply within the configured
-///   timeout. Pending work is cancelled, but a running mutation may complete.
-/// - `OwnerUnavailable` when the queue owner exits while the caller waits.
-/// - `RequestInvalidTimeout(value)` when the configured timeout is outside
-///   1..4_294_967_295 ms. No request is constructed or admitted.
-///
-/// An actor that is already unavailable can cause
-/// `AdmissionRejected(Unavailable)` during queue lookup.
-/// `track` wraps call errors in `TrackRequestFailed`, and `update` wraps them
-/// in `RequestFailed`. `untrack` and `untrack_all` return call errors directly.
-/// `track` and `update` also return their documented mutation-specific errors.
-///
-/// ## Node affinity
-///
-/// The stable registered subject and ETS read model are resolved on the
-/// caller's node, after checking the handle's origin. Keep a `Presence` handle
-/// on the node where its child specification runs. From another BEAM node,
-/// synchronous mutations (`track`, `update`, `untrack`, and `untrack_all`)
-/// return typed unavailable errors. Reads (`list`, `get_by_key`, and `count`)
-/// return `Error(Nil)` without reading a local namesake. Use PubSub
-/// replication (`with_pubsub`) to share presence state across nodes instead of
-/// moving the handle itself.
 pub opaque type Presence {
   Presence(
     origin: process.Pid,
@@ -143,20 +49,11 @@ pub opaque type Presence {
 type State =
   state.State
 
-/// The audience for a presence diff.
 pub type DiffScope {
-  /// Application mutations and explicitly constructed diffs may be broadcast
-  /// to the cluster.
   Cluster
-  /// Replication, failure detection, and recovery describe this node's view.
-  /// Deliver these diffs only to socket subscribers on the observing node.
   LocalNode
 }
 
-/// An opaque diff representing presence joins and leaves grouped by topic.
-///
-/// beryl passes this value to `Config.on_diff`.
-/// `beryl.broadcast_presence_diff` preserves its delivery scope automatically.
 pub opaque type Diff {
   Diff(
     joins: Dict(String, List(PresenceEntry)),
@@ -165,32 +62,20 @@ pub opaque type Diff {
   )
 }
 
-/// A presence entry returned from queries and diff accessors.
-///
-/// This type is transparent. Callers can inspect query results and construct
-/// entries for `diff`.
 pub type PresenceEntry {
   PresenceEntry(session_id: String, key: String, metadata: json.Json)
 }
 
-/// One topic's presence stream, delivered by `channel.on_presence`.
-///
-/// A subscription starts with one snapshot, including an empty list for an
-/// empty topic. Later changes include this connection's own changes and
-/// changes merged from other nodes. Apply leaves before joins; a metadata
-/// update contains both the old entry's leave and the new entry's join.
 pub type Event {
   Snapshot(entries: List(PresenceEntry))
   Changed(joins: List(PresenceEntry), leaves: List(PresenceEntry))
 }
 
-/// A credit-controlled delivery to one channel worker.
 @internal
 pub type Delivery {
   Delivery(sequence: Int, event: Event)
 }
 
-/// Why an observation stream cannot continue.
 @internal
 pub type ObservationError {
   SourceUnavailable
@@ -207,7 +92,6 @@ pub fn describe_observation_error(error: ObservationError) -> String {
   }
 }
 
-/// A failure addressed to the socket actor, not the potentially blocked worker.
 @internal
 pub type ObservationFailure {
   ObservationFailure(
@@ -218,7 +102,6 @@ pub type ObservationFailure {
   )
 }
 
-/// A subscription bound to one presence actor incarnation.
 @internal
 pub opaque type Subscription {
   Subscription(
@@ -242,8 +125,6 @@ type Observer {
   )
 }
 
-/// Register and capture a snapshot in one actor turn. Only the caller monitors
-/// the source; the presence actor separately monitors the receiving worker.
 @internal
 pub fn subscribe(
   presence: Presence,
@@ -280,25 +161,17 @@ pub fn subscription_monitor(subscription: Subscription) -> process.Monitor {
   subscription.monitor
 }
 
-/// Return credit only for the exact delivery whose effects have completed.
 @internal
 pub fn acknowledge(subscription: Subscription, sequence: Int) -> Nil {
   process.send(subscription.subject, ObserverCredit(subscription.id, sequence))
 }
 
-/// Stop observing. Call from the socket actor that created the source monitor.
 @internal
 pub fn unsubscribe(subscription: Subscription) -> Nil {
   process.demonitor_process(subscription.monitor)
   process.send(subscription.subject, Unobserve(subscription.id))
 }
 
-/// Build a presence diff from topic-grouped joins and leaves.
-///
-/// Most applications receive diffs from `Config.on_diff`. Use this function
-/// to construct an application diff with `Cluster` scope for
-/// `beryl.broadcast_presence_diff`. Do not rebuild a replica-view diff with
-/// this function: that would discard its `LocalNode` scope.
 pub fn diff(
   joins joins: List(#(String, List(PresenceEntry))),
   leaves leaves: List(#(String, List(PresenceEntry))),
@@ -310,32 +183,20 @@ pub fn diff(
   )
 }
 
-/// Return where this diff may be delivered.
-///
-/// Local application mutations produce `Cluster` diffs. Remote snapshots and
-/// replica availability changes produce `LocalNode` diffs, even when one
-/// update contains both causal changes and liveness changes. They repair the
-/// observing node's view and must not be rebroadcast to other nodes.
-///
-/// Prefer `beryl.broadcast_presence_diff`, which handles this distinction.
-/// Custom publishers must preserve it; the Phoenix JSON payload has no scope.
 pub fn diff_scope(diff: Diff) -> DiffScope {
   diff.scope
 }
 
-/// List topics touched by this diff.
 pub fn diff_topics(diff: Diff) -> List(String) {
   list.append(dict.keys(diff.joins), dict.keys(diff.leaves))
   |> list.unique
 }
 
-/// Return presence joins for a topic in this diff.
 pub fn diff_joins(diff: Diff, topic: String) -> List(PresenceEntry) {
   dict.get(diff.joins, topic)
   |> result.unwrap([])
 }
 
-/// Return presence leaves for a topic in this diff.
 pub fn diff_leaves(diff: Diff, topic: String) -> List(PresenceEntry) {
   dict.get(diff.leaves, topic)
   |> result.unwrap([])
@@ -425,8 +286,6 @@ fn added_entries(
   })
 }
 
-/// The CRDT's merge diff includes hidden entries. Compare final visible
-/// multisets instead, preserving duplicate non-object metas without phx_ref.
 fn visible_diff(before: Projection, after: Projection) -> Diff {
   Diff(
     joins: added_entries(after, before),
@@ -435,11 +294,6 @@ fn visible_diff(before: Projection, after: Projection) -> Diff {
   )
 }
 
-/// The snapshot request carried over PubSub between presence replicas.
-///
-/// Version 2 replaces unsolicited state gossip with request/reply snapshots.
-/// The version stays in the first tuple field so version 1 peers can reject
-/// it before reading the changed fields. The outer PubSub tuple is unchanged.
 @internal
 pub type SyncPayload {
   SyncPayload(
@@ -450,36 +304,17 @@ pub type SyncPayload {
   )
 }
 
-/// A snapshot answering one outstanding request to a specific group member.
 @internal
 pub type SyncReply {
   SyncReply(request: Reference, owner: process.Pid, state: state.State)
 }
 
-/// Configuration for starting presence.
-///
-/// Build configurations with `default_config` and the `with_*` functions.
-/// beryl can then add options without exposing record fields as public API.
 pub opaque type Config {
   Config(
-    /// PubSub scope configuration for cross-node replication
     pubsub: Option(pubsub.PubsubConfig),
-    /// This node's replica base name. Must identify at most one live node
-    /// in the cluster. Each actor start derives a unique incarnation name
-    /// from it, so restarting a node never reuses the previous
-    /// incarnation's CRDT clocks; state from older incarnations of the
-    /// same base is pruned automatically. Two *live* nodes sharing
-    /// a base violate the ownership contract; concurrent reuse is unsupported.
     replica: String,
-    /// How often to request snapshots for replication (ms). Non-positive
-    /// values disable periodic requests, but not the initial exchange or replies.
     broadcast_interval_ms: Int,
-    /// Timeout for synchronous presence mutations (ms).
     call_timeout_ms: Int,
-    /// Optional callback invoked immediately when a merge produces a non-empty diff.
-    /// This ensures no diffs are lost when multiple merges occur in rapid succession.
-    /// Runs synchronously on the actor. Publication ordering depends on
-    /// whether the change is local or remote -- see `with_on_diff`.
     on_diff: Option(fn(Diff) -> Nil),
     queue_limits: overload.Limits,
     telemetry: Bool,
@@ -487,29 +322,19 @@ pub opaque type Config {
   )
 }
 
-/// Errors from tracking a presence.
 pub type PresenceTrackError {
-  /// The timeout was invalid, admission failed, the actor exited, or the request timed out.
   TrackRequestFailed(overload.CallError)
-  /// The CRDT did not expose its local clock after joining. Nothing changed.
   TrackInvalidCrdtState
-  /// Metadata is invalid JSON or an object field exceeds 64 nested containers. Nothing changed.
   TrackInvalidMetadata
 }
 
-/// Errors from an update to a tracked presence.
 pub type PresenceUpdateError {
-  /// The reference is unknown, already removed, or was not returned by `track`.
   UnknownReference(reference: String)
-  /// The timeout was invalid, queue lookup or admission failed, the actor exited, or the request timed out.
   RequestFailed(overload.CallError)
-  /// The CRDT did not expose its local clock after joining. The old reference remains valid.
   UpdateInvalidCrdtState
-  /// Metadata is invalid JSON or an object field exceeds 64 nested containers. The old reference remains valid.
   UpdateInvalidMetadata
 }
 
-/// Messages that the presence actor handles.
 pub opaque type Message {
   WorkAvailable
   WorkRecoveryTick
@@ -538,14 +363,6 @@ pub opaque type Message {
   )
   Untrack(reference: String, reply: fn(Nil) -> Nil)
   UntrackAll(session_id: String, reply: fn(Nil) -> Nil)
-  /// Asynchronous track used by the runtime's effect interpreter. The new
-  /// entry supersedes every runtime-owned reference this actor still holds for the
-  /// same logical `(session_id, topic, key)` — `replace`, when the caller knows the
-  /// previous reference, plus any runtime reference the caller has lost track of (an
-  /// earlier operation it timed out on, say). Public synchronous references remain
-  /// independently owned. The owner is monitored so all runtime references for its
-  /// session are removed when it exits. All of that happens in actor order, so
-  /// cleanup cannot race ahead of an in-flight mutation.
   TrackAsync(
     topic: String,
     key: String,
@@ -557,49 +374,29 @@ pub opaque type Message {
     operation_id: Int,
     reply: Subject(MutationAck),
   )
-  /// Asynchronous batch untrack by reference, used by the runtime for both the
-  /// `PresenceUntrack` effect and topic-close cleanup. Every reference is removed
-  /// in one turn, producing one `on_diff` and one read-model publication
-  /// per touched topic.
   UntrackAsync(
     references: List(String),
     tag: String,
     operation_id: Int,
     reply: Subject(MutationAck),
   )
-  /// Fire-and-forget runtime-owned socket sweep, used while the runtime is
-  /// shutting down and unable to wait for an acknowledgement. Public references
-  /// and references from replacement socket owners remain independently owned.
   UntrackRuntimeOwner(owner: process.Pid)
   BroadcastTick
-  /// Incoming PubSub snapshot request from a remote replica.
   RemoteSync(pubsub_message: pubsub.Message(SyncPayload))
   RemoteSnapshot(reply: SyncReply)
   RemoteReplicaDown(down: process.Down)
   RetirementTick
 }
 
-/// Acknowledgement of an asynchronous presence mutation.
-///
-/// `tag` and `operation_id` are echoed back verbatim from the request so the
-/// caller can route the acknowledgement to the right waiter and discard
-/// acknowledgements for operations it has already given up on.
 @internal
 pub type MutationAck {
   MutationAck(tag: String, operation_id: Int, outcome: MutationOutcome)
 }
 
-/// What an acknowledged mutation produced.
 @internal
 pub type MutationOutcome {
-  /// A track completed: the generated reference and the metadata as actually stored
-  /// (the caller's metadata with `phx_ref` merged in), so the caller's own
-  /// bookkeeping, diffs, and later leaves all use identical metadata.
   Tracked(reference: String, metadata: json.Json)
-  /// An untrack batch completed.
   Untracked
-  /// The track was rejected. No entry or replacement was committed.
-  /// A retained replacement reference lets the caller clean up a late rejection.
   TrackFailed(replaced: Option(String))
 }
 
@@ -630,30 +427,17 @@ type RuntimeOwnerWatch {
 // list copy) on every call the way `list(presence, topic) |> list.length`
 // would.
 
-/// The outcome of looking up a topic's materialized entries. Constructed
-/// directly by `beryl_presence_read_ffi` (its runtime representation must
-/// match this type's constructors exactly: `Found(x)` as `{found, x}`,
-/// `NotFound` as `not_found`, `TableGone` as `table_gone`).
 type TopicLookup {
   Found(List(PresenceEntry))
   NotFound
   TableGone
 }
 
-/// The outcome of looking up a topic's materialized count. Constructed
-/// directly by `beryl_presence_read_ffi` (its runtime representation must
-/// match this type's constructors exactly: `CountFound(n)` as
-/// `{count_found, n}`, `CountTableGone` as `count_table_gone`). A missing
-/// topic reads as `CountFound(0)`, not an error -- the count field defaults
-/// to `0` in the FFI, since "never tracked" and "empty" mean the same thing
-/// to a caller of `count`.
 type CountLookup {
   CountFound(Int)
   CountTableGone
 }
 
-/// The actor-owned ETS read-model table reference. Opaque phantom type:
-/// values are only created and consumed by `beryl_presence_read_ffi`.
 type ReadTable
 
 type ReadTableWriteError {
@@ -683,10 +467,6 @@ fn ffi_get_topic(name: process.Name(Message), topic: String) -> TopicLookup
 @external(erlang, "beryl_presence_read_ffi", "get_count")
 fn ffi_get_count(name: process.Name(Message), topic: String) -> CountLookup
 
-/// Materialize a topic's current entries (and their count) from its projection into
-/// the read model, or remove its snapshot entirely once it has no entries
-/// left, so a missing topic is only ever "no snapshot recorded", never a
-/// stale empty leftover.
 fn publish_topic(
   table: ReadTable,
   projection: Projection,
@@ -699,9 +479,6 @@ fn publish_topic(
   }
 }
 
-/// Republish every topic named in `topics` from the projection. Used after
-/// operations (remote merges, replica pruning) that can touch several
-/// topics at once.
 fn publish_topics(
   table: ReadTable,
   projection: Projection,
@@ -726,12 +503,6 @@ fn publication_result(
   }
 }
 
-/// Read a topic's materialized entries directly from the read model.
-///
-/// Returns `Error(Nil)` if the read model table is unavailable -- either
-/// because the presence actor that owns it is no longer running, or because
-/// this handle is being used from a process on a different BEAM node than
-/// the one the child was started on (see the node affinity note on `Presence`).
 fn read_entries(
   presence: Presence,
   topic: String,
@@ -747,7 +518,6 @@ fn read_entries(
   }
 }
 
-/// A tracked presence's location within the CRDT, keyed by tracking reference.
 type RefOwner {
   PublicOwner
   RuntimeOwner(process.Pid)
@@ -787,50 +557,32 @@ type SyncState {
     reply: Subject(SyncReply),
     requests: Dict(process.Pid, PendingSync),
     round: Int,
-    /// One confirmed incarnation per configured replica base.
     owners: Dict(String, ReplicaOwner),
   )
 }
 
-/// Internal actor state
 type ActorState {
   ActorState(
     crdt: State,
     config: Config,
     pubsub: Option(Pubsub(SyncPayload)),
-    /// The actor's PID subject, used by queue wakeups and owner monitors.
     self_subject: Option(Subject(Message)),
     sync: Option(SyncState),
-    /// Maps each server-generated tracking reference to the presence it created, so
-    /// `untrack` can locate the correct CRDT entry to leave. Populated on
-    /// `Track` and pruned on `Untrack`/`UntrackAll`.
     references: Dict(String, TrackedPresence),
-    /// Secondary memberships are removed even when the CRDT tag is absent.
     owner_refs: Dict(process.Pid, Set(String)),
     session_refs: Dict(String, Set(String)),
-    /// Logical runtime identity excludes the PID; public references are not indexed.
     runtime_key_refs: Dict(#(String, String, String), Set(String)),
-    /// Socket actors with a reserved cleanup obligation and a live monitor.
     runtime_owners: Set(process.Pid),
-    /// The ETS table backing the read model that `list`, `get_by_key`, and
-    /// `count` read directly. Owned by this actor process; see `publish_topic`.
     read_table: ReadTable,
     inbox: work_queue.Queue(Message),
     observers: Dict(Reference, Observer),
     observer_topics: Dict(String, Set(Reference)),
     observer_monitors: Dict(process.Monitor, Reference),
     timer_subject: Subject(Message),
-    /// Visible multisets, indexed by topic. Local mutations touch only their topics.
     projection: Projection,
   )
 }
 
-/// Default configuration (no PubSub).
-///
-/// The repair interval defaults to 1500 ms. Adding `with_pubsub` enables an
-/// initial snapshot request and periodic repair, even without local changes.
-/// Without PubSub, the interval is unused. A non-positive interval disables
-/// periodic requests, but the initial exchange and replies remain enabled.
 pub fn default_config(replica: String) -> Config {
   Config(
     pubsub: None,
@@ -844,7 +596,6 @@ pub fn default_config(replica: String) -> Config {
   )
 }
 
-/// Replace the local-clock lookup for deterministic dependency-failure tests.
 @internal
 pub fn with_local_clock_lookup(
   config: Config,
@@ -853,64 +604,18 @@ pub fn with_local_clock_lookup(
   Config(..config, local_clock: lookup)
 }
 
-/// Enable PubSub replication for presence.
-///
-/// Use a fixed scope reserved for presence sync payloads on every node.
-/// Do not reuse the scope used by `beryl.with_pubsub`, which carries JSON
-/// broadcasts. Different topics do not isolate incompatible payload types.
-/// The PubSub same-scope caller obligation also applies to presence; its
-/// envelope version is not runtime validation of arbitrary BEAM terms.
-///
-/// Pass a `pubsub.PubsubConfig`, not a running PubSub handle. Presence starts
-/// or attaches to this scope in each actor initializer and rejoins after a
-/// supervised restart, including after registry replacement. The original
-/// `Presence` handle works again; local entries and references reset on restart.
-/// Application-held stale PubSub handles remain invalid. No application type
-/// annotation for the internal replication payload is needed.
-///
-/// Remote visibility follows monitored actor ownership and the local `pg`
-/// membership view. Actor exit, node disconnection, or membership loss hides
-/// that replica and emits leaves. Its causal state remains available for repair.
-/// A fresh snapshot from the same actor restores its current entries; a
-/// replacement actor starts a new incarnation. A partition can therefore hide
-/// sessions that remain connected to their local node.
-/// During local PubSub scope recovery, presence hides remote replicas, retains
-/// their causal history, and retries membership checks on its scheduled ticks.
-///
-/// Each snapshot contains only its sender's authoritative state. A receiver's
-/// request order, not a random suffix or message arrival order, determines
-/// whether a new incarnation can replace its known owner. Concurrent live
-/// actors sharing a replica base in one scope are unsupported.
-///
-/// A confirmed replacement retires its predecessor. Otherwise, unavailable
-/// state remains for 60 seconds, checked every second while the actor runs.
-/// Compaction invalidates outstanding requests. A returning actor must answer
-/// a new request with its current full local snapshot, so delayed replies and
-/// lagging peers cannot reintroduce compacted history. The retention check also
-/// runs when periodic snapshot requests are disabled. Actor work can delay it.
 pub fn with_pubsub(config: Config, pubsub: pubsub.PubsubConfig) -> Config {
   Config(..config, pubsub: Some(pubsub))
 }
 
-/// Bound queued and executing local mutations. Replication is not admitted here.
 pub fn with_queue_limits(config: Config, limits: overload.Limits) -> Config {
   Config(..config, queue_limits: limits)
 }
 
-/// Emit local mutation queue occupancy and overload events.
 pub fn with_telemetry(config: Config) -> Config {
   Config(..config, telemetry: True)
 }
 
-/// Set how often presence requests full snapshots from its PubSub peers.
-///
-/// Requests run at startup and every `interval_milliseconds` thereafter,
-/// including when no application state changes. Lost requests or replies are
-/// retried on later ticks. The default is 1500 ms; this is a repair cadence, not a convergence
-/// deadline. Delivery, membership propagation, and actor work can delay repair.
-///
-/// A non-positive value disables periodic requests, not the initial request or
-/// replies to peers. Without periodic requests, quiet recovery is not guaranteed.
 pub fn with_broadcast_interval(
   config: Config,
   interval_milliseconds: Int,
@@ -918,71 +623,10 @@ pub fn with_broadcast_interval(
   Config(..config, broadcast_interval_ms: interval_milliseconds)
 }
 
-/// Set the timeout for synchronous presence mutations, in milliseconds.
-///
-/// This timeout applies to `track`, `update`, `untrack`, and `untrack_all`. These
-/// functions return `RequestTimedOut` if the actor does not reply in time.
-/// `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
-/// Pending work is cancelled, but running mutations may still complete.
-/// The default is 5000 ms.
-///
-/// The supported range is 1..4_294_967_295 ms. Other values are retained in
-/// the configuration. Mutations return `RequestInvalidTimeout(value)` before
-/// queue lookup, request construction, or admission. `track` wraps this error
-/// in `TrackRequestFailed`, and `update` in `RequestFailed`.
 pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   Config(..config, call_timeout_ms: timeout_milliseconds)
 }
 
-/// Set the callback for diffs from local changes, remote merges, or replica
-/// availability changes.
-///
-/// Pass the original diff to `beryl.broadcast_presence_diff` to preserve its
-/// delivery scope. Application mutations publish cluster-wide at their source.
-/// Replication and availability callbacks repair local clients only. A custom
-/// publisher must inspect `diff_scope` rather than broadcast encoded JSON
-/// unconditionally. A local worker may handle the callback; do not move a
-/// `LocalNode` diff to another node for publication.
-///
-/// The callback runs synchronously on the presence actor, for both local
-/// mutations (`track`/`update`/`untrack`/`untrack_all`, and the asynchronous
-/// mutations the runtime issues for presence effects),
-/// before the affected topics' read-model snapshots are published and
-/// before the triggering call replies or the mutation is acknowledged.
-/// Remote merges and replica availability changes publish the affected
-/// snapshots before invoking the callback. If publication fails, the actor
-/// stops without invoking the callback or notifying observers.
-///
-/// If the callback reads presence state through the same
-/// `Presence` handle (`list`, `get_by_key`, `count`) for a topic this diff
-/// changes, it observes the *previous* snapshot for a local mutation, and the
-/// new snapshot for a remote merge or availability change. Read the entries
-/// and counts you need
-/// directly from the `Diff` argument (via
-/// `diff_joins`/`diff_leaves`) instead of re-reading through `presence`
-/// inside the callback.
-///
-/// Keep the callback fast and non-blocking. It runs on the actor process.
-/// A slow or blocking callback delays a local mutation's read-model publish,
-/// the reply to (or acknowledgement of) the mutating operation, and every
-/// other message behind it in the actor's mailbox. Concurrent
-/// `list`/`get_by_key`/`count` calls from other processes do not use the
-/// mailbox and are not delayed. A socket with an active presence effect waits
-/// for the callback. Callers of synchronous mutations also wait for their
-/// replies. Enqueue a small message to an application-owned worker with a queue limit and
-/// return. Do not make network calls or synchronously mutate the same presence
-/// actor from this callback.
-///
-/// beryl catches and logs callback exceptions, exits, and throws. A callback
-/// failure does not veto an otherwise successful local mutation or remote
-/// merge: beryl still publishes the snapshot and replies or acknowledges.
-/// beryl does not retry the callback, and it cannot roll back callback effects
-/// that completed before the failure. Treat delivery as a notification, not
-/// exactly-once application processing.
-///
-/// Presence queue snapshots and occupancy telemetry retain an admitted local
-/// mutation while its callback runs. They do not impose a callback deadline,
-/// apply to remote sync, or bound an application worker's mailbox.
 pub fn with_on_diff(config: Config, callback: fn(Diff) -> Nil) -> Config {
   Config(..config, on_diff: Some(callback))
 }
@@ -992,11 +636,6 @@ pub fn subject(presence: Presence) -> Subject(Message) {
   presence.subject
 }
 
-/// Build the supervised presence actor.
-///
-/// Add the returned child specification to your application's supervisor.
-/// The returned handle is name-backed and works again after a supervised
-/// restart. A restart resets the in-memory presence entries and tracking references.
 pub fn supervised(
   config: Config,
 ) -> #(Presence, supervision.ChildSpecification(Subject(Message))) {
@@ -1014,7 +653,6 @@ pub fn start(config: Config) -> Result(Presence, actor.StartError) {
   |> result.map(fn(_started) { from_name(name, config.call_timeout_ms) })
 }
 
-/// Read mutation and reserved-cleanup accounting without waiting for the actor.
 pub fn queue_snapshot(
   presence: Presence,
 ) -> Result(overload.Occupancy, overload.AdmissionError) {
@@ -1155,8 +793,6 @@ fn build_presence(
   |> actor.on_message(handle_message)
 }
 
-/// Keep one outstanding request per member. Retry its reference until a reply arrives
-/// so a slow peer need not finish within a single repair interval.
 fn request_snapshots(
   actor_state: ActorState,
   pubsub_instance: Pubsub(SyncPayload),
@@ -1440,17 +1076,12 @@ fn request_snapshot(
   )
 }
 
-/// Schedule the next broadcast tick if the interval is positive
 fn schedule_broadcast_tick(subject: Subject(Message), interval_ms: Int) -> Nil {
   use <- bool.guard(when: interval_ms <= 0, return: Nil)
   let _timer = process.send_after(subject, interval_ms, BroadcastTick)
   Nil
 }
 
-/// Generate a unique, opaque tracking reference for a presence.
-///
-/// Uses 16 bytes of cryptographically strong randomness (base16-encoded), which
-/// makes collisions between references negligibly unlikely and keeps them unguessable.
 fn generate_ref() -> String {
   crypto.strong_random_bytes(16)
   |> bit_array.base16_encode()
@@ -1461,29 +1092,12 @@ fn compact_replica(crdt: State, replica: String) -> State {
   state.remove_down_replica(crdt, replica)
 }
 
-/// Reduce a state to the data its own replica owns.
-///
-/// beryl replicates one full state per owner. The dependency's lifecycle API
-/// keeps a high-water clock for every replica it removes, which is correct for
-/// local state but wrong to relay: a receiver that adopted a peer's clocks for
-/// a third replica would treat that replica's later entries as already seen.
 @external(erlang, "beryl_presence_state_ffi", "owner_snapshot")
 fn owner_snapshot(crdt: State) -> State
 
-/// Restore only an accepted full owner's values after merging its history.
-///
-/// Upstream merge suppresses tags covered by retirement watermarks. Keep those
-/// watermarks and all local liveness, but let a fresh authoritative reply
-/// restore unchanged entries. Never call this for stale replies or relayed data.
 @external(erlang, "beryl_presence_state_ffi", "restore_owner_values")
 fn restore_owner_values(crdt: State, snapshot: State) -> State
 
-/// Merge the server-generated tracking reference into the tracked metadata as
-/// `phx_ref`, matching Phoenix behaviour. Phoenix client `Presence` helpers
-/// identify individual metas by `phx_ref` when applying diffs; without it a
-/// single leave would remove every metadata stored under the same key. Any
-/// client-supplied `phx_ref` is replaced. Non-object metas are stored
-/// unchanged (Phoenix requires object metas for its Presence helpers).
 fn meta_with_phx_ref(
   metadata: json.Json,
   reference: String,
@@ -1508,26 +1122,6 @@ fn normalize_metadata(
   reference: String,
 ) -> Result(Option(json.Json), Nil)
 
-/// Track a presence in a topic.
-///
-/// `session_id` identifies the session, such as a socket, that owns this
-/// presence. `untrack_all` matches this value when the session disconnects.
-///
-/// Returns a server-generated tracking reference. It is an opaque, unique handle for
-/// this presence. Pass it to `untrack` to remove this entry. The reference is not
-/// the session ID. The presence actor creates it, and it is meaningful only
-/// to that actor. The reference is also merged into object metas as `phx_ref` for
-/// Phoenix client compatibility.
-///
-/// Returns `TrackRequestFailed` with `RequestInvalidTimeout`, `AdmissionRejected`,
-/// `OwnerUnavailable`, or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
-/// The timeout is 5 seconds by default. A timeout cancels pending work, but a
-/// running mutation may still complete.
-///
-/// `TrackInvalidCrdtState` means the CRDT local-clock lookup failed; no entry,
-/// diff, or read-model change was made.
-/// `TrackInvalidMetadata` means an object field exceeds 64 nested containers.
-/// The mutation is rejected before publishing any entry or diff.
 pub fn track(
   presence: Presence,
   topic: String,
@@ -1540,23 +1134,6 @@ pub fn track(
   |> result.flatten
 }
 
-/// Replace the metadata of a presence created by `track`.
-///
-/// One diff contains the old reference's leave and the new reference's join. Subscribers
-/// do not observe an intermediate state without the presence key. Other
-/// tracked references for the same key do not change.
-///
-/// Returns the replacement reference, which must be used for subsequent `update`
-/// or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
-/// unknown, already removed, or belongs to the internal runtime.
-///
-/// `RequestFailed` wraps `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or
-/// `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
-/// A timeout cancels pending work, but a running mutation may still complete.
-/// `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
-/// entry and reference remain unchanged, and no diff is emitted.
-/// `UpdateInvalidMetadata` means an object field exceeds 64 nested containers.
-/// The old entry and reference remain unchanged, and no diff is emitted.
 pub fn update(
   presence: Presence,
   reference: String,
@@ -1567,15 +1144,6 @@ pub fn update(
   |> result.flatten
 }
 
-/// Untrack a specific presence using the reference returned by `track`.
-///
-/// Only entries created by public `track` or `update` can be removed here.
-/// An unknown, already-removed, or runtime-owned reference is a no-op that returns
-/// `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
-///
-/// Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
-/// directly. See **Mutation errors** on `Presence` for details.
-/// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack(
   presence: Presence,
   reference: String,
@@ -1583,15 +1151,6 @@ pub fn untrack(
   call(presence, fn(reply) { Untrack(reference, reply) })
 }
 
-/// Untrack all presences locally tracked for a session, such as when a socket
-/// disconnects.
-///
-/// Replicated entries owned by another presence actor are not removed, even
-/// when they use the same session ID.
-///
-/// Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
-/// directly. See **Mutation errors** on `Presence` for details.
-/// A timeout cancels pending work, but a running mutation may still complete.
 pub fn untrack_all(
   presence: Presence,
   session_id: String,
@@ -1609,13 +1168,6 @@ pub fn untrack_all(
 // logic used by the synchronous `track`/`untrack` above, so both entry
 // points produce identical CRDT state, diffs, and read-model publications.
 
-/// Track a presence asynchronously. The new entry supersedes, atomically in
-/// the same actor turn, both `replace` (a runtime reference from a previous track
-/// of this key, when the caller still knows it) and any other runtime-owned
-/// reference for the same `(session_id, topic, key)`. Public synchronous references for
-/// that tuple remain independent. The owner is monitored and all its runtime
-/// references are removed after it exits. The acknowledgement carries the generated
-/// reference and the stored metadata.
 @internal
 pub fn track_async(
   presence presence: Presence,
@@ -1649,9 +1201,6 @@ pub fn track_async(
   |> result.map(fn(_) { Nil })
 }
 
-/// Untrack a batch of references asynchronously. Unknown or already-removed references
-/// are skipped; the whole batch is one actor turn, one `on_diff`, and one
-/// read-model publication per touched topic.
 @internal
 pub fn untrack_async(
   presence presence: Presence,
@@ -1672,9 +1221,6 @@ pub fn untrack_async(
   )
 }
 
-/// Sweep every presence a socket owner still holds, without
-/// acknowledgement. Used while the runtime is shutting down, when it can no
-/// longer wait. Public references and replacement socket owners are untouched.
 @internal
 pub fn untrack_runtime_owner_async(
   presence: Presence,
@@ -1697,11 +1243,6 @@ pub fn untrack_runtime_owner_async(
   }
 }
 
-/// Whether the presence actor is still running.
-///
-/// The asynchronous protocol above cannot detect a dead actor (a send to a
-/// dead process is silently dropped), so callers probe first rather than
-/// waiting out an acknowledgement that can never arrive.
 @internal
 pub fn is_running(presence: Presence) -> Bool {
   use <- bool.guard(
@@ -1714,17 +1255,6 @@ pub fn is_running(presence: Presence) -> Bool {
   }
 }
 
-/// List all presences for a topic.
-///
-/// This function reads the actor-owned read model directly. The read model is
-/// an ETS snapshot created after each mutation, merge, or prune. This function
-/// does not wait on the actor mailbox. See the module's **Read consistency**
-/// section for ordering guarantees.
-///
-/// Returns `Error(Nil)` when the presence read model is unavailable. This can
-/// occur when the presence actor is not running or when this handle is used
-/// from a process on another BEAM node than the one it was started on (see
-/// the node affinity note on `Presence`).
 pub fn list(
   presence: Presence,
   topic: String,
@@ -1732,17 +1262,6 @@ pub fn list(
   read_entries(presence, topic)
 }
 
-/// Get presences for a specific key within a topic.
-///
-/// This function reads the actor-owned read model directly. The read model is
-/// an ETS snapshot created after each mutation, merge, or prune. This function
-/// does not wait on the actor mailbox. See the module's **Read consistency**
-/// section for ordering guarantees.
-///
-/// Returns `Error(Nil)` when the presence read model is unavailable. This can
-/// occur when the presence actor is not running or when this handle is used
-/// from a process on another BEAM node than the one it was started on (see
-/// the node affinity note on `Presence`).
 pub fn get_by_key(
   presence: Presence,
   topic: String,
@@ -1756,22 +1275,6 @@ pub fn get_by_key(
   })
 }
 
-/// Count presences in a topic.
-///
-/// This is equivalent to `list(presence, topic) |> list.length`, but O(1). It
-/// reads the materialized count directly from the read model via
-/// `ets:lookup_element/4` instead of building (and copying) the entry list
-/// just to measure it.
-///
-/// This function reads the actor-owned read model directly. The read model is
-/// an ETS snapshot created after each mutation, merge, or prune. This function
-/// does not wait on the actor mailbox. See the module's **Read consistency**
-/// section for ordering guarantees.
-///
-/// Returns `Error(Nil)` when the presence read model is unavailable. This can
-/// occur when the presence actor is not running or when this handle is used
-/// from a process on another BEAM node than the one it was started on (see
-/// the node affinity note on `Presence`).
 pub fn count(presence: Presence, topic: String) -> Result(Int, Nil) {
   use <- bool.guard(
     when: !pubsub_native.is_local_pid(presence.origin),
@@ -2212,14 +1715,10 @@ fn log_tracked(
 // Ref selection visits only the indexed owner, session, or logical key's
 // members. Read-model publication visits only the affected topic projection.
 
-/// The result of removing a batch of references from the CRDT.
 type RemovedRefs {
   RemovedRefs(
     actor_state: ActorState,
-    /// Entries actually removed, grouped by topic — the leave side of the
-    /// diff, captured before each removal so metas are the stored ones.
     leaves: Dict(String, List(PresenceEntry)),
-    /// Topics touched by the removals (with duplicates).
     topics: List(String),
   )
 }
@@ -2365,31 +1864,12 @@ fn delete_ref(
   }
 }
 
-/// Which references a track supersedes in its own turn.
 type Supersede {
-  /// The public synchronous `track`: supersede nothing. Callers of the
-  /// public API own their references and remove them explicitly with `untrack`,
-  /// and several references for one key (each with its own `phx_ref` metadata) is a
-  /// meaningful, supported case there.
   SupersedeNothing
-  /// The public synchronous `update`: supersede exactly the reference supplied by
-  /// its owner, leaving every other public reference for the same key unchanged.
   SupersedePublicRef(String)
-  /// The runtime's asynchronous track: supersede `explicit` (the previous
-  /// runtime reference, when the caller still knows it) and every other
-  /// runtime-owned reference this actor holds for the same `(session_id, topic, key)`.
-  ///
-  /// The sweep is what keeps runtime-owned presence single-valued when the
-  /// caller has lost a reference — an operation it timed out on and gave up,
-  /// whose acknowledgement is still in flight. Public references are deliberately
-  /// excluded: exact tag removal keeps their independently owned entries
-  /// safe from runtime replacement and compensation.
   SupersedeSameKey(explicit: Option(String), owner: process.Pid)
 }
 
-/// The references a track must remove before joining: none for the public API,
-/// and for the runtime the explicit replacement plus every runtime-owned reference
-/// still held for the same logical `(session_id, topic, key)`, deduplicated.
 fn superseded_refs(
   actor_state: ActorState,
   topic: String,
@@ -2414,10 +1894,6 @@ fn superseded_refs(
   }
 }
 
-/// Track one key, superseding previous references for it (see `Supersede`) in the
-/// same turn. Returns the new actor state, the generated reference, and the metadata
-/// as stored (the caller's metadata with `phx_ref` merged in). Returns an error
-/// if the CRDT does not expose the local clock that `state.join` must create.
 fn do_track(
   actor_state: ActorState,
   topic: String,
@@ -2506,9 +1982,6 @@ fn do_track(
   Ok(#(notify_observers(new_state, change), reference, stored_metadata))
 }
 
-/// Remove every named reference in one turn. Unknown or already-removed references are
-/// skipped; a batch that removes no live CRDT entry invokes no callback, but
-/// still prunes any dangling references it named.
 fn do_untrack_refs(
   actor_state: ActorState,
   references: List(String),
@@ -2558,7 +2031,6 @@ fn do_untrack_runtime_owner(
   |> do_untrack_refs(actor_state, _)
 }
 
-/// Invoke the on_diff callback if configured and the diff is non-empty.
 fn maybe_invoke_on_diff(config: Config, diff: Diff) -> Nil {
   case config.on_diff {
     None -> Nil
@@ -2581,7 +2053,6 @@ fn invoke_on_diff(callback: fn(Diff) -> Nil, diff: Diff) -> Nil {
   }
 }
 
-/// Check the envelope version before accessing its version-specific fields.
 fn handle_sync_payload(
   actor_state: ActorState,
   message: pubsub.Message(SyncPayload),
@@ -2619,8 +2090,6 @@ fn handle_sync_payload(
   }
 }
 
-/// One reciprocal request keeps replicas with periodic repair disabled able to
-/// receive updates. Reciprocal requests never trigger another request back.
 fn request_snapshot_back(
   actor_state: ActorState,
   from: pubsub.PubsubFrom,
@@ -2776,10 +2245,6 @@ fn accepts_snapshot(
   }
 }
 
-/// Merge an accepted snapshot after retiring the sender's predecessors.
-///
-/// Returns an error when the sender conflicts with this replica's identity.
-/// Dropping the round keeps local state authoritative.
 type SyncProcessingError {
   SyncRejected
   SyncPublicationFailed(ReadTableWriteError)

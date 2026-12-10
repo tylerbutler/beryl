@@ -1,9 +1,3 @@
-//// Topic/event length and control-character limits for app-side dispatch.
-////
-//// These enforce the wire-level protections that run before an event is
-//// dispatched to the app's `update`: joins to control-character or
-//// over-byte-limit topics are rejected with an `invalid_topic` reply, and
-//// events whose names exceed the byte limit are dropped silently.
 
 import app_test_helper
 import beryl

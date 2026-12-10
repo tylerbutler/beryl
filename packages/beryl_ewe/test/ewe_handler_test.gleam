@@ -1,8 +1,3 @@
-//// Integration tests for the combined `ewe_transport.handler`.
-////
-//// These spin up a real Ewe listener so we can verify how the composed
-//// handler routes WebSocket upgrades versus plain HTTP requests. They reuse a
-//// server-agnostic raw-TCP WebSocket client FFI.
 
 import alpacki
 import app_test_helper
@@ -257,9 +252,6 @@ fn start_channels() -> beryl.Sockets {
   start_app_system(beryl.config(wire.phoenix_codec()))
 }
 
-/// Start a minimal app-side dispatch system for transport-edge tests. The
-/// `update` never dispatches anything — these tests exercise upgrade, origin,
-/// connection-limit, frame-size, and flood-shedding behaviour, not routing.
 fn start_app_system(config: beryl.Config) -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start(

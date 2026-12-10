@@ -1,6 +1,3 @@
-//// Presence actions lower onto core presence effects scoped to the
-//// channel's own topic, and keep the core's apply-time snapshot
-//// semantics.
 
 import beryl
 import beryl/channel
@@ -19,9 +16,6 @@ fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
   json.object(list.map(entries, fn(entry) { #(entry.key, entry.metadata) }))
 }
 
-/// A channel that tracks presence from its own `on_info` (right after the
-/// join acknowledgment) and untracks-then-snapshots on a client message —
-/// both in a single action list, and neither naming a topic.
 fn presence_handler() -> channel.Handler {
   channel.handler("room:*", fn(context) {
     let result =

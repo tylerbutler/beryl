@@ -23,8 +23,6 @@ type Message {
   Frames(reply: process.Subject(List(String)))
 }
 
-/// Run a real socket runtime and its shared WebSocket transport on this node.
-/// The adapter records encoded text frames and acknowledges outbound writes.
 pub fn start_client(scope: String) -> Client {
   let ready = process.new_subject()
   let _owner =
@@ -66,8 +64,6 @@ pub fn start_client(scope: String) -> Client {
   client
 }
 
-/// Use the documented diff callback, followed by an ordered global marker.
-/// The marker proves a remote client has passed this callback's delivery turn.
 pub fn start_presence(
   client: Client,
   scope: String,
@@ -98,7 +94,6 @@ pub fn start_presence(
   #(tracker, pid)
 }
 
-/// Read only frames the transport has completed writing.
 pub fn frames(client: Client) -> List(String) {
   process.call(client.control, 1000, Frames)
 }

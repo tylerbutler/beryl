@@ -1,7 +1,3 @@
-//// Chat-room channels.
-////
-//// `lobby` is read-only. Each `room:*` join owns private state and uses a
-//// late-bound broadcast hub for the one announcement sent to `lobby`.
 
 import beryl/channel
 import beryl/error
@@ -22,7 +18,6 @@ import gleam/string
 
 const max_room_users = 20
 
-/// Dependencies shared by chat-room channels.
 pub type Context {
   Context(
     presence: session_presence.Tracker,
@@ -31,7 +26,6 @@ pub type Context {
   )
 }
 
-/// Private state for one socket in one room.
 type State {
   State(
     topic: String,
@@ -46,7 +40,6 @@ type Note {
   PublishRoster
 }
 
-/// Build the standalone chat application's handler table.
 pub fn handlers(application_context: Context) -> List(channel.Handler) {
   [
     lobby(),
@@ -54,12 +47,10 @@ pub fn handlers(application_context: Context) -> List(channel.Handler) {
   ]
 }
 
-/// Build the read-only lobby shared by both chat examples.
 pub fn lobby() -> channel.Handler {
   channel.handler("lobby", fn(_context) { channel.accept(Nil) })
 }
 
-/// Build the room handler with the host's topic display rule and log prefix.
 pub fn room(
   application_context: Context,
   display_name: fn(String) -> String,

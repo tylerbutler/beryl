@@ -1349,9 +1349,6 @@ pub fn diff_accessors_return_empty_lists_for_unmentioned_topics_test() -> Nil {
 // silently falling back to an empty/default result, which would be
 // indistinguishable from a topic that simply has no presences.
 
-/// Run `operation` in an unlinked process and confirm it crashes (any reason other
-/// than a normal exit) rather than returning normally. Unlinked + monitored
-/// so the panic inside `operation` cannot bring down the test process itself.
 fn assert_crashes(operation: fn() -> Nil) -> Nil {
   let pid = process.spawn_unlinked(operation)
   let monitor = process.monitor(pid)

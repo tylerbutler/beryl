@@ -119,8 +119,6 @@ fn stop_test_server(server: TestServer) -> Nil {
   stop_supervisor(server.supervisor.pid)
 }
 
-/// A `test:lobby` behaviour: accept the join (reply `{welcome: true}`),
-/// reporting join/close through the `events` observer.
 fn lobby_update(
   events: process.Subject(TestEvent),
 ) -> fn(Nil, socket.Input(Nil)) -> socket.Next(Nil) {
@@ -274,7 +272,6 @@ pub fn gluegun_raw_malformed_frame_gets_error_reply_test() -> Nil {
   stop_test_server(server)
 }
 
-/// A `test:rejected` behaviour: reject every join with status `error`.
 fn rejected_update() -> fn(Nil, socket.Input(Nil)) -> socket.Next(Nil) {
   fn(model, event) {
     case event {
@@ -293,8 +290,6 @@ fn rejected_update() -> fn(Nil, socket.Input(Nil)) -> socket.Next(Nil) {
   }
 }
 
-/// A `test:echo` behaviour: accept joins and reply to any client message
-/// with `{body: <body>}` echoed from the request payload.
 fn echo_update() -> fn(Nil, socket.Input(Nil)) -> socket.Next(Nil) {
   fn(model, event) {
     case event {

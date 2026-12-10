@@ -1,8 +1,3 @@
-//// Topicless-event fallback for app-side dispatch. A codec that opts into
-//// topicless events (`codec.with_topicless_events`) resolves an empty-topic
-//// event to the socket's single joined topic; the plain Phoenix codec never
-//// guesses and drops empty-topic events, and a topicless event with no join
-//// (or more than one join) is dropped.
 
 import app_test_helper
 import beryl

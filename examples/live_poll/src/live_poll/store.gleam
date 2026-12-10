@@ -70,7 +70,6 @@ type State {
   )
 }
 
-/// Start an unnamed poll store actor (useful in tests and single-actor steps).
 pub fn start() -> Result(Store, actor.StartError) {
   build_store()
   |> actor.start
@@ -83,11 +82,6 @@ pub fn owner_pid(store: Store) -> Result(Pid, Nil) {
 }
 
 // #region supervised
-/// Build a supervised poll store handle and child specification.
-///
-/// The handle targets a registered process name, so existing callers keep
-/// reaching the replacement actor after a supervisor restart. Construct once
-/// per long-lived system because `process.new_name` allocates a permanent atom.
 pub fn supervised() -> #(
   Store,
   supervision.ChildSpecification(Subject(Message)),
@@ -127,16 +121,11 @@ fn build_store() -> actor.Builder(State, Message, Subject(Message)) {
   |> actor.on_message(handle)
 }
 
-/// Register the caller once per room and return its room membership.
 pub fn join(store: Store, room: String) -> Membership {
   let owner = process.self()
   process.call(store.subject, 1000, fn(reply) { Join(room, owner, reply) })
 }
 
-/// Synchronously remove the calling process's membership, if still registered.
-///
-/// Targets the joining store incarnation's PID-backed subject and monitors it,
-/// so leaving during a supervisor restart never panics on an unregistered name.
 pub fn leave(membership: Membership) -> Nil {
   let Membership(room:, subject:, ..) = membership
   case process.subject_owner(subject) {
@@ -171,7 +160,6 @@ pub fn close(store: Store, room: String) -> CloseResult {
   process.call(store.subject, 1000, fn(reply) { Close(room, reply) })
 }
 
-/// Close this poll instance only; stale, absent, or closed polls return `Error(Nil)`.
 pub fn expire(
   store: Store,
   room: String,

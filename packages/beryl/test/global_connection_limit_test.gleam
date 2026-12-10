@@ -1,12 +1,3 @@
-//// Per-system connection ceiling enforcement tests.
-////
-//// These exercise the same public transport-facing API
-//// (`transport.acquire_connection_slot` / `transport.bind_connection_slot` /
-//// `transport.release_connection_slot`) the Mist transport uses, but focus on
-//// the total ceiling configured with `beryl.with_max_connections` for one
-//// beryl system on one node. It bounds connections across *all* source IPs,
-//// which a per-IP limit alone cannot enforce against distributed or rotating
-//// addresses.
 
 import app_test_helper
 import beryl

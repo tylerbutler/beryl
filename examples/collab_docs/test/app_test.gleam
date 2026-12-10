@@ -1,6 +1,3 @@
-//// Contract tests for the embeddable `collab_document/app` logic (the app-side
-//// dispatch document handler): document-key encoding and join-level
-//// tenant-token authorization.
 
 import collab_document/app
 import collab_document/auth

@@ -1,9 +1,3 @@
-//// Lifecycle wrapper for the nested app-dispatch supervisor.
-////
-//// Erlang supervisors exit with `shutdown` both after intentional automatic
-//// shutdown and after restart-intensity exhaustion. The outer transient child
-//// cannot distinguish those cases by exit reason alone, so this wrapper tracks
-//// intentional stops and translates only exhaustion into an abnormal exit.
 
 import beryl/endpoint
 import beryl/overload
@@ -46,8 +40,6 @@ type StopState {
   )
 }
 
-/// Which of the two stop signals (runtime drained, supervisor exited) have
-/// arrived. Both-arrived is never stored: the second signal stops the actor.
 type StopProgress {
   AwaitingBoth
   RuntimeStopAcknowledged(StopCompletion)
@@ -69,8 +61,6 @@ type State {
   )
 }
 
-/// Start a process that owns the nested supervisor and preserves the
-/// distinction between intentional shutdown and restart-intensity exhaustion.
 pub fn start(
   name: process.Name(Message),
   stop_runtime: fn(process.Subject(StopCompletion)) ->
@@ -135,7 +125,6 @@ pub fn start(
   |> actor.start
 }
 
-/// Admit one stop request for this supervisor incarnation.
 pub fn request_stop(
   name: process.Name(Message),
   finished: process.Subject(StopCompletion),

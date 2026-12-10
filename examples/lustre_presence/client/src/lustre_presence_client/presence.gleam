@@ -23,7 +23,6 @@ pub type PresenceEvent {
   Diff(joins: Presence, leaves: Presence)
 }
 
-/// Invalid presence payloads, with the decoder's field paths and type details.
 pub type PresenceError {
   InvalidState(errors: List(decode.DecodeError))
   InvalidDiff(errors: List(decode.DecodeError))
@@ -50,7 +49,6 @@ pub fn decode_diff(payload: Dynamic) -> Result(PresenceEvent, PresenceError) {
   |> result.map_error(InvalidDiff)
 }
 
-/// Describe the invalid presence event and each decoder error.
 pub fn error_to_string(error: PresenceError) -> String {
   let #(message, errors) = case error {
     InvalidState(errors) -> #("The server sent invalid presence state.", errors)

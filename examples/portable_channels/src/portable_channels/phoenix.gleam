@@ -1,4 +1,3 @@
-//// Phoenix framing adapter. Roost owns all text and binary wire encoding.
 
 import gleam/dynamic.{type Dynamic}
 import gleam/json
@@ -7,7 +6,6 @@ import gleam/result
 import roost
 import roost/frame
 
-/// A client frame after Roost has validated its framing.
 pub type Inbound {
   Inbound(
     join_reference: Option(String),
@@ -18,7 +16,6 @@ pub type Inbound {
   )
 }
 
-/// Decode text or binary Phoenix pushes from a client.
 pub fn decode(data: frame.WireData) -> Result(Inbound, frame.DecodeError) {
   use incoming <- result.try(roost.decode(data, frame.ClientToServer))
   case incoming {
@@ -34,7 +31,6 @@ pub fn decode(data: frame.WireData) -> Result(Inbound, frame.DecodeError) {
   }
 }
 
-/// Encode a logical server event using Roost.
 pub fn encode(
   join_reference: Option(String),
   ref: Option(String),
@@ -48,7 +44,6 @@ pub fn encode(
   )
 }
 
-/// Encode a reply, retaining the optional wire references.
 pub fn reply(
   join_reference: Option(String),
   ref: Option(String),

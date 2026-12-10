@@ -1,7 +1,3 @@
-//// Binary-decoder codec parity for app-side dispatch. A codec with a binary
-//// decoder routes binary join/event frames through normal dispatch, replies
-//// over the binary transport (never text), consumes one message-rate token
-//// per binary event, and encodes broadcasts through the binary send path.
 
 import app_test_helper
 import beryl

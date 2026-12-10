@@ -1,9 +1,3 @@
-//// Shared helpers for the dispatch-adapter integration tests.
-////
-//// Sockets are driven through beryl's **public** transport SPI
-//// (`beryl/transport`), so these tests exercise exactly the path a real
-//// WebSocket transport uses: connect, decode a frame in the caller, route
-//// it, disconnect. Outbound frames are captured per socket.
 
 import beryl
 import beryl/channel
@@ -17,11 +11,9 @@ import gleam/option.{None}
 import gleam/otp/static_supervisor
 import gleeunit/should
 
-/// The captured outbound text frames of one connected socket.
 pub type Frames =
   process.Subject(String)
 
-/// Build and start a supervised channel system for integration tests.
 pub fn start(
   config: beryl.Config,
   handlers handlers: List(channel.Handler),
@@ -37,11 +29,6 @@ pub fn start(
   sockets
 }
 
-/// Connect a socket, returning the subject that captures its outbound
-/// text frames.
-///
-/// No settling delay is needed: admission is acknowledged by the exact
-/// runtime owner before this function returns.
 pub fn connect(
   channels: beryl.Sockets,
   socket_id: String,
@@ -65,9 +52,6 @@ pub fn connect(
   sent
 }
 
-/// The Phoenix framing minus its binary decoder, so raw binary frames take
-/// the per-topic fan-out path and arrive as `Binary` inputs instead of
-/// being rejected at decode.
 pub fn text_only_codec() -> codec.Codec {
   let phoenix = wire.phoenix_codec()
   codec.new(
@@ -84,7 +68,6 @@ pub fn text_only_codec() -> codec.Codec {
   })
 }
 
-/// A stable string for a stop reason, for trace assertions.
 pub fn reason_name(reason: socket.StopReason) -> String {
   case reason {
     socket.Normal -> "normal"
@@ -98,13 +81,10 @@ pub fn reason_name(reason: socket.StopReason) -> String {
   }
 }
 
-/// Announce that a socket's connection closed.
 pub fn disconnect(channels: beryl.Sockets, socket_id: String) -> Nil {
   transport.socket_disconnected(channels, socket_id)
 }
 
-/// Route a raw text frame the way a transport does: decode in the caller,
-/// then hand the decoded message to the runtime.
 pub fn route(channels: beryl.Sockets, socket_id: String, raw: String) -> Nil {
   let assert Ok(decoded) =
     codec.decode_text(transport.active_codec(channels))(raw)
@@ -113,7 +93,6 @@ pub fn route(channels: beryl.Sockets, socket_id: String, raw: String) -> Nil {
   |> should.equal(Ok(Nil))
 }
 
-/// Route a raw binary frame.
 pub fn route_binary(
   channels: beryl.Sockets,
   socket_id: String,
@@ -123,7 +102,6 @@ pub fn route_binary(
   |> should.equal(Ok(Nil))
 }
 
-/// Send a `phx_join` for a topic with the given join_ref/ref.
 pub fn join(
   channels: beryl.Sockets,
   socket_id: String,
@@ -134,7 +112,6 @@ pub fn join(
   join_with(channels, socket_id, topic_name, join_reference, ref, "{}")
 }
 
-/// Send a `phx_join` carrying a raw JSON payload.
 pub fn join_with(
   channels: beryl.Sockets,
   socket_id: String,
@@ -158,7 +135,6 @@ pub fn join_with(
   )
 }
 
-/// Send a `phx_leave` for a topic.
 pub fn leave(
   channels: beryl.Sockets,
   socket_id: String,
@@ -179,7 +155,6 @@ pub fn leave(
   )
 }
 
-/// Send a user event on a topic with a reply ref.
 pub fn push(
   channels: beryl.Sockets,
   socket_id: String,
@@ -200,26 +175,21 @@ pub fn push(
   )
 }
 
-/// Receive the next captured frame, failing after 500ms.
 pub fn recv(frames: process.Subject(String)) -> String {
   let assert Ok(frame) = process.receive(frames, 500) as "a frame was sent"
   frame
 }
 
-/// Assert no frame arrives within 100ms.
 pub fn recv_none(frames: process.Subject(String)) -> Nil {
   process.receive(frames, 100) |> should.be_error
   Nil
 }
 
-/// Receive the next trace line recorded by a test channel, failing after
-/// 500ms.
 pub fn next_trace(trace: process.Subject(String)) -> String {
   let assert Ok(line) = process.receive(trace, 500) as "a trace was recorded"
   line
 }
 
-/// Assert no trace line is recorded within 100ms.
 pub fn no_trace(trace: process.Subject(String)) -> Nil {
   process.receive(trace, 100) |> should.be_error
   Nil

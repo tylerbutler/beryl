@@ -26,8 +26,6 @@ import live_poll/timer
 import tutorial_composition as composition
 import tutorial_counter as counter
 
-/// Run each integration test in its own unlinked caller process so linked
-/// supervisors, actors, and mailboxes are torn down on return or failure.
 fn with_isolated_caller(timeout_ms: Int, action: fn() -> a) -> a {
   let reply = process.new_subject()
   let caller =
@@ -168,8 +166,6 @@ fn receive_matching_loop(
   }
 }
 
-/// Receive one frame per required pattern (plus any optional transitional
-/// patterns) in any order, ensuring no forbidden substrings appear.
 fn receive_exact_unordered(
   frames: process.Subject(String),
   expected: List(String),
@@ -235,7 +231,6 @@ fn no_frame(frames: process.Subject(String)) -> Nil {
   process.receive(frames, 50) |> should.be_error
 }
 
-/// The counter example runs against real opaque request and join references.
 pub fn tutorial_counter_request_and_state_test() -> Nil {
   use <- with_isolated_caller(5000)
   let senders = process.new_subject()
@@ -416,7 +411,6 @@ fn composition_scenario(mode: Mode) -> List(String) {
   ]
 }
 
-/// Both checked composition adapters produce the same Phoenix frames.
 pub fn tutorial_composition_parity_test() -> Nil {
   let raw_frames =
     with_isolated_caller(5000, fn() { composition_scenario(Raw) })
@@ -805,7 +799,6 @@ fn assert_invalid_poll_room(sockets: beryl.Sockets, polls: store.Store) -> Nil {
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
-/// The browser simulation follows the real step_02 channel checkpoint's recipients.
 pub fn tutorial_shared_poll_recipients_and_cleanup_test() -> Nil {
   use <- with_isolated_caller(5000)
   let assert Ok(polls) = store.start()

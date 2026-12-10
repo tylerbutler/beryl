@@ -1,12 +1,3 @@
-//// Asynchronous presence effects: the runtime never blocks its actor on a
-//// presence mutation. The socket that issued one is parked (its later
-//// messages queued, its remaining effects held) until presence
-//// acknowledges; every other socket, broadcast, and heartbeat keeps being
-//// served.
-////
-//// Delays are produced with a gate actor that the presence `on_diff`
-//// callback calls into, so every "while the mutation is in flight" step is
-//// a deterministic handshake rather than a sleep.
 
 import app_test_helper
 import beryl
@@ -477,12 +468,6 @@ pub fn shutdown_presence_wait_releases_worker_without_replaying_effects_test() -
 
 // ── Gate ────────────────────────────────────────────────────────────────────
 
-/// A one-shot barrier the presence actor blocks on from inside `on_diff`.
-///
-/// `Arm` primes it for exactly one diff. The next diff after that reports
-/// on `entered` and blocks the presence actor until `Release`; every other
-/// diff passes straight through. Nothing here sleeps: the test knows the
-/// mutation is genuinely in flight because `entered` fired.
 type GateMessage {
   Arm
   Enter(reply: Subject(Nil))
@@ -525,7 +510,6 @@ fn start_gate(entered: Subject(Nil)) -> Subject(GateMessage) {
   started.data
 }
 
-/// Prime the gate to hold the next presence diff.
 fn arm(gate: Subject(GateMessage)) -> Nil {
   process.send(gate, Arm)
 }
@@ -622,11 +606,6 @@ pub fn saturated_presence_cancels_pending_calls_but_retains_running_work_test() 
   list.length(entries) |> should.equal(1)
 }
 
-/// A gated presence that also reports every `on_diff` it is handed, as the
-/// `phx_ref`s of its `room:a` joins and leaves. Reported *before* the gate
-/// blocks, so a test can read the diff of a mutation that is still in
-/// flight, and one message per callback — so a transition that should be
-/// one aggregate diff cannot masquerade as two.
 fn start_recording_gated_presence(
   gate: Subject(GateMessage),
   diffs: Subject(#(List(String), List(String))),
@@ -674,9 +653,6 @@ fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
   )
 }
 
-/// Joins on `room:*` track one key and broadcast a snapshot; joins on
-/// other topics touch presence at all, so they stay responsive while a
-/// `room:*` mutation is in flight.
 fn app_update(
   model: String,
   event: socket.Input(Nil),
@@ -1118,8 +1094,6 @@ pub fn rejected_replacement_preserves_runtime_ref_for_untrack_test() -> Nil {
   test_helper.kill_presence(handle)
 }
 
-/// One socket parked on a presence mutation must not delay any other
-/// socket's join, message, or heartbeat handling.
 pub fn pending_track_does_not_block_other_sockets_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1166,8 +1140,6 @@ pub fn pending_track_does_not_block_other_sockets_test() -> Nil {
   |> should.be_true
 }
 
-/// A parked socket's later inbound events are queued, not dropped or
-/// reordered, and are delivered once the mutation is acknowledged.
 pub fn queued_messages_are_delivered_in_arrival_order_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1195,8 +1167,6 @@ pub fn queued_messages_are_delivered_in_arrival_order_test() -> Nil {
   process.receive(events, 1000) |> should.equal(Ok("three"))
 }
 
-/// `[PresenceTrack, BroadcastPresence]` — the snapshot reflects the track
-/// and the diff is written first.
 pub fn track_then_snapshot_keeps_wire_order_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -1218,8 +1188,6 @@ pub fn track_then_snapshot_keeps_wire_order_test() -> Nil {
   snapshot |> string.contains("online") |> should.be_true
 }
 
-/// `[PresenceUntrack, BroadcastPresence]` — the snapshot reflects the
-/// untrack, and the leave diff still comes first.
 pub fn untrack_then_snapshot_keeps_wire_order_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -1244,9 +1212,6 @@ pub fn untrack_then_snapshot_keeps_wire_order_test() -> Nil {
   presence_count(handle, "room:a") |> should.equal(0)
 }
 
-/// Re-tracking a key is one atomic replacement: one diff frame carrying
-/// both the leave and the join, no empty snapshot in between, and the
-/// leave's `phx_ref` is exactly the ref the previous join published.
 pub fn replacement_is_atomic_and_shares_phx_refs_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -1284,8 +1249,6 @@ pub fn replacement_is_atomic_and_shares_phx_refs_test() -> Nil {
   app_test_helper.recv_none(frames)
 }
 
-/// Closing a topic untracks every key the socket still held as one batch:
-/// one aggregate leave diff, no duplicates.
 pub fn topic_close_emits_one_aggregate_leave_diff_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let assert Ok(channels) =
@@ -1354,10 +1317,6 @@ fn multi_track_effects(topic: String, model: String) -> List(Effect) {
   })
 }
 
-/// A mutation that is never acknowledged must not park the socket forever:
-/// the runtime gives up after the configured timeout, resumes the rest of
-/// the effect list without claiming the track succeeded, and safely
-/// discards the acknowledgement when it finally shows up.
 pub fn unacknowledged_mutation_times_out_and_late_ack_is_ignored_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1393,12 +1352,6 @@ pub fn unacknowledged_mutation_times_out_and_late_ack_is_ignored_test() -> Nil {
   process.receive(events, 1000) |> should.equal(Ok("pong"))
 }
 
-/// The presence actor can still apply a track and acknowledge it after the
-/// runtime has already given up on it (timed out) and resumed the socket.
-/// Nobody is waiting on that acknowledgement any more, but the entry it
-/// just created is real: left alone it would sit in presence forever,
-/// with nothing ever holding the ref needed to remove it. The runtime must
-/// untrack exactly that ref instead.
 pub fn late_tracked_ack_after_timeout_is_compensated_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1435,9 +1388,6 @@ pub fn late_tracked_ack_after_timeout_is_compensated_test() -> Nil {
   presence_entries(handle, "room:a") |> should.equal([])
 }
 
-/// A socket can disconnect after a track times out but before presence
-/// finishes it. Its actor must die normally, and presence's owner monitor
-/// must remove only the late runtime ref.
 pub fn timed_out_track_is_cleaned_after_socket_disconnect_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1490,10 +1440,6 @@ pub fn timed_out_track_is_cleaned_after_socket_disconnect_test() -> Nil {
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
 }
 
-/// If a track is still queued when its socket owner dies, presence must skip
-/// it rather than create a ref with no live owner. A fresh socket reusing the
-/// same id and key can then track normally; the dead owner's work must not
-/// remove that newer runtime ref or an unrelated public ref.
 pub fn queued_track_from_dead_owner_preserves_fresh_replacement_test() -> Nil {
   let diffs = process.new_subject()
   let pass_through = start_gate(process.new_subject())
@@ -1593,10 +1539,6 @@ pub fn queued_track_from_dead_owner_preserves_fresh_replacement_test() -> Nil {
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
 }
 
-/// When the router dies, its replacement cannot know the old socket index.
-/// Presence's owner monitor cleans the old actor's runtime entries without
-/// requiring the replacement router's lost socket index or deleting public
-/// refs.
 pub fn router_crash_cleans_old_socket_presence_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -1658,9 +1600,6 @@ pub fn router_crash_cleans_old_socket_presence_test() -> Nil {
   )
 }
 
-/// Presence owns each socket-owner watcher. If presence itself dies while
-/// the socket stays live, that watcher must stop instead of surviving every
-/// supervised presence restart.
 pub fn presence_death_stops_live_socket_owner_watcher_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -1706,10 +1645,6 @@ pub fn presence_death_stops_live_socket_owner_watcher_test() -> Nil {
   Nil
 }
 
-/// After a track times out, the app may reasonably retry it. The first
-/// attempt's stale acknowledgement is still going to show up; it must not
-/// leave its ref coexisting with the retry's, or presence would show the
-/// same session twice under the same key.
 pub fn retrack_after_timeout_does_not_double_count_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1755,18 +1690,6 @@ pub fn retrack_after_timeout_does_not_double_count_test() -> Nil {
   json.to_string(entry.metadata) |> string.contains("away") |> should.be_true
 }
 
-/// A stale acknowledgement can arrive for an operation the runtime has
-/// already replaced with a newer one for the same socket: a track on one
-/// topic times out, and a track on a *different* topic for the same
-/// socket is still pending when the first attempt's stale acknowledgement
-/// shows up. The stale entry must be cleaned up without disturbing the
-/// still-pending newer operation in any way.
-///
-/// (The harder case — both operations on the *same* topic and key, where
-/// the CRDT's `(session, topic, key)` removal primitive would let the
-/// compensating untrack take the newer entry with it — is covered by
-/// `same_key_retrack_while_stale_track_is_in_flight_keeps_one_entry_test`
-/// below.)
 pub fn stale_ack_during_newer_pending_op_does_not_corrupt_it_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -1831,17 +1754,6 @@ pub fn stale_ack_during_newer_pending_op_does_not_corrupt_it_test() -> Nil {
   )
 }
 
-/// The same-key version of the race above, which the `(session, topic,
-/// key)` signature of the CRDT's removal primitive makes the dangerous one.
-///
-/// A track on `room:a`/`user:s1` times out while the presence actor is
-/// blocked, so the runtime never learns its ref. The very same socket then
-/// tracks the very same key again, and that retrack is still pending when
-/// the timed-out attempt's acknowledgement (and the untrack compensating
-/// it) finally lands. Because presence removes by tuple and not by ref,
-/// the compensation would remove the retrack's entry too if both refs
-/// could coexist — so the retrack must supersede the stale ref in the same
-/// actor turn that adds its own, leaving the compensation a no-op.
 pub fn same_key_retrack_while_stale_track_is_in_flight_keeps_one_entry_test() -> Nil {
   use <- unitest.tag("serial")
   let entered = process.new_subject()
@@ -1950,10 +1862,6 @@ pub fn same_key_retrack_while_stale_track_is_in_flight_keeps_one_entry_test() ->
   presence_count(handle, "room:a") |> should.equal(0)
 }
 
-/// A timed-out runtime track may acknowledge after a newer synchronous public
-/// `presence.track` has claimed the exact same session/topic/key. The stale
-/// compensation must remove only the runtime-owned CRDT tag, survive normal
-/// topic cleanup, and leave neither ref capable of deleting a later entry.
 pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
   use <- unitest.tag("serial")
   let entered = process.new_subject()
@@ -2058,9 +1966,6 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
   presence_entries(handle, "room:a") |> should.equal([])
 }
 
-/// Shutdown cannot wait for a timed-out track's ref, so it queues a
-/// runtime-owned session sweep behind the in-flight mutation. A public track
-/// already queued for the same tuple must survive that cleanup.
 pub fn shutdown_stale_track_cleanup_preserves_newer_public_track_test() -> Nil {
   use <- unitest.tag("serial")
   let entered = process.new_subject()
@@ -2125,11 +2030,6 @@ pub fn shutdown_stale_track_cleanup_preserves_newer_public_track_test() -> Nil {
   presence_entries(handle, "room:a") |> should.equal([])
 }
 
-/// A track the runtime already gave up on can still be applied by the
-/// presence actor afterwards — and once the runtime has stopped there is
-/// nothing left to receive its acknowledgement, so nothing left to
-/// compensate it either. Shutdown therefore sweeps every session still
-/// owed such an acknowledgement, ordered behind the in-flight track itself.
 pub fn shutdown_sweeps_sessions_owed_a_stale_track_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -2166,17 +2066,6 @@ pub fn shutdown_sweeps_sessions_owed_a_stale_track_test() -> Nil {
   presence_entries(handle, "room:a") |> should.equal([])
 }
 
-/// A `Closed` handler running during `beryl.stop` may return a
-/// `PresenceTrack` that replaces the key the socket already holds. The
-/// runtime is stopping, so the track itself can never be completed (there
-/// is no runtime left to receive an acknowledgement) and stays dropped —
-/// but the previous ref must not be orphaned in the presence actor. This
-/// topic's automatic close cleanup runs immediately after `Closed`, in the
-/// same actor turn, still finds the previous ref in the socket's
-/// bookkeeping (untouched by the dropped track), and is what actually
-/// untracks it from presence and broadcasts its leave. The presence actor
-/// itself is never stopped by `beryl.stop` and must still be responsive
-/// afterwards, holding no stray entry for this socket.
 pub fn closed_presence_track_replacement_during_stop_does_not_orphan_entry_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -2199,9 +2088,6 @@ pub fn closed_presence_track_replacement_during_stop_does_not_orphan_entry_test(
   presence_entries(handle, "reclose:room") |> should.equal([])
 }
 
-/// The same scenario, but the socket never held the key `Closed` tries to
-/// (re-)track: with no previous ref, the dropped track must stay dropped
-/// and create no entry at all.
 pub fn closed_presence_track_with_no_previous_ref_during_stop_creates_no_entry_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let events = process.new_subject()
@@ -2221,10 +2107,6 @@ pub fn closed_presence_track_with_no_previous_ref_during_stop_creates_no_entry_t
   presence_entries(handle, "reclose-fresh:room") |> should.equal([])
 }
 
-/// Shutdown cannot simply discard a pending replacement after removing the
-/// previous ref from socket bookkeeping. It must publish that previous entry's
-/// leave, then let the presence actor finish and sweep the replacement ref so
-/// local subscribers and remote presence replicas both converge to empty.
 pub fn shutdown_while_replacement_pending_emits_leave_and_cleans_refs_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -2286,10 +2168,6 @@ pub fn shutdown_while_replacement_pending_emits_leave_and_cleans_refs_test() -> 
   process.receive(diffs, 100) |> should.be_error
 }
 
-/// A pending explicit untrack has already dropped its ref from socket
-/// bookkeeping. Shutdown must still publish its leave instead of relying on
-/// topic cleanup that can no longer see it, while the actor completes the
-/// exact-ref removal for remote convergence.
 pub fn shutdown_while_untrack_pending_emits_leave_and_cleans_ref_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -2342,10 +2220,6 @@ pub fn shutdown_while_untrack_pending_emits_leave_and_cleans_ref_test() -> Nil {
   process.receive(diffs, 100) |> should.be_error
 }
 
-/// Graceful shutdown deliberately dispatches its batch presence cleanup
-/// fire-and-forget, without waiting for an acknowledgement — there is no
-/// runtime left to receive one. That is not a failure and must not be
-/// logged as one.
 pub fn graceful_shutdown_cleanup_is_not_logged_as_a_failure_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
@@ -2382,9 +2256,6 @@ pub fn graceful_shutdown_cleanup_is_not_logged_as_a_failure_test() -> Nil {
   test_helper.stop_capture()
 }
 
-/// A disconnect that arrives while a track is in flight is queued behind
-/// it, so the socket first completes the track and then tears down —
-/// leaving no tracked entry behind and emitting no duplicate diffs.
 pub fn disconnect_while_track_is_pending_leaves_no_presence_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -2440,9 +2311,6 @@ pub fn disconnect_while_track_is_pending_leaves_no_presence_test() -> Nil {
   remaining.high_items |> should.equal(3)
 }
 
-/// Two mutations in one effect list park the socket twice. Work queued
-/// behind the first must not slip in between them: the whole list still
-/// reaches the wire before anything that arrived while it was parked.
 pub fn second_mutation_keeps_queued_work_waiting_test() -> Nil {
   let entered = process.new_subject()
   let gate = start_gate(entered)
@@ -2475,8 +2343,6 @@ pub fn second_mutation_keeps_queued_work_waiting_test() -> Nil {
   presence_count(handle, "flip:a") |> should.equal(0)
 }
 
-/// The public synchronous API is unchanged: a track is visible to the very
-/// next read, and so is an untrack.
 pub fn public_presence_api_keeps_read_after_write_test() -> Nil {
   let assert Ok(handle) = presence.start(presence.default_config("node1"))
   let assert Ok(ref) =
@@ -2500,9 +2366,6 @@ pub fn public_presence_api_keeps_read_after_write_test() -> Nil {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Drain every log captured so far into a list, so a test can assert on
-/// presence/absence across the whole stream without risking a message
-/// being consumed (and discarded) by an earlier, unrelated check.
 fn drain_captured_logs(
   selector: process.Selector(test_helper.CapturedLog),
 ) -> List(test_helper.CapturedLog) {
@@ -2512,7 +2375,6 @@ fn drain_captured_logs(
   }
 }
 
-/// The single `phx_ref` under `joins`/`leaves` of a `presence_diff` frame.
 fn phx_ref_of(frame: String, side: String) -> String {
   let assert Ok(refs) =
     json.parse(
@@ -2535,7 +2397,6 @@ fn phx_ref_of(frame: String, side: String) -> String {
   ref
 }
 
-/// The `phx_ref` presence has actually stored for a topic's single entry.
 fn stored_phx_ref(handle: presence.Presence, topic: String) -> String {
   let assert [entry] = presence_entries(handle, topic)
   let assert Ok(ref) =

@@ -1,6 +1,3 @@
-//// Tests for the `beryl/channel` handler-table validation and error
-//// surface: deterministic pattern validation, exact-duplicate detection,
-//// and tolerated non-identical overlaps.
 
 import beryl
 import beryl/channel

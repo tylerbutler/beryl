@@ -1,15 +1,3 @@
-//// Local PubSub membership recovery
-////
-//// This internal actor records each local subscriber owner's topics and
-//// restores live memberships after the scope's `pg` process restarts.
-//// Recovery reads each topic once and batches its missing live owners.
-//// Owner monitors remove normal stale state. Full owner liveness checks run
-//// only during recovery, so healthy membership operations stay independent
-//// of the total subscriber count.
-//// Coalesced intent updates read only changed topics after the first snapshot.
-////
-//// Calls use a timeout-safe Erlang boundary. A timed-out caller does not keep
-//// a monitor or receive a late reply.
 
 import beryl/error
 import beryl/internal
@@ -31,10 +19,6 @@ const call_timeout_ms = 5000
 
 const recovery_delay_ms = 10
 
-/// Latest topic intent owned by one runtime router.
-///
-/// Both tables belong to the producer and die with it. Only that producer
-/// writes desired membership. One serial consumer acknowledges delta versions.
 pub opaque type Intent {
   Intent(
     desired: table.Table(String, Nil),
@@ -44,7 +28,6 @@ pub opaque type Intent {
   )
 }
 
-/// Create coalesced intent storage owned by the calling router.
 pub fn new_intent() -> Intent {
   Intent(
     desired: table.new() |> table.build,
@@ -54,9 +37,6 @@ pub fn new_intent() -> Intent {
   )
 }
 
-/// Update producer-owned intent and return whether a wake must be sent.
-///
-/// A non-owner or missing table returns Error(Nil), without changing notify.
 @internal
 pub fn update_intent(
   intent: Intent,
@@ -79,9 +59,6 @@ pub fn update_intent(
   Ok(atomic.compare_exchange(intent.notify, 0, 1) == Ok(Nil))
 }
 
-/// Capture all desired topics for a first sync or an invalidated consumer.
-///
-/// Serialize this operation with drains in the same consumer.
 @internal
 pub fn take_intent(intent: Intent) -> Result(List(String), Nil) {
   // Reset before capture so a concurrent commit can queue another wake.
@@ -101,10 +78,6 @@ pub fn take_intent(intent: Intent) -> Result(List(String), Nil) {
   Ok(topics)
 }
 
-/// Read changed topics with their current authoritative desired membership.
-///
-/// Missing storage is Error(Nil), including an empty drain. A prepublished
-/// mismatch or a newer same-topic version stays pending for the next wake.
 @internal
 pub fn drain_intent(intent: Intent) -> Result(List(#(String, Bool)), Nil) {
   atomic.put(intent.notify, 0)
@@ -148,7 +121,6 @@ fn acknowledge_version(
   joined: Bool,
 ) -> Result(Nil, Nil)
 
-/// A handle to one scope's local membership actor.
 pub opaque type Registry {
   Registry(
     owner: process.Pid,
@@ -157,18 +129,13 @@ pub opaque type Registry {
   )
 }
 
-/// A membership operation failure.
 pub type RegistryError {
   CallFailed(error.CallError)
-  /// The scope has no stable `pg` generation yet.
   ScopeRecovering
-  /// The underlying `pg` operation failed.
   PgUnavailable(reason: pubsub_native.PgError)
-  /// The requested owner belongs to another BEAM node.
   OwnerNotLocal
 }
 
-/// Messages accepted by the membership actor.
 pub opaque type Message {
   Ready(reply: process.Subject(Result(Nil, RegistryError)))
   Join(
@@ -251,7 +218,6 @@ fn send(registry: Registry, message: Message) -> Bool {
   }
 }
 
-/// Start a membership actor for one `pg` scope.
 pub fn start(
   scope: atom.Atom,
 ) -> Result(actor.Started(Registry), actor.StartError) {
@@ -280,26 +246,20 @@ pub fn start(
   |> actor.start
 }
 
-/// Return the original process that owns a registry, even after it exits.
 pub fn pid(registry: Registry) -> process.Pid {
   registry.owner
 }
 
 // nolint: unused_exports -- query compatibility adapter invoked from Erlang
-/// Check whether the registry process is alive.
 pub fn is_alive(registry: Registry) -> Bool {
   let owner = pid(registry)
   pubsub_native.is_local_pid(owner) && process.is_alive(owner)
 }
 
-/// Wait until the registry has synchronised with a stable `pg` generation.
 pub fn ready(registry: Registry) -> Result(Nil, RegistryError) {
   call_operation(registry, Ready)
 }
 
-/// Read only the captured registry's fully reconciled pg generation.
-///
-/// This reads protected readiness storage without messaging the actor.
 pub fn members(
   registry: Registry,
   scope: atom.Atom,
@@ -326,7 +286,6 @@ pub fn members(
   })
 }
 
-/// Record and apply one local owner's topic membership.
 pub fn join(
   registry: Registry,
   topic: String,
@@ -337,7 +296,6 @@ pub fn join(
   })
 }
 
-/// Remove one local owner's topic membership.
 pub fn leave(
   registry: Registry,
   topic: String,
@@ -348,7 +306,6 @@ pub fn leave(
   })
 }
 
-/// Record membership intent without waiting for `pg` reconciliation.
 pub fn set_membership(
   registry: Registry,
   intent: Intent,

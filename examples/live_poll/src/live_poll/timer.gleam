@@ -22,7 +22,6 @@ pub opaque type Message {
 
 // #endregion message
 
-/// Start an unnamed timer actor (useful in tests and single-actor steps).
 pub fn start() -> Result(Timer, actor.StartError) {
   build_timer()
   |> actor.start
@@ -34,11 +33,6 @@ pub fn owner_pid(timer: Timer) -> Result(process.Pid, Nil) {
   process.subject_owner(timer.subject)
 }
 
-/// Build a supervised timer handle and child specification.
-///
-/// The handle targets a registered process name, so existing callers keep
-/// reaching the replacement actor after a supervisor restart. Construct once
-/// per long-lived system because `process.new_name` allocates a permanent atom.
 pub fn supervised() -> #(
   Timer,
   supervision.ChildSpecification(Subject(Message)),

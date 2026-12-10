@@ -19,7 +19,6 @@ fn selective_traversal_evidence() -> #(Int, Int, Int)
 @external(erlang, "beryl_work_queue_projection_test_ffi", "run")
 fn scalar_projection_regressions() -> Nil
 
-/// Exercise native projections and age metadata across queue lifecycle changes.
 pub fn scalar_projection_regressions_test() -> Nil {
   scalar_projection_regressions()
 }
@@ -27,19 +26,16 @@ pub fn scalar_projection_regressions_test() -> Nil {
 @external(erlang, "beryl_test_process_ffi", "queue_ledger_bytes")
 fn queue_ledger_bytes(queue: work_queue.Queue(message)) -> Int
 
-/// Force stale-row and FIFO CAS races against an isolated copy of the queue.
 pub fn target_registry_cas_races_test() -> Nil {
   use <- unitest.tag("serial")
   target_registry_cas_races()
 }
 
-/// Count CAS attempts, collection scans, and predicate calls in the real source.
 pub fn hot_path_operation_counts_test() -> Nil {
   use <- unitest.tag("serial")
   operation_evidence() |> should.equal(#(0, 0, 0, 0, 1000))
 }
 
-/// Successful selective takes must not traverse the skipped prefix.
 pub fn selective_success_traversal_counts_test() -> Nil {
   use <- unitest.tag("serial")
   selective_traversal_evidence() |> should.equal(#(300, 0, 0))
@@ -138,7 +134,6 @@ pub fn matching_cursor_resets_after_pending_removal_and_generic_take_test() -> N
   work_queue.take(queue) |> should.equal(Error(work_queue.Empty))
 }
 
-/// Idle target rows must not increase the data CAS ledger's serialized size.
 pub fn registered_targets_do_not_grow_the_data_ledger_test() -> Nil {
   let router =
     work_queue.new(overload.worker_limits(), overload.RouterQueue, False, fn() {

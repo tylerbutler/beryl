@@ -1,6 +1,3 @@
-//// Top-level HTTP router for the showcase deployment. Dispatches by the
-//// first path segment to the bundled cursors / chatrooms / collab_docs
-//// routers, each pinned to its own URL prefix.
 
 import chatroom/router as chatroom_router
 import collab_document/router as document_router

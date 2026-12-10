@@ -16,7 +16,6 @@ pub type RenderBlock {
   RenderBlock(id: String, values: List(String))
 }
 
-/// A rejected document mutation or an invalid document state.
 pub type DocumentError {
   InvalidState(reason: json.DecodeError)
   MergeFailed(reason: crdt.MergeError)
@@ -140,9 +139,6 @@ pub fn merge_json_or_keep(document: Document, remote_json: String) -> Document {
   }
 }
 
-/// Return a stable error code for browser notifications.
-///
-/// The original decoding or merge reason remains available in `DocumentError`.
 pub fn document_error_to_string(error: DocumentError) -> String {
   case error {
     InvalidState(_) -> "invalid_state"

@@ -1,10 +1,8 @@
-//// Server counterpart to the official Phoenix Channels chat tutorial.
 
 import beryl/channel
 import example_helper/payload
 import gleam/json
 
-/// Accept the public tutorial lobby and reject private rooms.
 pub fn room() -> channel.Handler {
   channel.handler("room:*", fn(context) {
     case context.topic {

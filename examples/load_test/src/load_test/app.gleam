@@ -13,7 +13,6 @@ pub type App {
   App(channels: beryl.Sockets)
 }
 
-/// Start the benchmark app, returning any session-presence startup failure.
 pub fn start() -> Result(App, session_presence.StartError) {
   use presence_tracker <- result.try(session_presence.start())
   let callback_elapsed_us = bench.callback_elapsed_us()

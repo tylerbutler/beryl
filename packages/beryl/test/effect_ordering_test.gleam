@@ -1,8 +1,3 @@
-//// Effect ordering guarantees (ADR 0002 open question 2): effects apply
-//// strictly in list order within one actor turn, so list order is wire
-//// order; `Push` validity is evaluated against subscription state as of
-//// its position in the list; broadcasts ordered before an `AcceptJoin`
-//// exclude the joining socket.
 
 import app_test_helper
 import beryl
@@ -16,10 +11,6 @@ import gleam/option.{None}
 import gleam/string
 import gleeunit/should
 
-/// Joins to `room:*` are accepted with effects chosen by topic suffix:
-/// - "room:ack-then-push": [AcceptJoin, Push, Push] — ordered pushes
-/// - "room:push-first":    [Push, AcceptJoin] — push dropped (not joined yet)
-/// - "room:cast-first":    [Broadcast, AcceptJoin] — joiner excluded
 fn start_system() -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start_app(

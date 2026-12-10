@@ -1,54 +1,21 @@
-//// Pluggable wire codec for beryl.
-////
-//// A `Codec` plugs the runtime into any over-the-wire framing. The
-//// canonical implementation is `beryl/wire.phoenix_codec()`, which ships
-//// the Phoenix array format (`[join_ref, ref, topic, event, payload]`).
-////
-//// To run beryl over your own framing, build a `Codec` value and pass it
-//// to `beryl.config(codec)`. The runtime decodes inbound frames and produces
-//// outbound frames using the configured callbacks. Codec authors can exercise
-//// those callbacks directly with the public `apply_*` functions.
-////
-//// All codecs must normalise inbound traffic to the `Inbound` type so
-//// the runtime can stay framing-agnostic.
-////
-//// Outbound encoders return `Result(Frame, EncodeError)`. On failure the
-//// runtime closes the affected socket with `socket.EncodingFailed`, stops
-//// later effects, and releases pending reply references and resources.
-//// Earlier effects are not rolled back. The runtime skips further encoders,
-//// including terminal encoders, while completing cleanup. Direct `apply_*`
-//// calls only return the configured callback's result; they do not close sockets.
 
 import gleam/dynamic.{type Dynamic}
 import gleam/int
 import gleam/json
 import gleam/option.{type Option, None, Some}
 
-/// Encoded WebSocket frame returned by a codec.
 pub type Frame {
-  /// A UTF-8 text frame.
   TextFrame(String)
-  /// A binary frame.
   BinaryFrame(BitArray)
 }
 
-/// Structural inbound message kind used for protocol dispatch.
 pub type InboundKind {
-  /// A client joining a topic.
   Join
-  /// A client leaving a topic.
   Leave
-  /// A heartbeat/keep-alive message.
   Heartbeat
-  /// A user-defined event; the wrapped `String` is the event name.
   Event(String)
 }
 
-/// A normalized inbound message.
-///
-/// `Inbound` is opaque: construct it with `inbound` and read it with the
-/// `inbound_*` accessors. The hidden record lets beryl add fields with
-/// defaults without breaking custom codecs.
 pub opaque type Inbound {
   Inbound(
     join_reference: Option(String),
@@ -59,15 +26,6 @@ pub opaque type Inbound {
   )
 }
 
-/// Construct a normalized inbound message.
-///
-/// - `join_reference`: optional client-side reference assigned at join time
-///   (used by some Phoenix replies; codecs without this concept should
-///   pass `None`)
-/// - `reference`: optional per-message reference for reply correlation
-/// - `topic`: subscription topic (e.g. `"room:lobby"`, `"doc:abc"`)
-/// - `kind`: structural protocol event or user event
-/// - `payload`: message body as a `Dynamic` for the app to decode
 pub fn inbound(
   join_reference join_reference: Option(String),
   reference reference: Option(String),
@@ -78,53 +36,38 @@ pub fn inbound(
   Inbound(join_reference:, reference:, topic:, kind:, payload:)
 }
 
-/// Return the inbound message's join-time client reference, if any.
 pub fn inbound_join_reference(inbound: Inbound) -> Option(String) {
   inbound.join_reference
 }
 
-/// Return the inbound message's per-message reply reference, if any.
 pub fn inbound_reference(inbound: Inbound) -> Option(String) {
   inbound.reference
 }
 
-/// Return the inbound message's subscription topic.
 pub fn inbound_topic(inbound: Inbound) -> String {
   inbound.topic
 }
 
-/// Return the inbound message's structural kind.
 pub fn inbound_kind(inbound: Inbound) -> InboundKind {
   inbound.kind
 }
 
-/// Return the inbound message body for the app to decode.
 pub fn inbound_payload(inbound: Inbound) -> Dynamic {
   inbound.payload
 }
 
-/// Errors a codec may emit when decoding inbound bytes.
 pub type DecodeError {
-  /// The bytes were not valid JSON; `reason` describes the parse error.
   InvalidJson(reason: String)
-  /// The message was valid JSON but did not match the expected framing;
-  /// `reason` describes the mismatch.
   InvalidFormat(reason: String)
-  /// A required field was absent; `name` is the missing field.
   MissingField(name: String)
 }
 
-/// Errors a codec may emit when encoding an outbound frame.
 pub type EncodeError {
-  /// A metadata component exceeds the framing's byte limit.
   MetadataTooLong(component: String, byte_size: Int)
-  /// The payload contains a partial byte.
   PayloadNotByteAligned
-  /// The codec rejected the value for a codec-specific reason.
   EncodingRejected(reason: String)
 }
 
-/// Format an `EncodeError` as human-readable text.
 pub fn format_encode_error(error: EncodeError) -> String {
   case error {
     MetadataTooLong(component, byte_size) ->
@@ -138,17 +81,11 @@ pub fn format_encode_error(error: EncodeError) -> String {
   }
 }
 
-/// Status of a reply produced by the app.
 pub type ReplyStatus {
-  /// The handler succeeded (`"ok"` in Phoenix framing).
   StatusOk
-  /// The handler failed (`"error"` in Phoenix framing).
   StatusError
 }
 
-/// Format a `DecodeError` as human-readable text.
-///
-/// The runtime log messages and `wire.format_decode_error` use this text.
 pub fn format_decode_error(error: DecodeError) -> String {
   case error {
     InvalidJson(reason) -> "Invalid JSON: " <> reason
@@ -157,10 +94,6 @@ pub fn format_decode_error(error: DecodeError) -> String {
   }
 }
 
-/// A wire codec.
-///
-/// `Codec` is opaque. Build one with `new`. For binary support, add
-/// `with_binary_decoder`.
 pub opaque type Codec {
   Codec(
     decode_text: fn(String) -> Result(Inbound, DecodeError),
@@ -184,21 +117,6 @@ pub opaque type Codec {
   )
 }
 
-/// Build a codec without an inbound binary decoder.
-///
-/// - `decode_text`: decode raw inbound text into a normalized `Inbound`.
-/// - `encode_reply`: encode a reply to a client message:
-///   `(join_ref, ref, topic, status, response_payload)`.
-/// - `encode_push`: encode a server-initiated push: `(topic, event, payload)`.
-/// - `encode_heartbeat_reply`: encode a heartbeat reply for a given client `ref`.
-///
-/// The resulting codec has no binary decoder; binary WebSocket frames are
-/// delivered to the app's `update` as a raw `Binary` event. Add a binary
-/// decoder with `with_binary_decoder`.
-///
-/// Every outbound callback returns `Ok(frame)` or a structured `EncodeError`.
-/// Callbacks should only encode values, not send frames or perform other side
-/// effects. The runtime owns frame delivery and handles encoding failures.
 pub fn new(
   decode_text decode_text: fn(String) -> Result(Inbound, DecodeError),
   encode_reply encode_reply: fn(
@@ -225,11 +143,6 @@ pub fn new(
   )
 }
 
-/// Add a binary decoder to a codec.
-///
-/// When set, the decoder converts binary WebSocket frames to a normalized
-/// `Inbound` via `decode_binary`. The app's `update` function does not receive
-/// a raw `Binary` event.
 pub fn with_binary_decoder(
   codec: Codec,
   decode_binary: fn(BitArray) -> Result(Inbound, DecodeError),
@@ -237,15 +150,6 @@ pub fn with_binary_decoder(
   Codec(..codec, decode_binary: Some(decode_binary))
 }
 
-/// Add a topic-close encoder to a codec.
-///
-/// When set, the runtime sends this frame when one of the client's topics
-/// terminates gracefully (leave, server shutdown, heartbeat
-/// eviction): `(join_ref, topic)`. Phoenix clients rely on `phx_close` to
-/// leave the joined state instead of waiting out push timeouts.
-///
-/// Return `Ok(frame)` on success or `Error(encode_error)` on failure. Leaving
-/// this callback unconfigured is different from a configured callback failing.
 pub fn with_close_encoder(
   codec: Codec,
   encode_close: fn(Option(String), String) -> Result(Frame, EncodeError),
@@ -253,15 +157,6 @@ pub fn with_close_encoder(
   Codec(..codec, encode_close: Some(encode_close))
 }
 
-/// Add a topic-error encoder to a codec.
-///
-/// When set, the runtime sends this frame when one of the client's topics
-/// terminates abnormally (crashed or stopped with an error):
-/// `(join_ref, topic)`. Phoenix clients rely on `phx_error` to schedule an
-/// automatic rejoin.
-///
-/// Return `Ok(frame)` on success or `Error(encode_error)` on failure. Leaving
-/// this callback unconfigured is different from a configured callback failing.
 pub fn with_error_encoder(
   codec: Codec,
   encode_error: fn(Option(String), String) -> Result(Frame, EncodeError),
@@ -269,9 +164,6 @@ pub fn with_error_encoder(
   Codec(..codec, encode_error: Some(encode_error))
 }
 
-/// Decode a text frame with a codec.
-///
-/// Codec authors can use this to test the decoder supplied to `new`.
 pub fn apply_decode_text(
   codec: Codec,
   text text: String,
@@ -279,10 +171,6 @@ pub fn apply_decode_text(
   codec.decode_text(text)
 }
 
-/// Decode a binary frame with a codec, if it has a binary decoder.
-///
-/// Returns `None` when the codec has no decoder configured with
-/// `with_binary_decoder`.
 pub fn apply_decode_binary(
   codec: Codec,
   data data: BitArray,
@@ -293,9 +181,6 @@ pub fn apply_decode_binary(
   }
 }
 
-/// Encode a reply with a codec.
-///
-/// Returns the callback's result unchanged; does not send a frame.
 pub fn apply_encode_reply(
   codec: Codec,
   join_reference join_reference: Option(String),
@@ -307,9 +192,6 @@ pub fn apply_encode_reply(
   codec.encode_reply(join_reference, reference, topic, status, response)
 }
 
-/// Encode a server-initiated push with a codec.
-///
-/// Returns the callback's result unchanged; does not send a frame.
 pub fn apply_encode_push(
   codec: Codec,
   topic topic: String,
@@ -319,9 +201,6 @@ pub fn apply_encode_push(
   codec.encode_push(topic, event, payload)
 }
 
-/// Encode a heartbeat reply with a codec.
-///
-/// Returns the callback's result unchanged; does not send a frame.
 pub fn apply_encode_heartbeat_reply(
   codec: Codec,
   reference reference: Option(String),
@@ -329,11 +208,6 @@ pub fn apply_encode_heartbeat_reply(
   codec.encode_heartbeat_reply(reference)
 }
 
-/// Encode a graceful topic close with a codec, if it has a close encoder.
-///
-/// Returns `None` when the codec has no encoder configured with
-/// `with_close_encoder`. A configured encoder's failure is `Some(Error(error))`,
-/// not `None`. Does not send a frame.
 pub fn apply_encode_close(
   codec: Codec,
   join_reference join_reference: Option(String),
@@ -345,12 +219,6 @@ pub fn apply_encode_close(
   }
 }
 
-/// Encode an abnormal topic termination with a codec, if it has an error
-/// encoder.
-///
-/// Returns `None` when the codec has no encoder configured with
-/// `with_error_encoder`. A configured encoder's failure is `Some(Error(error))`,
-/// not `None`. Does not send a frame.
 pub fn apply_encode_error(
   codec: Codec,
   join_reference join_reference: Option(String),
@@ -362,13 +230,11 @@ pub fn apply_encode_error(
   }
 }
 
-/// Accessor for the codec's text decoder.
 @internal
 pub fn decode_text(codec: Codec) -> fn(String) -> Result(Inbound, DecodeError) {
   codec.decode_text
 }
 
-/// Accessor for the codec's optional binary decoder.
 @internal
 pub fn decode_binary(
   codec: Codec,
@@ -376,7 +242,6 @@ pub fn decode_binary(
   codec.decode_binary
 }
 
-/// Accessor for the codec's reply encoder.
 @internal
 pub fn encode_reply(
   codec: Codec,
@@ -385,7 +250,6 @@ pub fn encode_reply(
   codec.encode_reply
 }
 
-/// Accessor for the codec's push encoder.
 @internal
 pub fn encode_push(
   codec: Codec,
@@ -393,7 +257,6 @@ pub fn encode_push(
   codec.encode_push
 }
 
-/// Accessor for the codec's heartbeat-reply encoder.
 @internal
 pub fn encode_heartbeat_reply(
   codec: Codec,
@@ -401,7 +264,6 @@ pub fn encode_heartbeat_reply(
   codec.encode_heartbeat_reply
 }
 
-/// Accessor for the codec's optional topic-close encoder.
 @internal
 pub fn encode_close(
   codec: Codec,
@@ -409,32 +271,19 @@ pub fn encode_close(
   codec.encode_close
 }
 
-/// Mark a codec's events as topicless.
-///
-/// Some framings, such as Socket.IO-style protocols, do not carry a per-frame
-/// topic. When set, an inbound event whose topic is empty is routed to the
-/// socket's single joined topic. The runtime drops it when the socket has
-/// zero or multiple joins.
-/// Topic-carrying codecs (like the Phoenix codec) must leave this off so
-/// the runtime rejects empty-topic frames instead of inferring a topic.
 pub fn with_topicless_events(codec: Codec) -> Codec {
   Codec(..codec, topicless_events: True)
 }
 
-/// Whether the codec routes events without an explicit topic.
-///
-/// Codec authors can use this to test `with_topicless_events`.
 pub fn uses_topicless_events(codec: Codec) -> Bool {
   codec.topicless_events
 }
 
-/// Accessor for the codec's topicless-events flag.
 @internal
 pub fn topicless_events(codec: Codec) -> Bool {
   codec.topicless_events
 }
 
-/// Accessor for the codec's optional topic-error encoder.
 @internal
 pub fn encode_error(
   codec: Codec,

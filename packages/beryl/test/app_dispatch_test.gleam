@@ -1,6 +1,3 @@
-//// Core app-side dispatch tests (`beryl.supervised`): join accept/reject,
-//// fail-closed unanswered joins, replies, typed `Info` via `Sender`,
-//// duplicate-join replacement, and `Closed` delivery on leave/disconnect.
 
 import app_test_helper
 import beryl
@@ -103,9 +100,6 @@ fn start_join_race(mode: JoinRaceMode) -> beryl.Sockets {
   channels
 }
 
-/// A start system that accepts `room:*`, rejects `secret:*`, ignores
-/// `limbo:*` (leaving the join unanswered), replies ok/error to "echo" and
-/// "fail", pushes on `Info`, and forwards every event to an observer.
 fn start_observed(
   events: process.Subject(socket.Input(AppMessage)),
   senders: process.Subject(socket.Sender(AppMessage)),

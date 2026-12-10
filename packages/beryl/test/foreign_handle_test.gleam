@@ -1,4 +1,3 @@
-//// Real-node handle checks, called by beryl_presence_distributed_test.
 
 import app_test_helper
 import beryl
@@ -18,7 +17,6 @@ import gleeunit/should
 
 const topic = "room:foreign-handle"
 
-/// Handles created on one node by the public constructors.
 pub opaque type Fixture {
   Fixture(
     presence: presence.Presence,
@@ -41,7 +39,6 @@ fn with_name_aliases(
   action: fn() -> Nil,
 ) -> Nil
 
-/// Keep linked fixture supervisors alive until the disposable peer stops.
 pub fn start_fixture() -> Fixture {
   let ready = process.new_subject()
   let _owner =
@@ -80,7 +77,6 @@ pub fn start_fixture() -> Fixture {
   fixture
 }
 
-/// Reject foreign reads and mutations even while matching local names exist.
 pub fn reject_foreign(foreign: Fixture, local: Fixture) -> Nil {
   use <- with_name_aliases(foreign.names, local.names)
   presence.list(foreign.presence, topic) |> should.equal(Error(Nil))
@@ -142,7 +138,6 @@ pub fn reject_foreign(foreign: Fixture, local: Fixture) -> Nil {
   assert_unchanged(local)
 }
 
-/// Each origin's local handle and data still work after foreign operations.
 pub fn assert_unchanged(fixture: Fixture) -> Nil {
   presence.count(fixture.presence, topic) |> should.equal(Ok(1))
   presence.get_by_key(fixture.presence, topic, "intrusion")

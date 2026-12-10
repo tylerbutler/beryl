@@ -1,9 +1,3 @@
-//// Compile-level checks that `beryl/transport/server`'s config builders
-//// instantiate against Ewe's connection body type, and that this package's
-//// documented entry points stay exported.
-////
-//// The builders' behavior and the origin policy are covered once in
-//// `packages/beryl`; only the Ewe-specific instantiation belongs here.
 
 import beryl/transport/server
 import beryl_ewe as ewe_transport

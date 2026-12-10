@@ -1,24 +1,3 @@
-//// Ewe WebSocket transport for beryl
-////
-//// This module provides the bridge between Ewe's native WebSocket handling
-//// and the beryl runtime using Ewe request and response types directly.
-////
-//// It mirrors the `beryl_mist` package: the two transports expose the same
-//// handler API, so an integrator can run beryl sockets on either web server
-//// by choosing the matching transport package.
-////
-//// Transport configuration (path, `on_connect` authentication, origin
-//// policy) lives in `beryl/transport/server`; build a
-//// `server.TransportConfig` with its config builders and pass it to
-//// [`handler`](#handler) or [`upgrade`](#upgrade). This module supplies only
-//// the Ewe-specific glue: the WebSocket upgrade call, frame sending, and
-//// peer IP extraction.
-////
-//// The default origin policy, `beryl/transport/origin.SameAuthority`,
-//// compares host and explicit port, ignores scheme, and admits requests without `Origin`.
-//// It does not normalize default ports or trust forwarded-host headers.
-//// Use `server.with_allowed_origins` for exact scheme/host/port matching;
-//// that policy rejects requests without `Origin`.
 
 import beryl/transport.{type Sockets}
 import beryl/transport/server.{type ConnectionState, type SendRequest}
@@ -31,39 +10,6 @@ import gleam/int
 import gleam/option.{None, Some}
 import gleam/result
 
-/// Upgrade a request to WebSocket if it matches the configured path.
-///
-/// Usage in your Ewe handler:
-/// ```gleam
-/// fn handle_request(http_request: Request(Connection), sockets: Sockets) -> Response(Body) {
-///   use <- ewe_transport.upgrade(http_request, sockets, server.default_config("/socket"))
-///   // Fall through to regular HTTP routing
-///   case request.path_segments(http_request) {
-///     [] -> index_page()
-///     _ -> response.new(404) |> response.set_body(ewe.Empty)
-///   }
-/// }
-/// ```
-///
-/// Path matching, origin policy, `?vsn` version negotiation, connection
-/// limits (per-IP and per beryl system on the current node, rejected with
-/// `429 Too Many Requests`), and the `on_connect` callback use the shared
-/// admission pipeline. See
-/// `beryl/transport/server.upgrade` for the full contract. Enforcement
-/// defaults to the real TCP peer IP; forwarded headers are ignored. Use
-/// `server.with_client_ip_extractor` only with an explicit trusted-proxy
-/// policy. With either per-IP control enabled, address failures reject with
-/// 403 before admission. Without either control, an address is not required.
-///
-/// HTTP/2 extended CONNECT uses Ewe's parsed `:authority` for origin checks
-/// when there is no `Host` header.
-///
-/// Each admitted HTTP/2 WebSocket monitors its captured beryl runtime outside
-/// the frame handler. Failed admission uses the normal close path without
-/// starting this watcher. If the admitted runtime exits, the stream worker is
-/// killed even when a write is blocked by flow control. Ewe resets that stream and discards
-/// its unsent buffered output without closing the shared HTTP/2 connection.
-/// This is runtime-exit cancellation, not a general write deadline.
 pub fn upgrade(
   request: Request(Connection),
   sockets: Sockets,
@@ -119,24 +65,6 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
   }
 }
 
-/// Build a combined request handler that serves both WebSocket upgrades and
-/// regular HTTP from a single Ewe listener.
-///
-/// The returned function inspects and routes each request:
-/// - It passes WebSocket upgrade and CONNECT requests for the socket path to
-///   [`upgrade`](#upgrade), which also runs any `on_connect` callback.
-///   Ewe validates the HTTP/1 handshake or HTTP/2 extended CONNECT protocol.
-/// - It passes all other requests to `http_fallback`. This includes non-upgrade
-///   requests and upgrades for a different path.
-///
-/// This removes the need to write an upgrade guard:
-///
-/// ```gleam
-/// ewe_transport.handler(sockets, server.default_config("/socket"), http_handler)
-/// |> ewe.new
-/// |> ewe.listening(on: 8000)
-/// |> ewe.start
-/// ```
 pub fn handler(
   sockets: Sockets,
   config: server.TransportConfig(Connection),
@@ -152,7 +80,6 @@ pub fn handler(
   }
 }
 
-/// Perform the actual WebSocket upgrade
 fn do_upgrade(
   request: Request(Connection),
   sockets: Sockets,
@@ -228,12 +155,6 @@ fn force_close(owner: process.Pid) -> Result(Nil, server.ForceCloseError) {
   Ok(Nil)
 }
 
-/// Handle incoming WebSocket messages.
-///
-/// Inbound frames run the shared size/rate/decode pipeline; outbound
-/// `SendRequest`s from the runtime are written to the Ewe connection. Ewe
-/// does not deliver a close message to the handler. Normal cleanup runs in
-/// `on_close`; the connection limiter reclaims the slot after a forced exit.
 fn on_message(
   connection: WebsocketConnection,
   state: ConnectionState,

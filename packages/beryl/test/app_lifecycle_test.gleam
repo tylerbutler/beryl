@@ -1,8 +1,3 @@
-//// Core lifecycle contract for app-side dispatch systems (ADR 0002 phase 2,
-//// task 1): eager config validation shared by `start` and `supervised`,
-//// a stable non-generic handle usable before startup, name-backed pre-start
-//// admission/dispatch that degrades to no-ops rather than crashing, and
-//// idempotent `stop`.
 
 import app_test_helper
 import beryl

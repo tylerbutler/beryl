@@ -1,4 +1,3 @@
-//// Atomic frame and byte reservations for one connection's outbound writes.
 
 import gleam/bool
 import gleam/erlang/process
@@ -13,12 +12,10 @@ pub opaque type Budget {
   Budget(state: atomic.Atomic)
 }
 
-/// Create an open budget with no reservations.
 pub fn new() -> Budget {
   Budget(atomic.new())
 }
 
-/// Reserve capacity and send a message when both limits permit it.
 pub fn reserve_and_send(
   budget: Budget,
   subject: process.Subject(message),
@@ -79,7 +76,6 @@ fn close_and_reject(budget: Budget, state: Int) -> Bool {
   False
 }
 
-/// Release one frame and its payload-byte reservation while open.
 pub fn release(budget: Budget, bytes: Int) -> Nil {
   release_from(budget, bytes, atomic.get(budget.state))
 }
@@ -93,7 +89,6 @@ fn release_from(budget: Budget, bytes: Int, state: Int) -> Nil {
   }
 }
 
-/// Close the budget and send one close message.
 pub fn close_and_send(
   budget: Budget,
   subject: process.Subject(message),
@@ -115,7 +110,6 @@ fn close_and_send_from(
   }
 }
 
-/// Close the budget without sending a message.
 pub fn cancel(budget: Budget) -> Nil {
   close_from(budget, atomic.get(budget.state))
 }

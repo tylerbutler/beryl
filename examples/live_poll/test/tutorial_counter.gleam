@@ -6,14 +6,12 @@ pub type CounterMessage {
   Increment
 }
 
-/// Start the teaching counter with no output.
 pub fn counter_init(
   _info: socket.ConnectInfo(CounterMessage),
 ) -> #(Int, List(socket.Effect)) {
   #(0, [])
 }
 
-/// Separate private model changes from replies to client requests.
 pub fn counter_update(
   count: Int,
   input: socket.Input(CounterMessage),

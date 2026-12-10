@@ -8,7 +8,6 @@ import gleam/string
 import glychee/benchmark
 import glychee/configuration
 
-/// Measure completed codec calls after checking all fixture results.
 pub fn main() -> Nil {
   let assert Ok(texts) = fixture.text()
   let binaries = fixture.binary()

@@ -1,36 +1,3 @@
-//// Shared connection admission controls for transports.
-////
-//// Enforces three independent dimensions in a single serialized actor:
-////
-//// - a per-IP ceiling (`max_per_ip`), which throttles a single peer, and
-//// - a per-system total ceiling (`max_total`) on one node, which caps
-////   concurrent connections across every IP so distributed/rotating source
-////   addresses cannot exhaust that system's process, socket, and runtime
-////   budget, and
-//// - a per-IP token bucket, which prevents reconnect churn from repeatedly
-////   refreshing per-connection frame and message bursts.
-////
-//// All three are checked atomically inside `handle_message` on acquire, so
-//// concurrent opens cannot race past either ceiling. A single `Permit` tracks
-//// concurrency dimensions and the same process monitor reclaims both when the
-//// holder dies without releasing. Reservations and rate buckets have separate
-//// rows in an ETS table with an heir. A replacement rebuilds counts and
-//// monitors from those rows, without trusting separately stored totals.
-//// Disconnects release concurrency
-//// capacity without resetting the IP's rate bucket. Idle rate buckets expire
-//// once their allowance has fully refilled.
-////
-//// Cancellation entries live in a manager-owned ordered ETS table. A release
-//// publishes its entry before revoking the token, so interruption cannot lose
-//// cleanup. Recovery visits only these entries, not unrelated live holders.
-//// Rejected and no-op turns leave the checkpoint alone unless a rate bucket
-//// or reservation changed.
-////
-//// A supervised manager creates the private table and gives ownership to the
-//// limiter. It inherits the table when the limiter exits and gives it to the
-//// replacement. A manager failure restarts the limiter with empty state.
-//// State also ends with the enclosing beryl supervisor or node.
-//// An established checkpoint without its marker fails worker initialisation.
 
 import beryl/endpoint
 import beryl/log
@@ -88,12 +55,10 @@ fn reservation_token_active(token: ReservationToken) -> Bool {
   atomic.get(token) != cancelled_token
 }
 
-/// Opaque connection limiter registry.
 pub opaque type ConnectionLimiter {
   ConnectionLimiter(subject: Subject(Message), name: process.Name(Message))
 }
 
-/// A checked-out connection slot. Release it when the socket closes.
 pub opaque type Permit {
   Permit(
     limiter: ConnectionLimiter,
@@ -224,22 +189,13 @@ type State {
     draining: Bool,
     checkpoint: CheckpointTable,
     checkpoint_changes: List(CheckpointChange),
-    /// Per-IP ceiling; 0 disables the per-IP check.
     max_per_ip: Int,
-    /// Per-system ceiling across all IPs; 0 disables the total check.
     max_total: Int,
-    /// Per-IP connection-attempt rate limit; `None` disables it.
     connection_rate: Option(rate_limit.RateLimitConfig),
-    /// Idle buckets can be dropped without refreshing their allowance after
-    /// this duration because they have naturally refilled to capacity.
     bucket_ttl_ns: Int,
-    /// Live connection count across every IP, checked against `max_total`.
     total: Int,
     counts: Dict(String, Int),
     rate_buckets: Dict(String, RateBucket),
-    /// Every acquired reservation has an owner and monitor. The unique
-    /// reservation identity keeps release, cancellation, and transfer
-    /// idempotent when their messages race.
     reservations: Dict(reference.Reference, Reservation),
     monitors: Dict(Monitor, reference.Reference),
     cancellations: CancellationTable,
@@ -534,7 +490,6 @@ fn handle_checkpoint_message(
   }
 }
 
-/// Start the supervised owner that retains the checkpoint between workers.
 @internal
 pub fn start_checkpoint_manager(
   name: process.Name(CheckpointMessage),
@@ -589,7 +544,6 @@ pub fn start_checkpoint_manager(
   |> actor.start
 }
 
-/// Claim ownership for one worker incarnation.
 @internal
 pub fn claim_checkpoint(
   manager: Subject(CheckpointMessage),
@@ -665,7 +619,6 @@ fn receive_cancellations(
   received
 }
 
-/// Construct the manager and limiter's shared restart boundary.
 @internal
 pub fn supervised(
   max_per_ip: Int,
@@ -944,8 +897,6 @@ fn schedule_sweep(
   }
 }
 
-/// Transfer a reservation to the connection process. Monitor the new owner
-/// before dropping the old monitor so the reservation is never unowned.
 fn bind_holder(
   state: State,
   reservation: reference.Reference,
@@ -1038,9 +989,6 @@ fn persist_cancelled_holders(state: State) -> Result(State, CheckpointError) {
   persist_if_changed(recovered, recovered.total != state.total)
 }
 
-/// Reclaim a slot in both dimensions: decrement the per-system total and the
-/// per-IP count. Every acquire increments both, so every release (explicit or
-/// via a holder's death) decrements both symmetrically.
 fn release_slot(state: State, ip: String) -> State {
   let total = int.max(state.total - 1, 0)
   case dict.get(state.counts, ip) {
@@ -1229,14 +1177,11 @@ pub fn from_name(name: process.Name(Message)) -> ConnectionLimiter {
   ConnectionLimiter(subject: process.named_subject(name), name: name)
 }
 
-/// The pid of the limiter process, if it is currently running. Used by the
-/// runtime subtree teardown to wait for the limiter to terminate.
 @internal
 pub fn pid(limiter: ConnectionLimiter) -> Result(Pid, Nil) {
   process.subject_owner(limiter.subject)
 }
 
-/// Inspect pending admission without sending a message to the limiter.
 @internal
 pub fn queue_snapshot(
   limiter: ConnectionLimiter,
@@ -1250,12 +1195,10 @@ pub fn enabled(max_per_ip: Int, max_total: Int, connection_rate: Int) -> Bool {
   max_per_ip > 0 || max_total > 0 || connection_rate > 0
 }
 
-/// Acquire a connection slot, failing when the IP already has too many sockets.
 fn acquire(limiter: ConnectionLimiter, ip: String) -> Result(Permit, Nil) {
   request(limiter, ip)
 }
 
-/// Acquire from an optional limiter. `None` means unlimited.
 pub fn acquire_optional(
   limiter: Option(ConnectionLimiter),
   ip: String,
@@ -1266,8 +1209,6 @@ pub fn acquire_optional(
   }
 }
 
-/// Bind a permit to the calling process (the long-lived connection process),
-/// so its slot is reclaimed if that process dies without releasing.
 fn bind(permit: Permit, after_cancel: fn() -> Nil) -> Result(Nil, Nil) {
   let outcome = bind_request(permit)
   case outcome {
@@ -1293,12 +1234,10 @@ fn bind_request(permit: Permit) -> Result(Nil, Nil) {
   }
 }
 
-/// Bind a slot to the calling process if one was acquired.
 pub fn bind_optional(permit: Option(Permit)) -> Result(Nil, Nil) {
   bind_optional_with_cancel_hook(permit, fn() { Nil })
 }
 
-/// Test hook for interruption after failed-bind cancellation, before notification.
 @internal
 pub fn bind_optional_with_cancel_hook(
   permit: Option(Permit),
@@ -1310,7 +1249,6 @@ pub fn bind_optional_with_cancel_hook(
   }
 }
 
-/// Test hook for interruption after release cancellation, before notification.
 @internal
 pub fn release_with_cancel_hook(
   permit: Permit,
@@ -1345,7 +1283,6 @@ fn notify_release(permit: Permit, after_cancel: fn() -> Nil) -> Nil {
   }
 }
 
-/// Release a slot if one was acquired.
 pub fn release_optional(permit: Option(Permit)) -> Nil {
   case permit {
     Some(permit) -> release_with_cancel_hook(permit, fn() { Nil })

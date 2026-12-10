@@ -1,7 +1,3 @@
-//// Integration tests for the combined `mist_transport.handler`.
-////
-//// These spin up a real Mist listener so we can verify how the composed
-//// handler routes WebSocket upgrades versus plain HTTP requests.
 
 import app_test_helper
 import beryl
@@ -213,9 +209,6 @@ fn start_channels() -> beryl.Sockets {
   start_app_system(beryl.config(wire.phoenix_codec()))
 }
 
-/// Start a minimal app-side dispatch system for transport-edge tests. The
-/// `update` never dispatches anything — these tests exercise upgrade, origin,
-/// connection-limit, frame-size, and flood-shedding behaviour, not routing.
 fn start_app_system(config: beryl.Config) -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start(

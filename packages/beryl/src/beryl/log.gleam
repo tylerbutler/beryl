@@ -1,9 +1,3 @@
-//// Internal logging shim over `palabres`.
-////
-//// Not part of the public API. Provides a thin, named-logger call surface
-//// (`logger |> log.debug(message, metadata)`) with a local minimum level.
-//// The host application owns OTP Logger configuration and applies its own
-//// filters after beryl's local threshold.
 
 import gleam/bit_array
 import gleam/bool
@@ -14,7 +8,6 @@ import palabres
 @external(erlang, "beryl_ffi", "logging_debug_enabled")
 fn host_debug_enabled() -> Bool
 
-/// Logging verbosity for beryl diagnostics.
 pub type Level {
   Debug
   Info
@@ -22,17 +15,14 @@ pub type Level {
   ErrorLevel
 }
 
-/// A named logger with a local threshold.
 pub opaque type Logger {
   Logger(name: String, minimum: Level)
 }
 
-/// Create a named logger that defers filtering to the host application.
 pub fn new(name: String) -> Logger {
   Logger(name, Debug)
 }
 
-/// Set this logger's minimum level without changing OTP Logger.
 pub fn with_level(logger: Logger, minimum: Level) -> Logger {
   Logger(..logger, minimum:)
 }
@@ -77,14 +67,10 @@ fn apply_metadata(builder: palabres.Log, metadata: Metadata) -> palabres.Log {
   palabres.string(builder, key, value)
 }
 
-/// Emit a debug-level log.
 pub fn debug(logger: Logger, message: String, metadata: Metadata) -> Nil {
   debug_lazy(logger, message, fn() { metadata })
 }
 
-/// Construct debug metadata only when local and host levels permit debug.
-///
-/// Host primary and handler filters still apply at emission.
 pub fn debug_lazy(
   logger: Logger,
   message: String,
@@ -95,7 +81,6 @@ pub fn debug_lazy(
   emit(logger, Debug, message, metadata())
 }
 
-/// Log an expected client rejection at debug with length-limited string fields.
 pub fn rejection(
   logger: Logger,
   message: String,
@@ -104,10 +89,6 @@ pub fn rejection(
   debug_lazy(logger, message, metadata)
 }
 
-/// Sanitize a diagnostic field and bound it to 256 UTF-8 bytes.
-///
-/// C0, DEL, and C1 controls become `?`. Truncated text ends in `...`, included
-/// in the byte limit. Scanning stops at the limit, even inside a grapheme.
 pub fn field(text: String) -> String {
   let limit = case string.byte_size(text) > 256 {
     True -> 253
@@ -139,17 +120,14 @@ fn field_prefix(
   }
 }
 
-/// Emit an info-level log.
 pub fn info(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, Info, message, metadata)
 }
 
-/// Emit a warning-level log.
 pub fn warn(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, Warn, message, metadata)
 }
 
-/// Emit an error-level log.
 pub fn error(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, ErrorLevel, message, metadata)
 }

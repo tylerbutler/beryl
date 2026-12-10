@@ -1,7 +1,3 @@
-//// Opt-in router-only reduction fixture. Run with `gleam run -m
-//// runtime_cleanup_workload`, not as part of the ordinary test suite.
-//// No wall-clock/capacity claims. All setup and global verification are
-//// deliberately outside the measured interval.
 
 import app_test_helper
 import beryl
@@ -90,7 +86,6 @@ fn with_cleanup(action: fn() -> value, cleanup: fn() -> Nil) -> value
 @external(erlang, "beryl_runtime_cleanup_test_ffi", "metadata")
 fn metadata() -> #(String, String, String, String, Int, Int, Int, Int)
 
-/// Fixed, finite default workload; repeats are independent fresh apps.
 pub fn default_config() -> Config {
   Config(
     populations: [0, 100, 1000],
@@ -103,8 +98,6 @@ pub fn default_config() -> Config {
   )
 }
 
-/// Start a linked fixture app and always stop its complete supervisor tree.
-/// Init may be gated by a regression; ordinary workload init is trivial.
 pub fn with_fixture(
   telemetry_enabled: Bool,
   init: fn(socket.ConnectInfo(Nil)) -> #(Nil, List(socket.Effect)),
@@ -134,8 +127,6 @@ pub fn with_fixture(
   })
 }
 
-/// Every socket has a dedicated, linked admission owner. Exit it normally
-/// through its private subject, or explicitly stop it after another lifecycle.
 pub fn connect(fixture: Fixture, id: String) -> Connection {
   let frames = process.new_subject()
   let ready = process.new_subject()
@@ -168,7 +159,6 @@ pub fn connect(fixture: Fixture, id: String) -> Connection {
 @external(erlang, "beryl_test_process_ffi", "socket_actor")
 fn socket_actor(router: process.Pid, id: String) -> process.Pid
 
-/// Join using the real transport path and consume its exact per-socket reply.
 pub fn join(fixture: Fixture, connection: Connection, topic: String) -> Nil {
   app_test_helper.join_ok(
     fixture.sockets,
@@ -180,7 +170,6 @@ pub fn join(fixture: Fixture, connection: Connection, topic: String) -> Nil {
   )
 }
 
-/// Read exact counts only outside reduction intervals.
 pub fn counts(fixture: Fixture) -> #(Int, Int, Int) {
   let assert Ok(value) = snapshot.get(fixture.sockets)
   #(
@@ -190,13 +179,11 @@ pub fn counts(fixture: Fixture) -> #(Int, Int, Int) {
   )
 }
 
-/// Wait for eventual index publication and then assert exact counts.
 pub fn await_counts(fixture: Fixture, expected: #(Int, Int, Int)) -> Nil {
   test_helper.wait_until(fn() { counts(fixture) == expected }, 3000, 2)
   counts(fixture) |> should.equal(expected)
 }
 
-/// Stop and reap the dedicated owner; consume only its correlated monitor.
 pub fn stop_owner(connection: Connection) -> Nil {
   process.send(connection.owner_stop, Nil)
   process.new_selector()
@@ -206,9 +193,6 @@ pub fn stop_owner(connection: Connection) -> Nil {
   process.demonitor_process(connection.owner_monitor)
 }
 
-/// Observe each real terminal target removal using only batch-local ETS rows.
-/// OTP suspension afterwards is the completion barrier: it can be handled
-/// only AFTER the currently executing runtime callback returns.
 pub fn await_removed(fixture: Fixture, connections: List(Connection)) -> Nil {
   test_helper.wait_until(
     fn() {
@@ -404,9 +388,6 @@ fn sample_json(sample: Sample) -> json.Json {
   ])
 }
 
-/// Emit raw data before asserting the PRESELECTED growth bound. No automatic
-/// retries, adaptive allowance, or changing the bound after observing data.
-/// Config accepts odd repeats 3..9, batch 1..8, and sorted populations 0..1000.
 pub fn run(config: Config) -> Nil {
   should.be_true(
     config.repeats >= 3 && config.repeats <= 9 && config.repeats % 2 == 1,
@@ -484,7 +465,6 @@ pub fn run(config: Config) -> Nil {
   })
 }
 
-/// Runnable opt-in entry point; the unit test runner does not discover it.
 pub fn main() -> Nil {
   run(default_config())
 }

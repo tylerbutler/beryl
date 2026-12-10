@@ -1,7 +1,3 @@
-//// Binary frame parity for app-side dispatch: codecs without a binary
-//// decoder fan raw frames out as one `Binary` event per joined topic in
-//// sorted topic order; codecs with a binary decoder route the decoded
-//// message through normal dispatch.
 
 import app_test_helper
 import beryl
@@ -12,8 +8,6 @@ import beryl/wire/codec
 import gleam/erlang/process
 import gleeunit/should
 
-/// The Phoenix framing minus its binary decoder, so raw binary frames use
-/// the per-topic fan-out path.
 fn text_only_codec() -> codec.Codec {
   let phoenix = wire.phoenix_codec()
   codec.new(

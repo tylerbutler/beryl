@@ -1,8 +1,3 @@
-//// Presence effects: `PresenceTrack`/`PresenceUntrack` update the actor
-//// and broadcast `presence_diff`s; `PushPresence`/`BroadcastPresence`
-//// encode their snapshot at apply time (after earlier presence effects in
-//// the same list); leftover tracked keys are auto-untracked when their
-//// topic closes.
 
 import app_test_helper
 import beryl
@@ -25,17 +20,12 @@ pub fn main() -> Nil {
   unitest.main()
 }
 
-/// Encode presence entries as `{session_id: meta}` — the examples'
-/// `presence_list` format.
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
   json.object(
     list.map(entries, fn(entry) { #(entry.session_id, entry.metadata) }),
   )
 }
 
-/// Joins track the socket under "user:1" and broadcast an apply-time
-/// snapshot; "untrack" untracks and re-broadcasts; "who" pushes a snapshot
-/// to the requesting socket only.
 fn start_system(presence_handle: presence.Presence) -> beryl.Sockets {
   start_system_with_metadata(
     presence_handle,

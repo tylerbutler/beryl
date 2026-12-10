@@ -1,7 +1,3 @@
-//// `KickTopic` and `Stop` follow-ups: kicks deliver `Closed(Shutdown)`
-//// and terminal frames after the current effects list; kick chains from
-//// `Closed` handling terminate; `Stop` tears down the whole socket and
-//// invokes the transport closer.
 
 import app_test_helper
 import beryl
@@ -13,8 +9,6 @@ import gleam/option.{None}
 import gleam/string
 import gleeunit/should
 
-/// Joins accepted for all topics. "kick_b" kicks room:b; a Closed for
-/// room:b kicks room:c (a kick chain); "stop" stops the socket.
 fn start_system(events: process.Subject(socket.Input(Nil))) -> beryl.Sockets {
   let assert Ok(channels) =
     app_test_helper.start_app(

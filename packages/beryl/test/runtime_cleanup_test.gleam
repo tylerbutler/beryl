@@ -1,5 +1,3 @@
-//// Focused router-index regressions. Existing ownership, permit reuse,
-//// factory-crash and ordered-disconnect tests remain the broader coverage.
 
 import app_test_helper
 import beryl
@@ -108,8 +106,6 @@ fn assert_current_monitors(
   )
 }
 
-/// Own shared/exclusive memberships disappear; unrelated and healthy sockets
-/// retain exact counts and real delivery after normal close or actor Down.
 pub fn shared_exclusive_unrelated_cleanup_test() -> Nil {
   list.each([False, True], fn(kill_actor) {
     test_helper.with_isolated_caller(15_000, fn() {
@@ -156,8 +152,6 @@ pub fn shared_exclusive_unrelated_cleanup_test() -> Nil {
   })
 }
 
-/// Real publication rejection, not a fabricated reverse-index inconsistency:
-/// fill router admission, then execute phx_leave on the real socket actor.
 pub fn rejected_index_leave_is_swept_at_terminal_cleanup_test() -> Nil {
   use <- unitest.tag("serial")
   test_helper.with_isolated_caller(15_000, fn() {
@@ -202,8 +196,6 @@ pub fn rejected_index_leave_is_swept_at_terminal_cleanup_test() -> Nil {
   })
 }
 
-/// A delayed queued join can cross a real actor Down in either scheduling
-/// order. Terminal removal or the existing ID/PID guard must erase/ignore it.
 pub fn queued_index_join_crossing_down_test() -> Nil {
   use <- unitest.tag("serial")
   test_helper.with_isolated_caller(15_000, fn() {
@@ -280,8 +272,6 @@ pub fn queued_index_join_crossing_down_test() -> Nil {
   })
 }
 
-/// An owner Down for a claimed admission closes normally; an owner that
-/// abandons a still-blocked init cancels it. Both monitor entries are removed.
 pub fn both_monitor_kinds_restore_baseline_test() -> Nil {
   use <- unitest.tag("serial")
   test_helper.with_isolated_caller(15_000, fn() {
@@ -336,8 +326,6 @@ pub fn both_monitor_kinds_restore_baseline_test() -> Nil {
   })
 }
 
-/// Factory death kills real joined children. Router monitor dictionaries and
-/// topics return to empty before recovered factory admits the same socket IDs.
 pub fn joined_factory_crash_restores_monitor_index_and_reuses_ids_test() -> Nil {
   use <- unitest.tag("serial")
   test_helper.with_isolated_caller(15_000, fn() {
@@ -411,8 +399,6 @@ pub fn joined_factory_crash_restores_monitor_index_and_reuses_ids_test() -> Nil 
   })
 }
 
-/// The dead actor cannot report telemetry: the router counts its OWN two
-/// topics exactly once, and duplicate/late terminal notifications do not emit.
 pub fn abnormal_telemetry_counts_own_memberships_once_test() -> Nil {
   use <- unitest.tag("serial")
   test_helper.with_isolated_caller(15_000, fn() {

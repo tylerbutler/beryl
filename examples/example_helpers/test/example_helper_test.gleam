@@ -552,7 +552,6 @@ pub fn shutdown_unavailable_worker_returns_error_to_live_caller_test() -> Nil {
   session_presence.store_is_alive(tracker) |> should.be_false
 }
 
-/// ETS must return only the two target payload rows at either fixture size.
 pub fn snapshot_copy_work_is_independent_of_unrelated_payloads_test() -> Nil {
   list.each([#(32, 4), #(32, 64), #(128, 4), #(128, 64)], fn(fixture) {
     let #(rows, copied_rows) = snapshot_copy_work(fixture.0, fixture.1)
@@ -561,7 +560,6 @@ pub fn snapshot_copy_work_is_independent_of_unrelated_payloads_test() -> Nil {
   })
 }
 
-/// Keep topic isolation, replacement, cleanup, and missing-table failures.
 pub fn snapshot_native_contract_test() -> Nil {
   snapshot_contract() |> should.equal(Nil)
 }

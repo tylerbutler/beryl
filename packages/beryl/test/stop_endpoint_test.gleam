@@ -1,4 +1,3 @@
-//// A stop must keep the runtime endpoint it captured, even across a restart.
 
 import app_test_helper
 import beryl
@@ -25,7 +24,6 @@ fn with_replacement(
   stop: fn() -> result,
 ) -> #(result, Int, Bool, Bool)
 
-/// Restart between capture/monitor and send, not before endpoint capture.
 pub fn stop_does_not_follow_restarted_runtime_test() -> Nil {
   use <- unitest.tag("serial")
   use <- test_helper.with_isolated_caller(15_000)

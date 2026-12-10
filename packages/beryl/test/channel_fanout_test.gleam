@@ -1,11 +1,3 @@
-//// Fan-out scope: `push` is for the socket that asked, `broadcast`
-//// reaches every socket on the topic, and `broadcast_from` reaches every
-//// socket *except* the one whose callback ran — all on the channel's own
-//// topic, and all in the order the actions were added.
-////
-//// The single-socket action tests can only observe an absence for
-//// `broadcast_from`; these run two sockets, so the exclusion is proved by
-//// what the other socket actually receives.
 
 import beryl
 import beryl/channel
@@ -15,7 +7,6 @@ import gleam/json
 import gleam/string
 import gleeunit/should
 
-/// A channel that fans one message out through all three send scopes.
 fn fanout_handler() -> channel.Handler {
   channel.handler("room:*", fn(_context) {
     channel.accept(Nil)

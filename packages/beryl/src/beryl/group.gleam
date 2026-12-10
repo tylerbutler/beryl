@@ -1,24 +1,3 @@
-//// Topic groups
-////
-//// Groups organize topics for broadcasts to several topics at once, such as
-//// every channel in a team or a system-wide notification.
-////
-//// Groups are independent of the beryl runtime and run under your
-//// application's supervision tree.
-////
-//// ## Example
-////
-//// ```gleam
-//// let #(groups, groups_specification) = group.supervised()
-//// let assert Ok(_root) =
-////   static_supervisor.new(static_supervisor.OneForOne)
-////   |> static_supervisor.add(groups_specification)
-////   |> static_supervisor.start()
-//// let assert Ok(Nil) = group.create(groups, "team:engineering")
-//// let assert Ok(Nil) = group.add(groups, "team:engineering", "room:frontend")
-//// let assert Ok(Nil) = group.add(groups, "team:engineering", "room:backend")
-//// group.broadcast(groups, channels, "team:engineering", "announce", payload)
-//// ```
 
 import beryl
 import beryl/error
@@ -34,45 +13,22 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/set.{type Set}
 
-/// A running groups instance.
-///
-/// This handle is opaque. Callers cannot forge the actor subject or depend
-/// on its runtime representation.
-///
-/// ## Node affinity
-///
-/// The handle's origin is checked before resolving its registered subject. Keep a
-/// `Groups` handle on the node where its child specification runs. Calls from
-/// another BEAM node cannot reach the owning actor. All public operations,
-/// including `broadcast`, return a typed call failure if the actor is
-/// unavailable or the call times out.
 pub opaque type Groups {
   Groups(origin: process.Pid, subject: Subject(Message), call_timeout_ms: Int)
 }
 
-/// Configuration for starting a groups actor.
-///
-/// Build configs with `default_config` and the `with_*` functions.
 pub opaque type Config {
   Config(call_timeout_ms: Int)
 }
 
-/// Errors from group operations.
 pub type GroupError {
-  /// The group already exists.
   GroupAlreadyExists(name: String)
-  /// The group was not found.
   GroupNotFound(name: String)
-  /// The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
   GroupCallFailed(error.CallError)
 }
 
-/// A group lookup or one topic's local broadcast admission failed.
 pub type BroadcastError {
   GroupLookupFailed(GroupError)
-  /// Earlier topics were admitted to the router, not necessarily received by clients.
-  /// The rejected topic and remaining topics were not admitted. `remaining_topics`
-  /// preserves the original traversal order and excludes `rejected_topic`.
   BroadcastRejected(
     admitted_topics: Int,
     rejected_topic: String,
@@ -81,7 +37,6 @@ pub type BroadcastError {
   )
 }
 
-/// Messages that the groups actor handles.
 pub opaque type Message {
   Create(name: String, reply: Subject(Result(Nil, GroupError)))
   Delete(name: String, reply: Subject(Result(Nil, GroupError)))
@@ -99,26 +54,14 @@ pub opaque type Message {
   ListGroups(reply: Subject(List(String)))
 }
 
-/// Internal state
 type State {
   State(groups: Dict(String, Set(String)))
 }
 
-/// Build a groups configuration with a 5-second actor call timeout.
 pub fn default_config() -> Config {
   Config(call_timeout_ms: 5000)
 }
 
-/// Set the timeout for synchronous group operations, in milliseconds.
-///
-/// This applies to `create`, `delete`, `add`, `remove`, `topics`, and
-/// `list_groups`. These functions return `GroupCallFailed` if no reply arrives
-/// in time. The caller retains no monitor and receives no late reply.
-/// A timed-out mutation may still be applied.
-///
-/// The supported range is 1..4_294_967_295 ms. Other values are retained in
-/// the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
-/// before constructing or sending a request.
 pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   // Exhaustive destructuring makes new fields a compile-time obligation;
   // record update warns when Config has only one field.
@@ -126,12 +69,6 @@ pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   Config(call_timeout_ms: timeout_milliseconds)
 }
 
-/// Build the supervised groups actor with the default configuration.
-///
-/// Add the returned child specification to your application's supervisor.
-/// The returned handle is name-backed, so it reaches the replacement actor
-/// after a supervised restart. Group definitions are in-memory state and are
-/// reset by a restart.
 pub fn supervised() -> #(
   Groups,
   supervision.ChildSpecification(Subject(Message)),
@@ -139,7 +76,6 @@ pub fn supervised() -> #(
   supervised_with_config(default_config())
 }
 
-/// Build the supervised groups actor with a custom configuration.
 pub fn supervised_with_config(
   config: Config,
 ) -> #(Groups, supervision.ChildSpecification(Subject(Message))) {
@@ -205,26 +141,14 @@ fn call_operation(
   |> result.flatten
 }
 
-/// Create a named group.
-///
-/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
-/// configured call timeout (5 seconds by default).
 pub fn create(groups: Groups, name: String) -> Result(Nil, GroupError) {
   call_operation(groups, fn(reply) { Create(name, reply) })
 }
 
-/// Delete a group.
-///
-/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
-/// configured call timeout (5 seconds by default).
 pub fn delete(groups: Groups, name: String) -> Result(Nil, GroupError) {
   call_operation(groups, fn(reply) { Delete(name, reply) })
 }
 
-/// Add a topic to a group.
-///
-/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
-/// configured call timeout (5 seconds by default).
 pub fn add(
   groups: Groups,
   group_name: String,
@@ -233,10 +157,6 @@ pub fn add(
   call_operation(groups, fn(reply) { Add(group_name, topic, reply) })
 }
 
-/// Remove a topic from a group.
-///
-/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
-/// configured call timeout (5 seconds by default).
 pub fn remove(
   groups: Groups,
   group_name: String,
@@ -245,10 +165,6 @@ pub fn remove(
   call_operation(groups, fn(reply) { Remove(group_name, topic, reply) })
 }
 
-/// Return all topics in a group.
-///
-/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
-/// configured call timeout (5 seconds by default).
 pub fn topics(
   groups: Groups,
   group_name: String,
@@ -256,10 +172,6 @@ pub fn topics(
   call_operation(groups, fn(reply) { GetTopics(group_name, reply) })
 }
 
-/// Return all group names.
-///
-/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
-/// configured call timeout (5 seconds by default).
 pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
   use <- bool.guard(
     when: !pubsub_native.is_local_pid(groups.origin),
@@ -269,21 +181,6 @@ pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
   |> result.map_error(GroupCallFailed)
 }
 
-/// Broadcast a message to all topics in a group.
-///
-/// This function sends the message to each topic through `beryl.broadcast`.
-/// The groups actor performs the topic lookup. The caller performs the
-/// fan-out. A missing group returns `GroupLookupFailed`. On admission failure,
-/// `BroadcastRejected` reports the number of earlier topics admitted, the rejected
-/// topic, and the not-yet-attempted topics from the original traversal. Those
-/// earlier admissions remain valid; fan-out is not transactional. To retry only
-/// the remainder, call `beryl.broadcast` for `[rejected_topic, ..remaining_topics]`
-/// with the same event and payload. Do not look up the group again: its membership
-/// may have changed, and retrying the full group can duplicate earlier admissions.
-///
-/// Success means router admission, not receipt by clients. An empty group succeeds.
-///
-/// Actor-call failures are returned inside `GroupLookupFailed`.
 pub fn broadcast(
   groups: Groups,
   channels: beryl.Sockets,

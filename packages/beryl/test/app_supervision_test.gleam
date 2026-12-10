@@ -1,11 +1,3 @@
-//// Nested-subtree lifecycle semantics for app-side dispatch systems
-//// (ADR 0002 phase 2, task 2): the beryl runtime is a significant transient
-//// child under a one-for-one subtree with `auto_shutdown`, so a graceful
-//// `beryl.stop` tears down only beryl's subtree (runtime + optional limiter)
-//// without restarting under, or disturbing, an embedding application's parent
-//// and sibling children. A runtime crash restarts dispatch under the same
-//// handle while the limiter survives, and connection owners that monitor the
-//// accepting runtime close when it dies.
 
 import app_heartbeat_test
 import app_test_helper
@@ -1733,8 +1725,6 @@ pub fn stop_drains_socket_actors_before_stopping_the_factory_test() -> Nil {
   beryl.app_socket_factory_pid(sockets) |> should.be_error
 }
 
-/// Regression #759: the last actor's terminal signal must not overtake its
-/// accepted teardown outputs, even when all three wait in the router queue.
 pub fn stop_drains_last_socket_broadcasts_before_completion_test() -> Nil {
   use <- unitest.tag("serial")
   list.each([False, True], check_last_socket_broadcast_drain)
