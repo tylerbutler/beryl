@@ -883,7 +883,6 @@ pub fn late_invalid_replacement_does_not_leak_or_sweep_other_presences_test() ->
   let assert Ok(public_ref) =
     presence.track(handle, "room:a", "user:s1", "s1", meta("public"))
   next_diff(diffs) |> should.equal(#([public_ref], []))
-  let assert Ok(baseline) = presence.queue_snapshot(handle)
 
   // Hold another mutation so the invalid replacement is queued at timeout.
   arm(gate)
@@ -904,25 +903,23 @@ pub fn late_invalid_replacement_does_not_leak_or_sweep_other_presences_test() ->
   await_entered(entered)
   next_diff(diffs) |> should.equal(#([], []))
   app_test_helper.push(channels, "s1", "room:a", "invalid", "r-late")
-  test_helper.wait_until(
-    fn() {
-      let assert Ok(queue) = presence.queue_snapshot(handle)
-      queue.items == baseline.items + 2
-    },
-    1000,
-    5,
-  )
   let assert Ok(leave) = process.receive(frames, 2000)
   phx_ref_of(leave, "leaves") |> should.equal(runtime_ref)
   app_test_helper.recv(frames)
   |> string.contains("presence_list")
   |> should.be_true
+
+  // The gate holds the blocker in flight through the timeout. The queue
+  // still charges the blocker, the queued replacement, and socket cleanup.
+  let assert Ok(blocked) = presence.queue_snapshot(handle)
+  blocked.items |> should.equal(3)
   release(gate)
   let assert Ok(Ok(blocker_ref)) = process.receive(blocker_done, 2000)
   test_helper.wait_until(
     fn() {
       let assert Ok(queue) = presence.queue_snapshot(handle)
-      queue.items == baseline.items
+      // Only the socket's cleanup reservation remains.
+      queue.items == 1
     },
     1000,
     5,
