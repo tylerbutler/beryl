@@ -218,7 +218,7 @@ runtimes on the same node in the application's PubSub scope. Both scopes use
 the same Phoenix frames and PubSub wire tuple.
 
 Custom `on_diff` callbacks must preserve `diff_scope`. See
-[sending presence diffs](/guides/presence/#send-phoenix-compatible-presence_diff-events).
+[Send `presence_diff` events](/guides/presence/#send-presence_diff-events).
 
 ### Partitions
 
