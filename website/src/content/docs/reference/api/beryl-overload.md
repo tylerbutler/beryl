@@ -1,6 +1,6 @@
 ---
 title: "beryl/overload"
-description: "Work-queue boundaries, admission errors, occupancy snapshots, and capacity limits for overload protection across `beryl`."
+description: "Work-queue boundaries, admission errors, occupancy snapshots, and capacity limits for overload protection across beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -15,7 +15,11 @@ tableOfContents:
 <div class="api-reference-marker" aria-hidden="true"></div>
 
 Work-queue boundaries, admission errors, occupancy snapshots, and capacity
- limits for overload protection across `beryl`.
+ limits for overload protection across beryl.
+
+ Counts include queued and executing work. Accounted payload bytes are not
+ a measurement of BEAM heap memory. Typed messages, closures, application
+ state, raw PubSub delivery, and transport buffers are outside byte limits.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -120,7 +124,7 @@ Identifies which queue or batch boundary rejected work or reported
 RouterQueue
 ```
 
-Shared app-dispatch router queue.
+Work awaiting or executing runtime routing.
 
 ##### `SocketQueue`
 
@@ -128,7 +132,7 @@ Shared app-dispatch router queue.
 SocketQueue
 ```
 
-Per-socket inbox queue.
+Work retained for one socket, including suspended work and reports.
 
 ##### `WorkerQueue`
 
@@ -136,7 +140,7 @@ Per-socket inbox queue.
 WorkerQueue
 ```
 
-Per-channel worker queue.
+Input retained for a topic worker.
 
 ##### `PresenceQueue`
 
@@ -144,7 +148,7 @@ Per-channel worker queue.
 PresenceQueue
 ```
 
-Presence actor work queue.
+Presence mutations awaiting or executing application.
 
 ##### `ConnectionQueue`
 
@@ -152,7 +156,7 @@ Presence actor work queue.
 ConnectionQueue
 ```
 
-Per-connection outbound frame queue.
+Connection admission work, including reserved cancellation work.
 
 ##### `CallbackBatch`
 
@@ -160,7 +164,7 @@ Per-connection outbound frame queue.
 CallbackBatch
 ```
 
-Batch of callback effects returned from one update step.
+The complete set of effects returned by one application callback.
 
 <div class="api-entry-anchor" id="api-type-callerror" aria-hidden="true"></div>
 
@@ -175,7 +179,10 @@ pub type CallError {
 }
 ```
 
-Errors returned by synchronous calls backed by an admission-controlled queue.
+A time-limited request failed before admission or while awaiting completion.
+
+ Exhaustive matches must include `RequestInvalidTimeout`. Internal callers
+ with fixed valid timeouts must still preserve this error when forwarding it.
 
 #### Constructors
 
@@ -209,7 +216,7 @@ The owning process exited or became unreachable while handling the call.
 RequestInvalidTimeout(timeout_milliseconds: Int)
 ```
 
-The caller supplied a non-positive timeout value.
+A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
 
 <div class="api-entry-anchor" id="api-type-limiterror" aria-hidden="true"></div>
 
@@ -222,7 +229,7 @@ pub type LimitError {
 }
 ```
 
-Validation errors returned by `limits`.
+A queue limit must be positive.
 
 #### Constructors
 
@@ -273,7 +280,30 @@ pub type Occupancy {
 }
 ```
 
-Point-in-time queue usage and rejection counters for a single `Boundary`.
+Owner-independent accounting. Bytes exclude opaque function environments.
+ `cancelled` counts removed pending work and reclaimed abandoned reservations.
+ Age is in milliseconds.
+
+#### Constructors
+
+##### `Occupancy`
+
+```gleam
+Occupancy(
+  boundary: Boundary,
+  items: Int,
+  bytes: Int,
+  max_items: Int,
+  max_bytes: Int,
+  high_items: Int,
+  high_bytes: Int,
+  rejected: Int,
+  cancelled: Int,
+  oldest_age_milliseconds: Int
+)
+```
+
+A snapshot of current counts and cumulative queue statistics.
 
 ## Functions
 

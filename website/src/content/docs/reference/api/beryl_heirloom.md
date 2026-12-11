@@ -197,7 +197,7 @@ The table name is not valid UTF-8 or exceeds 255 Unicode code points.
 InvalidHeir
 ```
 
-The configured heir is not a live process on the local node.
+The configured heir is not a live local process or ETS rejected it.
 
 ##### `InvalidOptions`
 
@@ -221,7 +221,7 @@ pub type Heir(a) {
 }
 ```
 
-Heir configuration used when the table owner exits.
+The process that inherits a table when its owner exits.
 
 #### Constructors
 
@@ -242,7 +242,7 @@ Heir(
 )
 ```
 
-Transfers ownership to `process` with `data` when the owner exits.
+Transfer ownership to a live local process when the owner exits.
 
 <div class="api-entry-anchor" id="api-type-ownershiperror" aria-hidden="true"></div>
 
@@ -285,7 +285,7 @@ The calling process does not own the table.
 InvalidOwnershipHeir
 ```
 
-The target heir is not a live process on the local node.
+The requested heir is not a live local process or ETS rejected it.
 
 ##### `RecipientNotAlive`
 
@@ -293,7 +293,7 @@ The target heir is not a live process on the local node.
 RecipientNotAlive
 ```
 
-The `give_away` recipient process is not alive.
+The recipient is not alive, including an exit before the transfer completes.
 
 ##### `RecipientNotLocal`
 
@@ -390,7 +390,7 @@ Stores at most one entry per key with unordered hash lookup.
 OrderedSet
 ```
 
-Stores at most one entry per key in Erlang term order.
+Keep one key/value pair per key in term order; numerically equal keys match.
 
 ##### `Bag`
 
@@ -406,7 +406,7 @@ Allows multiple distinct `{key, value}` entries under the same key.
 DuplicateBag
 ```
 
-Allows duplicate `{key, value}` entries under the same key.
+Keep multiple key/value pairs for each key, including identical duplicates.
 
 <div class="api-entry-anchor" id="api-type-transfer" aria-hidden="true"></div>
 
@@ -423,6 +423,20 @@ pub type Transfer(a, b, c) {
 ```
 
 A validated ETS table ownership transfer received by the new owner.
+
+#### Constructors
+
+##### `Transfer`
+
+```gleam
+Transfer(
+  table: Table(a, b),
+  previous_owner: process.Pid,
+  data: c
+)
+```
+
+A validated transfer to the receiving process.
 
 <div class="api-entry-anchor" id="api-type-transferdecodeerror" aria-hidden="true"></div>
 
@@ -472,7 +486,7 @@ The previous-owner field in the transfer message is not a process ID.
 InvalidHeirData(List(decode.DecodeError))
 ```
 
-Decoding the transfer payload with the caller's decoder failed.
+The supplied decoder rejected the transfer gift; retains its field errors.
 
 ## Functions
 
@@ -496,11 +510,14 @@ Removes any heir configured on the table.
 pub fn create(Builder(a)) -> Result(Table(b, c), CreateError)
 ```
 
-Creates the ETS table owned by the calling process.
+Create an ETS table owned by the calling process.
 
- Validates the table name and heir process before creating the table. If
- final option setup fails after allocation, the newly created table instance
- is deleted before returning the error.
+ Invalid UTF-8 or names longer than 255 Unicode code points return
+ `InvalidName`, for both named and unnamed tables.
+
+ Unnamed tables use the fixed atom `beryl_heirloom` for native
+ `ets:info(Table, name)` metadata, not the configured label. The returned
+ handle identifies the table instance.
 
 <div class="api-entry-anchor" id="api-function-delete" aria-hidden="true"></div>
 
@@ -537,12 +554,12 @@ pub fn give_away(
 ) -> Result(Nil, OwnershipError)
 ```
 
-Transfers ownership of `table` from the calling process to `process`.
+Give the table to another live local process.
 
- Delivers an `ETS-TRANSFER` message with `data` to `process` while
- leaving any configured heir unchanged. Errors are checked in order:
- `OwnershipTableDoesNotExist`, `NotOwner`, `RecipientIsOwner`,
- `RecipientNotLocal`, and `RecipientNotAlive`.
+ The caller must own the table. The recipient observes completion through
+ an `ETS-TRANSFER` message. The configured heir is unchanged.
+ If the recipient exits before ETS transfers ownership, this returns
+ `RecipientNotAlive` and the caller keeps the table.
 
 <div class="api-entry-anchor" id="api-function-heir" aria-hidden="true"></div>
 
@@ -632,13 +649,17 @@ pub fn select_transfers(
 ) -> process.Selector(a)
 ```
 
-Adds a matcher for `ETS-TRANSFER` messages to `selector`.
+Add typed ETS ownership transfers to a process selector.
 
- Incoming transfers are verified against the exact opaque ETS table
- identifier and checked to confirm the receiving process currently owns that
- instance. Untagged transfers addressed only by table name, transfers for a
- deleted or replaced table, and transfers for tables owned by another process
- fail with `Error(InvalidTable)` before `data_decoder` runs.
+ Transfers produced by this module carry a private native gift envelope
+ containing the original table identity. The data decoder receives only the
+ original gift. A deleted original table returns `InvalidTable`, even if its
+ name has been reused. The receiving process must still own that exact table
+ when the message is selected, or validation returns `InvalidTable`.
+
+ Untagged native transfers carrying a live TID remain supported. Untagged
+ name-only transfers return `InvalidTable`: a name cannot prove which table
+ instance sent the message. The private envelope tag is reserved.
 
 <div class="api-entry-anchor" id="api-function-set_heir" aria-hidden="true"></div>
 

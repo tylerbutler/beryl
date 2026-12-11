@@ -5,6 +5,12 @@
 ////
 //// Binary frames use the Phoenix V2 length-prefixed binary format for client
 //// pushes and server push, reply, and broadcast messages.
+////
+//// Phoenix framing must be selected explicitly when constructing beryl:
+////
+//// ```gleam
+//// beryl.config(wire.phoenix_codec())
+//// ```
 
 import beryl/wire/codec.{
   type Codec, type DecodeError, type Frame, type Inbound, type InboundKind,
@@ -29,12 +35,19 @@ const max_json_nesting_depth = 64
 
 const max_decode_error_length = 256
 
-/// Returns the built-in Phoenix V2 `Codec`.
+/// Return the canonical Phoenix wire codec.
 ///
-/// Decodes Phoenix V2 JSON text frames (`decode_message`) and binary push
-/// frames (`decode_binary_message`), and encodes replies (`reply_json`),
-/// pushes (`push`), heartbeat replies (`heartbeat_reply`), channel closes
-/// (`channel_close`), and channel errors (`channel_error`).
+/// Pass this codec to `beryl.config`.
+///
+/// The codec handles JSON array framing on text frames and Phoenix V2
+/// binary framing on binary frames (see `decode_binary_message`). Decoded
+/// binary frames follow the normal inbound path, producing `Join` or
+/// `Message` events according to their event name. The app receives a
+/// `Binary` event only for an undecoded frame from a codec without a binary
+/// decoder.
+///
+/// All outbound callbacks wrap the standalone text encoders in `Ok`, preserving
+/// their frame bytes. Standalone helpers retain their original return types.
 ///
 /// ## Examples
 ///
@@ -206,11 +219,12 @@ fn validate_inbound_depth(message: Inbound) -> Result(Inbound, DecodeError) {
   Ok(message)
 }
 
-/// Encodes an `Inbound` message back into a Phoenix V2 5-element JSON array
-/// string `[join_ref, ref, topic, event, payload]`.
+/// Encode an `Inbound` as a Phoenix wire JSON string.
 ///
-/// Returns `Error(Nil)` if the message's `Dynamic` payload cannot be converted
-/// with `dynamic_to_json`.
+/// Returns `Error(Nil)` when the payload contains a value JSON cannot
+/// represent or exceeds the wire protocol's maximum JSON nesting depth.
+/// Conversion failures are not replaced with JSON `null`: a successful
+/// encoding preserves the payload.
 pub fn encode(message: Inbound) -> Result(String, Nil) {
   use payload_json <- result.try(
     dynamic_to_json(codec.inbound_payload(message)),
@@ -232,6 +246,13 @@ pub fn encode(message: Inbound) -> Result(String, Nil) {
   )
 }
 
+/// Classify a Phoenix event name into a structural kind.
+///
+/// `phx_join`/`phx_leave` are reserved event names on every topic, but
+/// `heartbeat` is only special on the reserved `"phoenix"` topic — an
+/// application is free to define its own `"heartbeat"` channel event, which
+/// must reach the app's `update` as a `Message` event rather than refresh
+/// the socket's liveness timer.
 fn classify_phoenix_event(topic: String, event: String) -> InboundKind {
   case topic, event {
     _, "phx_join" -> Join
@@ -425,14 +446,16 @@ pub fn push(topic: String, event: String, payload: json.Json) -> Frame {
   )
 }
 
-/// Encodes a Phoenix V2 `phx_close` terminal JSON text frame:
-/// `[join_reference, join_reference, topic, "phx_close", {}]`.
+/// Create a Phoenix `phx_close` frame for a normal channel termination.
+///
+/// Phoenix copies the channel's `join_ref` to the `ref` slot.
 pub fn channel_close(join_reference: Option(String), topic: String) -> Frame {
   terminal_event(join_reference, topic, "phx_close")
 }
 
-/// Encodes a Phoenix V2 `phx_error` terminal JSON text frame:
-/// `[join_reference, join_reference, topic, "phx_error", {}]`.
+/// Create a Phoenix `phx_error` frame for an abnormal channel termination.
+///
+/// Phoenix clients respond by scheduling an automatic rejoin.
 pub fn channel_error(join_reference: Option(String), topic: String) -> Frame {
   terminal_event(join_reference, topic, "phx_error")
 }
@@ -504,12 +527,14 @@ const binary_broadcast_kind = 2
 
 const expected_binary_message = "Expected Phoenix V2 binary push frame"
 
-/// Decodes a Phoenix V2 client binary push frame into an `Inbound` message.
+/// Decode a Phoenix V2 binary push frame from a client into an `Inbound`.
 ///
-/// Expects layout `<<0, jr_len, ref_len, topic_len, event_len, join_ref, ref,
-/// topic, event, payload>>` where `join_ref`, `ref`, `topic`, and `event` are
-/// UTF-8 encoded and the trailing bytes become `dynamic.bit_array(payload)`.
-/// Zero-length `join_ref` or `ref` segments decode as `None`.
+/// The payload remains a `BitArray` wrapped in `Dynamic`. The decoded
+/// frame follows normal event classification and reaches the app as a
+/// `Join` or `Message` event rather than `Binary`. Decode the payload with
+/// `gleam/dynamic/decode.bit_array` if needed. Zero-length `join_ref` and
+/// `ref` components decode as `None`. Reserved protocol events use the same
+/// classification as text frames.
 pub fn decode_binary_message(data: BitArray) -> Result(Inbound, DecodeError) {
   case data {
     <<
@@ -557,7 +582,7 @@ fn required_utf8(bytes: BitArray, name: String) -> Result(String, DecodeError) {
   |> result.replace_error(InvalidFormat(name <> " is not valid UTF-8"))
 }
 
-/// Errors returned by Phoenix V2 binary frame encoders.
+/// An error returned when encoding a Phoenix binary frame.
 pub type BinaryEncodeError {
   /// A UTF-8 metadata component (`"join_ref"`, `"ref"`, `"topic"`, `"event"`,
   /// or `"status"`) exceeded the 255-byte `u8` length limit.
@@ -566,7 +591,11 @@ pub type BinaryEncodeError {
   PayloadNotByteAligned
 }
 
-/// Converts a `BinaryEncodeError` into a `beryl/wire/codec.EncodeError`.
+/// Adapt a standalone Phoenix binary encoding error for a codec callback.
+///
+/// Use with `result.map_error` when a custom codec calls `binary_push`,
+/// `binary_reply`, or `binary_broadcast`. Component names and byte sizes are
+/// preserved rather than flattened into a string.
 pub fn binary_encode_error_to_encode_error(
   error: BinaryEncodeError,
 ) -> codec.EncodeError {

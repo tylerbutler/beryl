@@ -5,6 +5,9 @@
 //// `add`, `remove`, `topics`, and `list_groups`, and broadcast to all topics
 //// in a group with `broadcast`.
 ////
+//// Groups are independent of the beryl runtime and run under your
+//// application's supervision tree.
+////
 //// `Groups` handles are bound to the BEAM node where they were created; calls
 //// made from another node return `Error(GroupCallFailed(CallUnavailable))`.
 ////
@@ -26,7 +29,7 @@
 ////   let assert Ok(Nil) = group.create(groups, "public")
 ////   let assert Ok(Nil) = group.add(groups, "public", "room:general")
 ////   let assert Ok(Nil) = group.add(groups, "public", "room:random")
-////   let _ =
+////   let assert Ok(Nil) =
 ////     group.broadcast(
 ////       groups,
 ////       sockets,
@@ -52,7 +55,18 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/set.{type Set}
 
-/// Handle to a supervised channel group registry actor on the local node.
+/// A running groups instance.
+///
+/// This handle is opaque. Callers cannot forge the actor subject or depend
+/// on its runtime representation.
+///
+/// ## Node affinity
+///
+/// The handle's origin is checked before resolving its registered subject. Keep a
+/// `Groups` handle on the node where its child specification runs. Calls from
+/// another BEAM node cannot reach the owning actor. All public operations,
+/// including `broadcast`, return a typed call failure if the actor is
+/// unavailable or the call times out.
 pub opaque type Groups {
   Groups(origin: process.Pid, subject: Subject(Message), call_timeout_ms: Int)
 }
@@ -70,17 +84,17 @@ pub type GroupError {
   GroupAlreadyExists(name: String)
   /// No group with `name` exists.
   GroupNotFound(name: String)
-  /// The synchronous call to the groups actor failed or timed out.
+  /// The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
   GroupCallFailed(error.CallError)
 }
 
-/// Errors returned by `broadcast`.
+/// A group lookup or one topic's local broadcast admission failed.
 pub type BroadcastError {
   /// Fetching the group's topics failed before broadcasting began.
   GroupLookupFailed(GroupError)
-  /// `beryl.broadcast` rejected one of the group's topics.
-  ///
-  /// Broadcasting stops at the first rejected topic.
+  /// Earlier topics were admitted to the router, not necessarily received by clients.
+  /// The rejected topic and remaining topics were not admitted. `remaining_topics`
+  /// preserves the original traversal order and excludes `rejected_topic`.
   BroadcastRejected(
     /// Number of topics admitted before the rejection.
     admitted_topics: Int,
@@ -111,6 +125,7 @@ pub opaque type Message {
   ListGroups(reply: Subject(List(String)))
 }
 
+/// Internal state
 type State {
   State(groups: Dict(String, Set(String)))
 }
@@ -120,7 +135,16 @@ pub fn default_config() -> Config {
   Config(call_timeout_ms: 5000)
 }
 
-/// Sets the synchronous actor call timeout in milliseconds on `config`.
+/// Set the timeout for synchronous group operations, in milliseconds.
+///
+/// This applies to `create`, `delete`, `add`, `remove`, `topics`, and
+/// `list_groups`. These functions return `GroupCallFailed` if no reply arrives
+/// in time. The caller retains no monitor and receives no late reply.
+/// A timed-out mutation may still be applied.
+///
+/// The supported range is 1..4_294_967_295 ms. Other values are retained in
+/// the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
+/// before constructing or sending a request.
 pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   // Exhaustive destructuring makes new fields a compile-time obligation;
   // record update warns when Config has only one field.
@@ -128,8 +152,12 @@ pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
   Config(call_timeout_ms: timeout_milliseconds)
 }
 
-/// Builds a `Groups` handle and OTP worker child specification using
-/// `default_config()`.
+/// Build the supervised groups actor with the default configuration.
+///
+/// Add the returned child specification to your application's supervisor.
+/// The returned handle is name-backed, so it reaches the replacement actor
+/// after a supervised restart. Group definitions are in-memory state and are
+/// reset by a restart.
 ///
 /// ## Examples
 ///
@@ -138,7 +166,7 @@ pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
 /// import gleam/otp/static_supervisor
 ///
 /// let #(groups, groups_spec) = group.supervised()
-/// let _started =
+/// let assert Ok(_supervisor) =
 ///   static_supervisor.new(static_supervisor.OneForOne)
 ///   |> static_supervisor.add(groups_spec)
 ///   |> static_supervisor.start()
@@ -222,24 +250,26 @@ fn call_operation(
   |> result.flatten
 }
 
-/// Creates a new empty group named `name`.
+/// Create a named group.
 ///
-/// Returns `Error(GroupAlreadyExists(name))` if a group with `name` exists.
+/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+/// configured call timeout (5 seconds by default).
 pub fn create(groups: Groups, name: String) -> Result(Nil, GroupError) {
   call_operation(groups, fn(reply) { Create(name, reply) })
 }
 
-/// Deletes the group named `name` and its topic memberships.
+/// Delete a group.
 ///
-/// Returns `Error(GroupNotFound(name))` if no group with `name` exists.
+/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+/// configured call timeout (5 seconds by default).
 pub fn delete(groups: Groups, name: String) -> Result(Nil, GroupError) {
   call_operation(groups, fn(reply) { Delete(name, reply) })
 }
 
-/// Adds `topic` to `group_name`.
+/// Add a topic to a group.
 ///
-/// Adding a topic that is already in the group succeeds without duplicating
-/// it. Returns `Error(GroupNotFound(group_name))` if the group does not exist.
+/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+/// configured call timeout (5 seconds by default).
 pub fn add(
   groups: Groups,
   group_name: String,
@@ -248,10 +278,10 @@ pub fn add(
   call_operation(groups, fn(reply) { Add(group_name, topic, reply) })
 }
 
-/// Removes `topic` from `group_name`.
+/// Remove a topic from a group.
 ///
-/// Removing a topic that is not in the group succeeds as a no-op. Returns
-/// `Error(GroupNotFound(group_name))` if the group does not exist.
+/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+/// configured call timeout (5 seconds by default).
 pub fn remove(
   groups: Groups,
   group_name: String,
@@ -260,9 +290,10 @@ pub fn remove(
   call_operation(groups, fn(reply) { Remove(group_name, topic, reply) })
 }
 
-/// Returns the set of topics currently belonging to `group_name`.
+/// Return all topics in a group.
 ///
-/// Returns `Error(GroupNotFound(group_name))` if the group does not exist.
+/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+/// configured call timeout (5 seconds by default).
 pub fn topics(
   groups: Groups,
   group_name: String,
@@ -270,7 +301,10 @@ pub fn topics(
   call_operation(groups, fn(reply) { GetTopics(group_name, reply) })
 }
 
-/// Returns all registered group names in unspecified dictionary key order.
+/// Return all group names.
+///
+/// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+/// configured call timeout (5 seconds by default).
 pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
   use <- bool.guard(
     when: !pubsub_native.is_local_pid(groups.origin),
@@ -280,12 +314,21 @@ pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
   |> result.map_error(GroupCallFailed)
 }
 
-/// Broadcasts `event` with `payload` to every topic in `group_name` through
-/// `channels`.
+/// Broadcast a message to all topics in a group.
 ///
-/// Stops at the first topic rejected by `beryl.broadcast` and returns
-/// `Error(BroadcastRejected(..))` reporting how many topics were admitted and
-/// which topics remain.
+/// This function sends the message to each topic through `beryl.broadcast`.
+/// The groups actor performs the topic lookup. The caller performs the
+/// fan-out. A missing group returns `GroupLookupFailed`. On admission failure,
+/// `BroadcastRejected` reports the number of earlier topics admitted, the rejected
+/// topic, and the not-yet-attempted topics from the original traversal. Those
+/// earlier admissions remain valid; fan-out is not transactional. To retry only
+/// the remainder, call `beryl.broadcast` for `[rejected_topic, ..remaining_topics]`
+/// with the same event and payload. Do not look up the group again: its membership
+/// may have changed, and retrying the full group can duplicate earlier admissions.
+///
+/// Success means router admission, not receipt by clients. An empty group succeeds.
+///
+/// Actor-call failures are returned inside `GroupLookupFailed`.
 ///
 /// ## Examples
 ///
@@ -295,7 +338,7 @@ pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
 ///
 /// let assert Ok(Nil) = group.create(groups, "alerts")
 /// let assert Ok(Nil) = group.add(groups, "alerts", "room:ops")
-/// let _ =
+/// let assert Ok(Nil) =
 ///   group.broadcast(
 ///     groups,
 ///     sockets,

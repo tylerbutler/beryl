@@ -1,6 +1,6 @@
 ---
 title: "beryl_ewe"
-description: "WebSocket transport adapter connecting Ewe servers to `beryl`."
+description: "WebSocket transport adapter connecting Ewe servers to beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,7 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-WebSocket transport adapter connecting Ewe servers to `beryl`.
+WebSocket transport adapter connecting Ewe servers to beryl.
 
  Delegates path matching, origin checks, protocol version validation,
  connection limits, `on_connect` authorization, frame sizing, rate limiting,
@@ -27,6 +27,16 @@ WebSocket transport adapter connecting Ewe servers to `beryl`.
  the connection process if its runtime exits while a write is blocked.
  Peer IP extraction supports TCP sockets and returns `Error(Nil)` for Unix
  domain sockets.
+
+ It mirrors the `beryl_mist` package: the two transports expose the same
+ handler API, so an integrator can run beryl sockets on either web server
+ by choosing the matching transport package.
+
+ The default origin policy, `beryl/transport/origin.SameAuthority`,
+ compares host and explicit port, ignores scheme, and admits requests
+ without `Origin`. It does not normalize default ports or trust
+ forwarded-host headers. Use `server.with_allowed_origins` for exact
+ scheme/host/port matching; that policy rejects requests without `Origin`.
 
  ## Example
 
@@ -77,12 +87,17 @@ pub fn handler(
 ) -> fn(request.Request(connection.Connection)) -> response.Response(ewe.Body)
 ```
 
-Builds an Ewe request handler that routes WebSocket upgrade and HTTP/2
- `CONNECT` requests through `upgrade` and forwards all other requests to
- `http_fallback`.
+Build a combined request handler that serves both WebSocket upgrades and
+ regular HTTP from a single Ewe listener.
 
- Requests whose path does not match `config` also fall through to
- `http_fallback`.
+ The returned function inspects and routes each request:
+ - It passes WebSocket upgrade and CONNECT requests for the socket path to
+   [`upgrade`](#upgrade), which also runs any `on_connect` callback.
+   Ewe validates the HTTP/1 handshake or HTTP/2 extended CONNECT protocol.
+ - It passes all other requests to `http_fallback`. This includes non-upgrade
+   requests and upgrades for a different path.
+
+ This removes the need to write an upgrade guard:
 
  #### Examples
 
@@ -118,7 +133,7 @@ pub fn upgrade(
 ) -> response.Response(ewe.Body)
 ```
 
-Attempts to upgrade `request` into a `beryl` WebSocket connection on
+Attempts to upgrade `request` into a beryl WebSocket connection on
  `sockets` using `config`.
 
  Calls `next` when `request.path` does not match the path configured in
@@ -126,9 +141,27 @@ Attempts to upgrade `request` into a `beryl` WebSocket connection on
  protocol version, client IP, connection limit, or `on_connect` checks reject
  the upgrade.
 
+ Path matching, origin policy, `?vsn` version negotiation, connection
+ limits (per-IP and per beryl system on the current node, rejected with
+ `429 Too Many Requests`), and the `on_connect` callback use the shared
+ admission pipeline. See `beryl/transport/server.upgrade` for the full
+ contract. Enforcement defaults to the real TCP peer IP; forwarded headers
+ are ignored. Use `server.with_client_ip_extractor` only with an explicit
+ trusted-proxy policy. With either per-IP control enabled, address failures
+ reject with 403 before admission. Without either control, an address is not
+ required.
+
  For HTTP/2 `CONNECT` requests that omit the `host` header, populates `host`
  from `request.host` (and `request.port` when present) before delegating to
  `beryl/transport/server.upgrade`.
+
+ Each admitted HTTP/2 WebSocket monitors its captured beryl runtime outside
+ the frame handler. Failed admission uses the normal close path without
+ starting this watcher. If the admitted runtime exits, the stream worker is
+ killed even when a write is blocked by flow control. Ewe resets that stream
+ and discards its unsent buffered output without closing the shared HTTP/2
+ connection. This is runtime-exit cancellation, not a general write
+ deadline.
 
  #### Examples
 

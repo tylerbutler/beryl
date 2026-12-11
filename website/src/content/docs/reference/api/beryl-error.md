@@ -53,7 +53,10 @@ pub type CallError {
 }
 ```
 
-Errors returned by synchronous actor calls.
+A synchronous actor call could not obtain a reply.
+
+ Exhaustive matches must include `CallInvalidTimeout`, even when the
+ configured timeout is known to be valid.
 
 #### Constructors
 
@@ -87,7 +90,7 @@ The actor did not reply before the call timeout elapsed.
 CallInvalidTimeout(timeout_milliseconds: Int)
 ```
 
-The caller passed a non-positive timeout value.
+The timeout is outside the supported range of 1..4_294_967_295 ms.
 
 <div class="api-entry-anchor" id="api-type-operationfailure" aria-hidden="true"></div>
 
@@ -97,9 +100,10 @@ The caller passed a non-positive timeout value.
 pub type OperationFailure
 ```
 
-Opaque Erlang term describing a lower-level runtime or FFI operation failure.
+An underlying native operation failure, retained without lossy conversion.
 
- Format with `describe_operation_failure` for logging or diagnostics.
+ Only native operation boundaries construct this value. Format it on demand
+ with `describe_operation_failure`; the original reason remains intact.
 
 <div class="api-entry-anchor" id="api-type-startfailure" aria-hidden="true"></div>
 
@@ -109,10 +113,10 @@ Opaque Erlang term describing a lower-level runtime or FFI operation failure.
 pub type StartFailure
 ```
 
-Opaque error describing why an actor failed to start.
+A stable description of an internal beryl actor startup failure.
 
- Construct from `gleam/otp/actor.StartError` with `from_actor_start_error`
- and format with `describe_start_failure`.
+ This type hides OTP's `actor.StartError` so public APIs do not expose
+ dependency-specific error constructors.
 
 ## Functions
 
@@ -134,7 +138,7 @@ Converts a `gleam/otp/actor.StartError` into a `StartFailure`.
 pub fn describe_call_error(CallError) -> String
 ```
 
-Formats a `CallError` as a human-readable string.
+Describe an actor-call failure, including its original exit reason.
 
  #### Examples
 
@@ -166,7 +170,11 @@ Formats an `OperationFailure` term into a printable string.
 pub fn describe_start_failure(StartFailure) -> String
 ```
 
-Formats a `StartFailure` as a human-readable string.
+Return a human-readable description of a startup failure.
+
+ Abnormal exits retain their underlying reason internally. Their description
+ includes a depth- and length-limited rendering so large exit terms cannot
+ produce diagnostic output of any size.
 
  #### Examples
 
@@ -187,4 +195,4 @@ Formats a `StartFailure` as a human-readable string.
 pub fn from_actor_start_error(actor.StartError) -> StartFailure
 ```
 
-Alias for `actor_start_error_to_start_failure`.
+Compatibility alias for `actor_start_error_to_start_failure`.

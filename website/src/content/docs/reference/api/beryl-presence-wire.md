@@ -43,9 +43,21 @@ pub fn encode_diff(
 ) -> json.Json
 ```
 
-Encodes the joins and leaves for `topic` in `diff` as a Phoenix
- `presence_diff` JSON object:
- `{"joins": {key: {"metas": [...]}}, "leaves": {key: {"metas": [...]}}}`.
+Encode a presence diff for one topic as a Phoenix-compatible payload.
+
+ The resulting JSON has `joins` and `leaves` maps. Presence keys index the
+ maps. Each value contains the tracked metadata under `metas`.
+
+ Encoding does not include the diff's delivery scope. Prefer
+ `beryl.broadcast_presence_diff` for socket delivery; a custom publisher must
+ honor `presence.diff_scope` before sending this payload to other nodes.
+
+ ```json
+ {
+   "joins": { "user:1": { "metas": [{ "status": "online" }] } },
+   "leaves": { "user:2": { "metas": [{ "status": "offline" }] } }
+ }
+ ```
 
  #### Examples
 
@@ -72,11 +84,20 @@ Encodes the joins and leaves for `topic` in `diff` as a Phoenix
 pub fn encode_state(List(presence.PresenceEntry)) -> json.Json
 ```
 
-Encodes a list of `PresenceEntry` values as a Phoenix `presence_state` JSON
- object: `{key: {"metas": [...]}}`.
+Encode a topic's full presence list as a Phoenix-compatible
+ `presence_state` payload.
 
- Entries sharing a `key` are grouped into that key's `"metas"` array in
- input order.
+ The resulting JSON is a map indexed by presence key. Each value contains
+ the tracked metadata under `metas`. This is the same structure as one side of
+ a `presence_diff`:
+
+ ```json
+ { "user:1": { "metas": [{ "status": "online", "phx_ref": "..." }] } }
+ ```
+
+ Phoenix clients expect a `presence_state` event with this payload after
+ they join a presence-enabled topic. Incremental `presence_diff` events
+ follow it. Build the entry list with `presence.list`.
 
  #### Examples
 

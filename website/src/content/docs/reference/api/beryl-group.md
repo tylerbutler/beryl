@@ -21,6 +21,9 @@ Named channel groups for fanning out broadcasts across sets of topics.
  `add`, `remove`, `topics`, and `list_groups`, and broadcast to all topics
  in a group with `broadcast`.
 
+ Groups are independent of the beryl runtime and run under your
+ application's supervision tree.
+
  `Groups` handles are bound to the BEAM node where they were created; calls
  made from another node return `Error(GroupCallFailed(CallUnavailable))`.
 
@@ -42,7 +45,7 @@ Named channel groups for fanning out broadcasts across sets of topics.
    let assert Ok(Nil) = group.create(groups, "public")
    let assert Ok(Nil) = group.add(groups, "public", "room:general")
    let assert Ok(Nil) = group.add(groups, "public", "room:random")
-   let _ =
+   let assert Ok(Nil) =
      group.broadcast(
        groups,
        sockets,
@@ -101,7 +104,7 @@ pub type BroadcastError {
 }
 ```
 
-Errors returned by `broadcast`.
+A group lookup or one topic's local broadcast admission failed.
 
 #### Constructors
 
@@ -124,9 +127,9 @@ BroadcastRejected(
 )
 ```
 
-`beryl.broadcast` rejected one of the group's topics.
-
- Broadcasting stops at the first rejected topic.
+Earlier topics were admitted to the router, not necessarily received by clients.
+ The rejected topic and remaining topics were not admitted. `remaining_topics`
+ preserves the original traversal order and excludes `rejected_topic`.
 
 <div class="api-entry-anchor" id="api-type-config" aria-hidden="true"></div>
 
@@ -178,7 +181,7 @@ No group with `name` exists.
 GroupCallFailed(error.CallError)
 ```
 
-The synchronous call to the groups actor failed or timed out.
+The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
 
 <div class="api-entry-anchor" id="api-type-groups" aria-hidden="true"></div>
 
@@ -188,7 +191,18 @@ The synchronous call to the groups actor failed or timed out.
 pub type Groups
 ```
 
-Handle to a supervised channel group registry actor on the local node.
+A running groups instance.
+
+ This handle is opaque. Callers cannot forge the actor subject or depend
+ on its runtime representation.
+
+ #### Node affinity
+
+ The handle's origin is checked before resolving its registered subject. Keep a
+ `Groups` handle on the node where its child specification runs. Calls from
+ another BEAM node cannot reach the owning actor. All public operations,
+ including `broadcast`, return a typed call failure if the actor is
+ unavailable or the call times out.
 
 <div class="api-entry-anchor" id="api-type-message" aria-hidden="true"></div>
 
@@ -214,10 +228,10 @@ pub fn add(
 ) -> Result(Nil, GroupError)
 ```
 
-Adds `topic` to `group_name`.
+Add a topic to a group.
 
- Adding a topic that is already in the group succeeds without duplicating
- it. Returns `Error(GroupNotFound(group_name))` if the group does not exist.
+ Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+ configured call timeout (5 seconds by default).
 
 <div class="api-entry-anchor" id="api-function-broadcast" aria-hidden="true"></div>
 
@@ -233,12 +247,21 @@ pub fn broadcast(
 ) -> Result(Nil, BroadcastError)
 ```
 
-Broadcasts `event` with `payload` to every topic in `group_name` through
- `channels`.
+Broadcast a message to all topics in a group.
 
- Stops at the first topic rejected by `beryl.broadcast` and returns
- `Error(BroadcastRejected(..))` reporting how many topics were admitted and
- which topics remain.
+ This function sends the message to each topic through `beryl.broadcast`.
+ The groups actor performs the topic lookup. The caller performs the
+ fan-out. A missing group returns `GroupLookupFailed`. On admission failure,
+ `BroadcastRejected` reports the number of earlier topics admitted, the rejected
+ topic, and the not-yet-attempted topics from the original traversal. Those
+ earlier admissions remain valid; fan-out is not transactional. To retry only
+ the remainder, call `beryl.broadcast` for `[rejected_topic, ..remaining_topics]`
+ with the same event and payload. Do not look up the group again: its membership
+ may have changed, and retrying the full group can duplicate earlier admissions.
+
+ Success means router admission, not receipt by clients. An empty group succeeds.
+
+ Actor-call failures are returned inside `GroupLookupFailed`.
 
  #### Examples
 
@@ -248,7 +271,7 @@ Broadcasts `event` with `payload` to every topic in `group_name` through
 
  let assert Ok(Nil) = group.create(groups, "alerts")
  let assert Ok(Nil) = group.add(groups, "alerts", "room:ops")
- let _ =
+ let assert Ok(Nil) =
    group.broadcast(
      groups,
      sockets,
@@ -269,9 +292,10 @@ pub fn create(
 ) -> Result(Nil, GroupError)
 ```
 
-Creates a new empty group named `name`.
+Create a named group.
 
- Returns `Error(GroupAlreadyExists(name))` if a group with `name` exists.
+ Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+ configured call timeout (5 seconds by default).
 
 <div class="api-entry-anchor" id="api-function-default_config" aria-hidden="true"></div>
 
@@ -294,9 +318,10 @@ pub fn delete(
 ) -> Result(Nil, GroupError)
 ```
 
-Deletes the group named `name` and its topic memberships.
+Delete a group.
 
- Returns `Error(GroupNotFound(name))` if no group with `name` exists.
+ Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+ configured call timeout (5 seconds by default).
 
 <div class="api-entry-anchor" id="api-function-list_groups" aria-hidden="true"></div>
 
@@ -306,7 +331,10 @@ Deletes the group named `name` and its topic memberships.
 pub fn list_groups(Groups) -> Result(List(String), GroupError)
 ```
 
-Returns all registered group names in unspecified dictionary key order.
+Return all group names.
+
+ Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+ configured call timeout (5 seconds by default).
 
 <div class="api-entry-anchor" id="api-function-remove" aria-hidden="true"></div>
 
@@ -320,10 +348,10 @@ pub fn remove(
 ) -> Result(Nil, GroupError)
 ```
 
-Removes `topic` from `group_name`.
+Remove a topic from a group.
 
- Removing a topic that is not in the group succeeds as a no-op. Returns
- `Error(GroupNotFound(group_name))` if the group does not exist.
+ Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+ configured call timeout (5 seconds by default).
 
 <div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
 
@@ -333,8 +361,12 @@ Removes `topic` from `group_name`.
 pub fn supervised() -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
 ```
 
-Builds a `Groups` handle and OTP worker child specification using
- `default_config()`.
+Build the supervised groups actor with the default configuration.
+
+ Add the returned child specification to your application's supervisor.
+ The returned handle is name-backed, so it reaches the replacement actor
+ after a supervised restart. Group definitions are in-memory state and are
+ reset by a restart.
 
  #### Examples
 
@@ -343,7 +375,7 @@ Builds a `Groups` handle and OTP worker child specification using
  import gleam/otp/static_supervisor
 
  let #(groups, groups_spec) = group.supervised()
- let _started =
+ let assert Ok(_supervisor) =
    static_supervisor.new(static_supervisor.OneForOne)
    |> static_supervisor.add(groups_spec)
    |> static_supervisor.start()
@@ -373,9 +405,10 @@ pub fn topics(
 ) -> Result(set.Set(String), GroupError)
 ```
 
-Returns the set of topics currently belonging to `group_name`.
+Return all topics in a group.
 
- Returns `Error(GroupNotFound(group_name))` if the group does not exist.
+ Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
+ configured call timeout (5 seconds by default).
 
 <div class="api-entry-anchor" id="api-function-with_call_timeout" aria-hidden="true"></div>
 
@@ -388,4 +421,13 @@ pub fn with_call_timeout(
 ) -> Config
 ```
 
-Sets the synchronous actor call timeout in milliseconds on `config`.
+Set the timeout for synchronous group operations, in milliseconds.
+
+ This applies to `create`, `delete`, `add`, `remove`, `topics`, and
+ `list_groups`. These functions return `GroupCallFailed` if no reply arrives
+ in time. The caller retains no monitor and receives no late reply.
+ A timed-out mutation may still be applied.
+
+ The supported range is 1..4_294_967_295 ms. Other values are retained in
+ the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
+ before constructing or sending a request.

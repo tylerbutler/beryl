@@ -62,11 +62,11 @@ pub type Table(key, value)
 pub type TableType {
   /// Stores at most one entry per key with unordered hash lookup.
   Set
-  /// Stores at most one entry per key in Erlang term order.
+  /// Keep one key/value pair per key in term order; numerically equal keys match.
   OrderedSet
   /// Allows multiple distinct `{key, value}` entries under the same key.
   Bag
-  /// Allows duplicate `{key, value}` entries under the same key.
+  /// Keep multiple key/value pairs for each key, including identical duplicates.
   DuplicateBag
 }
 
@@ -82,25 +82,26 @@ pub type Access {
   Public
 }
 
-/// Heir configuration used when the table owner exits.
+/// The process that inherits a table when its owner exits.
 pub type Heir(data) {
   /// Deletes the table when the owner process exits.
   NoHeir
-  /// Transfers ownership to `process` with `data` when the owner exits.
+  /// Transfer ownership to a live local process when the owner exits.
   Heir(
     /// Live local process that inherits the table on owner exit.
     process: process.Pid,
-    /// Payload delivered in the `ETS-TRANSFER` message.
+    /// The gift delivered with the ownership-transfer message.
     data: data,
   )
 }
 
 /// A validated ETS table ownership transfer received by the new owner.
 pub type Transfer(key, value, data) {
+  /// A validated transfer to the receiving process.
   Transfer(
     /// The transferred table instance, now owned by the receiving process.
     table: Table(key, value),
-    /// The process that previously owned the table.
+    /// The process that owned the table before the transfer.
     previous_owner: process.Pid,
     /// Decoded heir or gift payload supplied by the previous owner.
     data: data,
@@ -128,7 +129,7 @@ pub type CreateError {
   TableAlreadyExists
   /// The table name is not valid UTF-8 or exceeds 255 Unicode code points.
   InvalidName
-  /// The configured heir is not a live process on the local node.
+  /// The configured heir is not a live local process or ETS rejected it.
   InvalidHeir
   /// ETS rejected the table options during creation or setup.
   InvalidOptions
@@ -151,9 +152,9 @@ pub type OwnershipError {
   OwnershipTableDoesNotExist
   /// The calling process does not own the table.
   NotOwner
-  /// The target heir is not a live process on the local node.
+  /// The requested heir is not a live local process or ETS rejected it.
   InvalidOwnershipHeir
-  /// The `give_away` recipient process is not alive.
+  /// The recipient is not alive, including an exit before the transfer completes.
   RecipientNotAlive
   /// The `give_away` recipient runs on a remote BEAM node.
   RecipientNotLocal
@@ -170,7 +171,7 @@ pub type TransferDecodeError {
   InvalidTable
   /// The previous-owner field in the transfer message is not a process ID.
   InvalidPreviousOwner
-  /// Decoding the transfer payload with the caller's decoder failed.
+  /// The supplied decoder rejected the transfer gift; retains its field errors.
   InvalidHeirData(List(decode.DecodeError))
 }
 
@@ -257,11 +258,14 @@ pub fn without_heir(builder: Builder(previous_data)) -> Builder(Nil) {
   )
 }
 
-/// Creates the ETS table owned by the calling process.
+/// Create an ETS table owned by the calling process.
 ///
-/// Validates the table name and heir process before creating the table. If
-/// final option setup fails after allocation, the newly created table instance
-/// is deleted before returning the error.
+/// Invalid UTF-8 or names longer than 255 Unicode code points return
+/// `InvalidName`, for both named and unnamed tables.
+///
+/// Unnamed tables use the fixed atom `beryl_heirloom` for native
+/// `ets:info(Table, name)` metadata, not the configured label. The returned
+/// handle identifies the table instance.
 pub fn create(
   builder: Builder(heir_data),
 ) -> Result(Table(key, value), CreateError) {
@@ -347,12 +351,12 @@ pub fn set_heir(
 @external(erlang, "beryl_heirloom_ffi", "clear_heir")
 pub fn clear_heir(table: Table(key, value)) -> Result(Nil, OwnershipError)
 
-/// Transfers ownership of `table` from the calling process to `process`.
+/// Give the table to another live local process.
 ///
-/// Delivers an `ETS-TRANSFER` message with `data` to `process` while
-/// leaving any configured heir unchanged. Errors are checked in order:
-/// `OwnershipTableDoesNotExist`, `NotOwner`, `RecipientIsOwner`,
-/// `RecipientNotLocal`, and `RecipientNotAlive`.
+/// The caller must own the table. The recipient observes completion through
+/// an `ETS-TRANSFER` message. The configured heir is unchanged.
+/// If the recipient exits before ETS transfers ownership, this returns
+/// `RecipientNotAlive` and the caller keeps the table.
 @external(erlang, "beryl_heirloom_ffi", "give_away")
 pub fn give_away(
   table: Table(key, value),
@@ -360,13 +364,17 @@ pub fn give_away(
   data data: gift_data,
 ) -> Result(Nil, OwnershipError)
 
-/// Adds a matcher for `ETS-TRANSFER` messages to `selector`.
+/// Add typed ETS ownership transfers to a process selector.
 ///
-/// Incoming transfers are verified against the exact opaque ETS table
-/// identifier and checked to confirm the receiving process currently owns that
-/// instance. Untagged transfers addressed only by table name, transfers for a
-/// deleted or replaced table, and transfers for tables owned by another process
-/// fail with `Error(InvalidTable)` before `data_decoder` runs.
+/// Transfers produced by this module carry a private native gift envelope
+/// containing the original table identity. The data decoder receives only the
+/// original gift. A deleted original table returns `InvalidTable`, even if its
+/// name has been reused. The receiving process must still own that exact table
+/// when the message is selected, or validation returns `InvalidTable`.
+///
+/// Untagged native transfers carrying a live TID remain supported. Untagged
+/// name-only transfers return `InvalidTable`: a name cannot prove which table
+/// instance sent the message. The private envelope tag is reserved.
 pub fn select_transfers(
   selector: process.Selector(message),
   data_decoder: decode.Decoder(data),

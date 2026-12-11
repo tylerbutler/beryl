@@ -1,6 +1,6 @@
 ---
 title: "beryl/topic"
-description: "Topic pattern parsing, wildcard extraction, segment utilities, and topic/event validation for `beryl` channels."
+description: "Topic pattern parsing, wildcard extraction, segment utilities, and topic/event validation for beryl channels."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -15,10 +15,13 @@ tableOfContents:
 <div class="api-reference-marker" aria-hidden="true"></div>
 
 Topic pattern parsing, wildcard extraction, segment utilities, and
- topic/event validation for `beryl` channels.
+ topic/event validation for beryl channels.
 
- Topics use `:`-delimited segments such as `"room:lobby"` or
- `"org:acme:room:42"`.
+ Topics are string identifiers that clients join (e.g., "room:lobby").
+ Patterns route topics to channel handlers or to branches of the app's
+ `update` function. A pattern can be exact, a prefix wildcard that ends in
+ "*", or a segment wildcard where "*" occupies a complete colon-delimited
+ segment.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -109,8 +112,10 @@ pub type TopicError {
 }
 ```
 
-Validation errors returned by `validate`, `validate_pattern`, and
- `validate_event`.
+Errors returned when validating a topic or topic pattern.
+
+ The variants are exhaustive; match each error explicitly. Adding a
+ variant affects API compatibility and requires updating exhaustive matches.
 
 #### Constructors
 
@@ -120,7 +125,7 @@ Validation errors returned by `validate`, `validate_pattern`, and
 EmptyTopic
 ```
 
-The topic or pattern string was empty.
+The topic or pattern was an empty string.
 
 ##### `InvalidFormat`
 
@@ -128,7 +133,8 @@ The topic or pattern string was empty.
 InvalidFormat(String)
 ```
 
-The topic, pattern, or event name failed format or character validation.
+The topic, pattern, or event was malformed; the wrapped `String`
+ describes the problem (e.g. leading/trailing `:` or control characters).
 
 <div class="api-entry-anchor" id="api-type-topicpattern" aria-hidden="true"></div>
 
@@ -247,6 +253,13 @@ pub fn from_segments(List(String)) -> String
 
 Joins `parts` with `":"` to construct a topic string.
 
+ #### Examples
+
+ ```gleam
+ from_segments(["room", "lobby"]) // -> "room:lobby"
+ from_segments(["doc", "tenant", "123"]) // -> "doc:tenant:123"
+ ```
+
 <div class="api-entry-anchor" id="api-function-matches" aria-hidden="true"></div>
 
 ### `matches`
@@ -344,6 +357,13 @@ pub fn segments(String) -> List(String)
 
 Splits `topic` on `":"` into its segment list.
 
+ #### Examples
+
+ ```gleam
+ segments("room:lobby") // -> ["room", "lobby"]
+ segments("doc:tenant:123:ops") // -> ["doc", "tenant", "123", "ops"]
+ ```
+
 <div class="api-entry-anchor" id="api-function-validate" aria-hidden="true"></div>
 
 ### `validate`
@@ -352,10 +372,12 @@ Splits `topic` on `":"` into its segment list.
 pub fn validate(String) -> Result(String, TopicError)
 ```
 
-Validates a concrete channel topic name.
+Validate a topic string.
 
- Rejects empty strings, leading or trailing `":"` characters, and C0/DEL/C1
- control characters.
+ A topic must:
+ - not be empty;
+ - not contain control characters (codepoints 0–31 or 127); and
+ - not start or end with `":"`.
 
  #### Examples
 
@@ -377,9 +399,11 @@ Validates a concrete channel topic name.
 pub fn validate_event(String) -> Result(String, TopicError)
 ```
 
-Validates an event name.
+Validate an event name.
 
- Rejects empty strings and C0/DEL/C1 control characters.
+ An event name must:
+ - not be empty; and
+ - not contain control characters (codepoints 0–31 or 127).
 
 <div class="api-entry-anchor" id="api-function-validate_pattern" aria-hidden="true"></div>
 
@@ -389,6 +413,11 @@ Validates an event name.
 pub fn validate_pattern(String) -> Result(String, TopicError)
 ```
 
-Validates a topic pattern string.
+Validate a topic pattern string.
 
- Rejects empty strings and C0/DEL/C1 control characters.
+ A pattern must:
+ - not be empty; and
+ - not contain control characters (codepoints 0–31 or 127).
+
+ The bare pattern `"*"` is valid: it parses to a catch-all wildcard that
+ matches every topic.

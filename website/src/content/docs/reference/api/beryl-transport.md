@@ -1,6 +1,6 @@
 ---
 title: "beryl/transport"
-description: "Public transport SPI connecting WebSocket server adapters to a `beryl` runtime."
+description: "Public transport SPI connecting WebSocket server adapters to a beryl runtime."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,8 +14,14 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Public transport SPI connecting WebSocket server adapters to a `beryl`
+Public transport SPI connecting WebSocket server adapters to a beryl
  runtime.
+
+ `beryl/transport/server` owns the shared admission, connection, rate,
+ decode, and telemetry pipeline. This low-level SPI keeps only the hooks a
+ transport implementation needs: connection-capacity permits, exact-owner
+ atomic admission, disconnect, text/binary routing, the configured codec,
+ and transport telemetry.
 
  Most transports should use `beryl/transport/server`, which implements the
  full upgrade, permit-binding, runtime-monitoring, outbound-budget, and
@@ -76,11 +82,13 @@ Public transport SPI connecting WebSocket server adapters to a `beryl`
 pub type ConnectionPermit
 ```
 
-Opaque connection-limit permit acquired during HTTP upgrade and bound to
- the WebSocket connection process after upgrade.
+A held connection slot returned by `acquire_connection_slot`.
 
- Always pass the permit either to `bind_connection_slot` inside the
- connection process or to `release_connection_slot` if the upgrade aborts.
+ Hold it for the connection's lifetime. Pass it to
+ `release_connection_slot` when the connection closes. When no connection
+ limit is configured, the permit allows all connections. Releasing it does
+ nothing. A configured permit belongs to the acquiring process until
+ `bind_connection_slot` transfers it to the connection process.
 
 <div class="api-entry-anchor" id="api-type-framekind" aria-hidden="true"></div>
 
@@ -103,7 +111,7 @@ Kind of inbound WebSocket frame reported to `telemetry_frame_stop`.
 TextFrame
 ```
 
-UTF-8 text frame.
+A WebSocket text data frame.
 
 ##### `BinaryFrame`
 
@@ -111,7 +119,7 @@ UTF-8 text frame.
 BinaryFrame
 ```
 
-Binary frame.
+A WebSocket binary data frame.
 
 <div class="api-entry-anchor" id="api-type-frameoutcome" aria-hidden="true"></div>
 
@@ -137,7 +145,7 @@ Disposition reported by `telemetry_frame_stop` for an inbound frame.
 FrameRouted
 ```
 
-Frame passed checks, decoded (if applicable), and entered runtime routing.
+The runtime admitted the frame's decoded message or raw binary data.
 
 ##### `FrameOversized`
 
@@ -145,7 +153,7 @@ Frame passed checks, decoded (if applicable), and entered runtime routing.
 FrameOversized
 ```
 
-Frame exceeded `max_inbound_frame_bytes`.
+The frame exceeded the configured inbound byte limit.
 
 ##### `FrameRateLimited`
 
@@ -161,7 +169,7 @@ Frame was dropped by the per-connection frame rate limiter.
 FrameDecodeFailed
 ```
 
-The active wire codec rejected the frame.
+The active codec could not decode the frame.
 
 ##### `FrameAdmissionRejected`
 
@@ -169,7 +177,7 @@ The active wire codec rejected the frame.
 FrameAdmissionRejected
 ```
 
-The runtime work queue rejected routing admission.
+The runtime rejected admission and the connection must close.
 
 <div class="api-entry-anchor" id="api-type-telemetry" aria-hidden="true"></div>
 
@@ -179,9 +187,11 @@ The runtime work queue rejected routing admission.
 pub type Telemetry
 ```
 
-Opaque transport telemetry context storing the enabled flag and transport
- label for `telemetry_start`, `telemetry_upgrade_stop`, and
- `telemetry_frame_stop`.
+A low-cost transport telemetry context.
+
+ When telemetry is disabled, operations avoid VM clock calls and event
+ construction. All transport identities use the socket system's telemetry
+ setting.
 
 <div class="api-entry-anchor" id="api-type-telemetrytransport" aria-hidden="true"></div>
 
@@ -195,7 +205,10 @@ pub type TelemetryTransport {
 }
 ```
 
-Identifies the WebSocket server adapter emitting transport telemetry.
+WebSocket transport implementations in beryl's telemetry schema.
+
+ The fixed labels are `mist`, `ewe`, and `custom`. All third-party
+ transports use `Custom`; implementation names cannot become metric labels.
 
 #### Constructors
 
@@ -205,7 +218,7 @@ Identifies the WebSocket server adapter emitting transport telemetry.
 Mist
 ```
 
-The `beryl_mist` Mist adapter.
+The Mist transport, with the `mist` metric label.
 
 ##### `Ewe`
 
@@ -213,7 +226,7 @@ The `beryl_mist` Mist adapter.
 Ewe
 ```
 
-The `beryl_ewe` Ewe adapter.
+The Ewe transport, with the `ewe` metric label.
 
 ##### `Custom`
 
@@ -221,7 +234,7 @@ The `beryl_ewe` Ewe adapter.
 Custom
 ```
 
-A custom third-party transport adapter.
+A third-party transport, with the fixed `custom` metric label.
 
 <div class="api-entry-anchor" id="api-type-upgradeoutcome" aria-hidden="true"></div>
 
@@ -251,7 +264,7 @@ Result reported by `telemetry_upgrade_stop` for a matched WebSocket
 UpgradeSucceeded
 ```
 
-Upgrade checks passed and the WebSocket handshake response succeeded.
+The transport's handshake response completed without an HTTP error status.
 
 ##### `OriginRejected`
 
@@ -275,7 +288,7 @@ The `vsn` query parameter specified an unsupported protocol version.
 AuthenticationRejected
 ```
 
-The `on_connect` callback returned `Error(ConnectRejected)`.
+The configured `on_connect` callback rejected the connection.
 
 ##### `CapacityRejected`
 
@@ -335,12 +348,19 @@ pub fn acquire_connection_slot(
 ) -> Result(ConnectionPermit, Nil)
 ```
 
-Acquires a connection slot for `ip` against `sockets`'s configured per-IP
- and global connection limiters.
+Try to acquire a configured connection slot for a transport.
 
- Returns `Error(Nil)` if `sockets` is not local to this BEAM node or if the
- configured connection limit is exhausted. When no limiter is configured,
- returns `Ok` with a no-op permit.
+ Pass the real socket peer IP or an address validated by the operator's
+ trusted-proxy policy. Do not pass unchecked client-supplied headers.
+ The shared server pipeline resolves this address and rejects unavailable
+ IPs before calling this function when IP-dependent controls are enabled.
+ This low-level function accepts the supplied key without validating it.
+ Return `Error(Nil)` when the configured per-IP or
+ per-system limit on this node is already reached, its per-IP rate is
+ exhausted, or pending admission fails its limit. The pending queue includes
+ reserved cancellation work; configure it with
+ `beryl.with_connection_queue_limits`. The call waits at most 100 ms after
+ publication. Full or oversized requests fail without entering the mailbox.
 
  #### Examples
 
@@ -365,7 +385,9 @@ Acquires a connection slot for `ip` against `sockets`'s configured per-IP
 pub fn active_codec(beryl.Sockets) -> codec.Codec
 ```
 
-Returns the default wire `Codec` configured on `sockets`.
+Return the wire codec configured for these sockets.
+
+ Transports use it to decode inbound frames in the connection process.
 
 <div class="api-entry-anchor" id="api-function-admit_socket" aria-hidden="true"></div>
 
@@ -384,13 +406,12 @@ pub fn admit_socket(
 ) -> Result(Nil, Nil)
 ```
 
-Registers a new WebSocket connection with `sockets` against the exact
- runtime process `owner`.
+Register a socket and its closer against the captured connection owner.
 
- Admission is atomic with respect to `owner`: if the runtime restarted after
- `runtime_pid` was read, admission fails instead of attaching to the
- replacement runtime. On rejection, invokes `close()` and returns
- `Error(Nil)`.
+ Install a monitor for `owner` before calling this function. Admission
+ succeeds only if that runtime instance processes the registration. A
+ restart cannot redirect it to the next runtime. On `Error`, this function
+ closes the connection so its bound permit can be released.
 
  #### Examples
 
@@ -431,11 +452,14 @@ Registers a new WebSocket connection with `sockets` against the exact
 pub fn bind_connection_slot(ConnectionPermit) -> Result(Nil, Nil)
 ```
 
-Transfers ownership of `permit` to the calling WebSocket connection
- process so the limiter monitors it and releases the slot automatically if
- the process exits.
+Transfer an acquired connection slot to the calling connection process.
 
- Returns `Error(Nil)` if binding fails or times out.
+ Acquisition already monitors the requesting process. This function replaces
+ that monitor without leaving the reservation unowned, so either process
+ dying reclaims the slot at the correct lifecycle stage. Returns
+ `Error(Nil)` when the reservation was already reclaimed or the limiter
+ cannot acknowledge the transfer. Failure cancels the permit; the connection
+ must close on error.
 
 <div class="api-entry-anchor" id="api-function-max_inbound_frame_bytes" aria-hidden="true"></div>
 
@@ -472,9 +496,9 @@ pub fn route_binary(
 ) -> Result(Nil, overload.AdmissionError)
 ```
 
-Routes a raw undecoded binary frame `data` from `socket_id` into `sockets`.
+Route a raw binary frame for a codec without a binary decoder.
 
- Used when the socket's active codec does not configure a binary decoder.
+ The runtime sends a `Binary` event to `update` for each joined topic.
 
 <div class="api-entry-anchor" id="api-function-route_decoded" aria-hidden="true"></div>
 
@@ -488,7 +512,14 @@ pub fn route_decoded(
 ) -> Result(Nil, overload.AdmissionError)
 ```
 
-Routes a decoded text protocol `message` from `socket_id` into `sockets`.
+Route a transport-decoded inbound message to the runtime. Decode in
+ the connection process (see `active_codec`) so parse cost and malformed
+ input never reach the runtime.
+
+ Runtime message-rate limiting applies after routing. If it sheds a
+ heartbeat, that heartbeat does not refresh the socket's deadline; sustained
+ over-rate traffic therefore leads to heartbeat eviction and a call to the
+ closer registered by `admit_socket`.
 
 <div class="api-entry-anchor" id="api-function-route_decoded_binary" aria-hidden="true"></div>
 
@@ -502,7 +533,10 @@ pub fn route_decoded_binary(
 ) -> Result(Nil, overload.AdmissionError)
 ```
 
-Routes a decoded binary protocol `message` from `socket_id` into `sockets`.
+Route a transport-decoded binary message while preserving its binary
+ frame classification for runtime telemetry and rate accounting.
+
+ Use `route_decoded` for messages decoded from text frames.
 
 <div class="api-entry-anchor" id="api-function-runtime_pid" aria-hidden="true"></div>
 
@@ -512,11 +546,11 @@ Routes a decoded binary protocol `message` from `socket_id` into `sockets`.
 pub fn runtime_pid(beryl.Sockets) -> Result(process.Pid, Nil)
 ```
 
-Returns the PID of the currently running app-dispatch runtime process for
- `sockets`, or `Error(Nil)` if the runtime is unavailable or on another node.
+Return the pid of the runtime that owns transport connections.
 
- Monitor this PID before calling `admit_socket` and pass it unchanged as
- `owner`.
+ On `Ok(pid)`, monitor that exact PID before admission and close the
+ connection on its `Down`. `Error(Nil)` means the runtime is unavailable
+ (pre-start or a restart window), so the connection must be refused.
 
 <div class="api-entry-anchor" id="api-function-socket_disconnected" aria-hidden="true"></div>
 
@@ -529,8 +563,12 @@ pub fn socket_disconnected(
 ) -> Nil
 ```
 
-Notifies `sockets` that the WebSocket connection identified by `socket_id`
- has closed.
+Announce that a socket's connection has closed.
+
+ Inbound work admitted before this call drains before `Closed`, including
+ work waiting in the router. Limits, faults, timeouts, and shutdown can still
+ interrupt the drain. This does not confirm delivery of replies to the closed
+ connection.
 
 <div class="api-entry-anchor" id="api-function-telemetry" aria-hidden="true"></div>
 
@@ -543,7 +581,12 @@ pub fn telemetry(
 ) -> Telemetry
 ```
 
-Builds a transport `Telemetry` context for `sockets` and `transport`.
+Create a telemetry context from the socket system's configuration.
+
+ Third-party transports use `telemetry(sockets, Custom)` with the public
+ shared server pipeline. Enabled events use the fixed `custom` transport
+ label. Disabled contexts still support shared setup and frame routing
+ without emitting transport events.
 
 <div class="api-entry-anchor" id="api-function-telemetry_frame_stop" aria-hidden="true"></div>
 

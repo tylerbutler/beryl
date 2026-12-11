@@ -1,10 +1,16 @@
-//// WebSocket transport adapter connecting Mist servers to `beryl`.
+//// WebSocket transport adapter connecting Mist servers to beryl.
 ////
 //// Delegates path matching, origin checks, protocol version validation,
 //// connection limits, `on_connect` authorization, frame sizing, rate limiting,
 //// and outbound write accounting to `beryl/transport/server`. Closes the
 //// underlying Glisten socket on runtime-initiated force close and extracts
 //// peer IP addresses from `mist.get_connection_info`.
+////
+//// The default origin policy, `beryl/transport/origin.SameAuthority`,
+//// compares host and explicit port, ignores scheme, and admits requests
+//// without `Origin`. It does not normalize default ports or trust
+//// forwarded-host headers. Use `server.with_allowed_origins` for exact
+//// scheme/host/port matching; that policy rejects requests without `Origin`.
 ////
 //// ## Example
 ////
@@ -44,13 +50,23 @@ import glisten/socket as glisten_socket
 import glisten/transport as glisten_transport
 import mist.{type Connection, type ResponseData, type WebsocketConnection}
 
-/// Attempts to upgrade `request` into a `beryl` WebSocket connection on
+/// Attempts to upgrade `request` into a beryl WebSocket connection on
 /// `sockets` using `config`.
 ///
 /// Calls `next` when `request.path` does not match the path configured in
 /// `config`. Returns an empty HTTP error response (`mist.Bytes` with an empty
 /// body) when origin, protocol version, client IP, connection limit, or
 /// `on_connect` checks reject the upgrade.
+///
+/// Path matching, origin policy, `?vsn` version negotiation, connection
+/// limits (per-IP and per beryl system on the current node, rejected with
+/// `429 Too Many Requests`), and the `on_connect` callback use the shared
+/// admission pipeline. See `beryl/transport/server.upgrade` for the full
+/// contract. Enforcement defaults to the real TCP peer IP; forwarded headers
+/// are ignored. Use `server.with_client_ip_extractor` only with an explicit
+/// trusted-proxy policy. With either per-IP control enabled, address failures
+/// reject with 403 before admission. Without either control, an address is not
+/// required.
 ///
 /// ## Examples
 ///
@@ -111,11 +127,16 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
   |> result.map(fn(info) { mist.ip_address_to_string(info.ip_address) })
 }
 
-/// Builds a Mist request handler that routes WebSocket upgrade requests
-/// through `upgrade` and forwards all other requests to `http_fallback`.
+/// Build a combined request handler that serves both WebSocket upgrades and
+/// regular HTTP from a single Mist listener.
 ///
-/// Requests whose path does not match `config` also fall through to
-/// `http_fallback`.
+/// The returned function inspects and routes each request:
+/// - It passes WebSocket upgrade requests for the configured socket path to
+///   [`upgrade`](#upgrade), which also runs any `on_connect` callback.
+/// - It passes all other requests to `http_fallback`. This includes non-upgrade
+///   requests and upgrades for a different path.
+///
+/// This removes the need to write an upgrade guard:
 ///
 /// ## Examples
 ///
@@ -149,6 +170,7 @@ pub fn handler(
   )
 }
 
+/// Perform the actual WebSocket upgrade
 fn do_upgrade(
   request: Request(Connection),
   sockets: Sockets,
@@ -191,6 +213,10 @@ fn force_close(
   }
 }
 
+/// Handle incoming WebSocket messages.
+///
+/// Inbound frames run the shared size/rate/decode pipeline; outbound
+/// `SendRequest`s from the runtime are written to the Mist connection.
 fn on_message(
   state: ConnectionState,
   message: mist.WebsocketMessage(SendRequest),

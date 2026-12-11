@@ -18,11 +18,11 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl/"><code>beryl</code></a>
-  <p>Core configuration, supervision, and broadcasting entry point for <code>beryl</code>.</p>
+  <p>Core configuration, supervision, and broadcasting entry point for beryl.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-channel/"><code>beryl/channel</code></a>
-  <p>Per-topic typed channel composition API built on top of <code>beryl</code>.</p>
+  <p>Per-topic typed channel composition API built on top of beryl.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-error/"><code>beryl/error</code></a>
@@ -34,7 +34,7 @@ Find public types, functions, and constants by package and module.
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-overload/"><code>beryl/overload</code></a>
-  <p>Work-queue boundaries, admission errors, occupancy snapshots, and capacity limits for overload protection across <code>beryl</code>.</p>
+  <p>Work-queue boundaries, admission errors, occupancy snapshots, and capacity limits for overload protection across beryl.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-presence/"><code>beryl/presence</code></a>
@@ -54,15 +54,15 @@ Find public types, functions, and constants by package and module.
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-socket/"><code>beryl/socket</code></a>
-  <p>Typed socket events, effects, opaque reply/join references, and sender handles for <code>beryl</code>'s app-dispatch runtime.</p>
+  <p>Typed socket events, effects, opaque reply/join references, and sender handles for beryl's app-dispatch runtime.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-topic/"><code>beryl/topic</code></a>
-  <p>Topic pattern parsing, wildcard extraction, segment utilities, and topic/event validation for <code>beryl</code> channels.</p>
+  <p>Topic pattern parsing, wildcard extraction, segment utilities, and topic/event validation for beryl channels.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-transport/"><code>beryl/transport</code></a>
-  <p>Public transport SPI connecting WebSocket server adapters to a <code>beryl</code> runtime.</p>
+  <p>Public transport SPI connecting WebSocket server adapters to a beryl runtime.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-transport-origin/"><code>beryl/transport/origin</code></a>
@@ -70,7 +70,7 @@ Find public types, functions, and constants by package and module.
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-transport-server/"><code>beryl/transport/server</code></a>
-  <p>Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and inbound frame pipeline for <code>beryl</code> transport adapters.</p>
+  <p>Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and inbound frame pipeline for beryl transport adapters.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-wire/"><code>beryl/wire</code></a>
@@ -87,7 +87,7 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl_ewe/"><code>beryl_ewe</code></a>
-  <p>WebSocket transport adapter connecting Ewe servers to <code>beryl</code>.</p>
+  <p>WebSocket transport adapter connecting Ewe servers to beryl.</p>
 </li>
 </ul>
 
@@ -105,7 +105,7 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl_mist/"><code>beryl_mist</code></a>
-  <p>WebSocket transport adapter connecting Mist servers to <code>beryl</code>.</p>
+  <p>WebSocket transport adapter connecting Mist servers to beryl.</p>
 </li>
 </ul>
 

@@ -1,4 +1,4 @@
-//// Supervision-owner actor wrapping `beryl`'s internal `static_supervisor`
+//// Supervision-owner actor wrapping beryl's internal `static_supervisor`
 //// subtree to coordinate graceful shutdown through `beryl.stop`.
 ////
 //// ## Shutdown barrier
@@ -8,7 +8,7 @@
 //// (`RuntimeStopped`) and the linked subtree supervisor exits (`LinkedExit`)
 //// in arbitrary order, `StopProgress` waits for both events before replying
 //// on `finished` and exiting with reason `normal` (so a `Transient` parent
-//// supervisor does not restart `beryl`).
+//// supervisor does not restart beryl).
 ////
 //// If the inner supervisor exits while `stop_state` is `Running`, this actor
 //// disables exit trapping and stops abnormally so the parent supervisor

@@ -1,20 +1,24 @@
 //// Work-queue boundaries, admission errors, occupancy snapshots, and capacity
-//// limits for overload protection across `beryl`.
+//// limits for overload protection across beryl.
+////
+//// Counts include queued and executing work. Accounted payload bytes are not
+//// a measurement of BEAM heap memory. Typed messages, closures, application
+//// state, raw PubSub delivery, and transport buffers are outside byte limits.
 
 /// Identifies which queue or batch boundary rejected work or reported
 /// occupancy.
 pub type Boundary {
-  /// Shared app-dispatch router queue.
+  /// Work awaiting or executing runtime routing.
   RouterQueue
-  /// Per-socket inbox queue.
+  /// Work retained for one socket, including suspended work and reports.
   SocketQueue
-  /// Per-channel worker queue.
+  /// Input retained for a topic worker.
   WorkerQueue
-  /// Presence actor work queue.
+  /// Presence mutations awaiting or executing application.
   PresenceQueue
-  /// Per-connection outbound frame queue.
+  /// Connection admission work, including reserved cancellation work.
   ConnectionQueue
-  /// Batch of callback effects returned from one update step.
+  /// The complete set of effects returned by one application callback.
   CallbackBatch
 }
 
@@ -26,7 +30,7 @@ pub type AdmissionError {
   Closed
   /// The queue reached its item or byte limit.
   Overloaded(
-    /// Queue boundary that rejected admission.
+    /// The boundary whose capacity would be exceeded.
     boundary: Boundary,
   )
   /// A single work item exceeded the queue's maximum byte limit.
@@ -36,7 +40,10 @@ pub type AdmissionError {
   )
 }
 
-/// Errors returned by synchronous calls backed by an admission-controlled queue.
+/// A time-limited request failed before admission or while awaiting completion.
+///
+/// Exhaustive matches must include `RequestInvalidTimeout`. Internal callers
+/// with fixed valid timeouts must still preserve this error when forwarding it.
 pub type CallError {
   /// The request could not be admitted to the target queue.
   AdmissionRejected(AdmissionError)
@@ -44,40 +51,43 @@ pub type CallError {
   RequestTimedOut
   /// The owning process exited or became unreachable while handling the call.
   OwnerUnavailable
-  /// The caller supplied a non-positive timeout value.
+  /// A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
   RequestInvalidTimeout(
     /// The rejected timeout duration in milliseconds.
     timeout_milliseconds: Int,
   )
 }
 
-/// Point-in-time queue usage and rejection counters for a single `Boundary`.
+/// Owner-independent accounting. Bytes exclude opaque function environments.
+/// `cancelled` counts removed pending work and reclaimed abandoned reservations.
+/// Age is in milliseconds.
 pub type Occupancy {
+  /// A snapshot of current counts and cumulative queue statistics.
   Occupancy(
-    /// Queue boundary this snapshot describes.
+    /// The admission boundary measured by this snapshot.
     boundary: Boundary,
-    /// Number of queued items currently waiting.
+    /// Current accounted items, including queued and executing work.
     items: Int,
     /// Total estimated bytes of queued items currently waiting.
     bytes: Int,
-    /// Configured maximum item count.
+    /// The configured maximum accounted item count.
     max_items: Int,
-    /// Configured maximum byte total.
+    /// The configured maximum accounted payload bytes.
     max_bytes: Int,
-    /// Peak observed queued item count.
+    /// The highest accounted item count since this queue was created.
     high_items: Int,
-    /// Peak observed queued byte total.
+    /// The highest accounted byte count since this queue was created.
     high_bytes: Int,
     /// Cumulative number of items rejected at admission.
     rejected: Int,
-    /// Cumulative number of queued items cancelled before execution.
+    /// The number of cancelled pending items and reclaimed reservations.
     cancelled: Int,
     /// Age in milliseconds of the oldest queued item, or `0` when empty.
     oldest_age_milliseconds: Int,
   )
 }
 
-/// Validation errors returned by `limits`.
+/// A queue limit must be positive.
 pub type LimitError {
   /// The item limit was zero or negative.
   InvalidItemLimit

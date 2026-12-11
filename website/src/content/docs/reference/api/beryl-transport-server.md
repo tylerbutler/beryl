@@ -1,6 +1,6 @@
 ---
 title: "beryl/transport/server"
-description: "Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and inbound frame pipeline for `beryl` transport adapters."
+description: "Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and inbound frame pipeline for beryl transport adapters."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -15,10 +15,23 @@ tableOfContents:
 <div class="api-reference-marker" aria-hidden="true"></div>
 
 Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and
- inbound frame pipeline for `beryl` transport adapters.
+ inbound frame pipeline for beryl transport adapters.
 
- Transport packages (`beryl_ewe`, `beryl_mist`, or custom servers) integrate
- through five steps:
+ This module provides everything a WebSocket transport package needs that
+ does not depend on a particular web server: transport configuration and
+ its builders, the upgrade admission pipeline (path matching, origin
+ policy, `?vsn` negotiation, connection limits, `on_connect`
+ authentication), per-connection lifecycle choreography, and the inbound
+ frame pipeline (size caps, frame-rate limiting, decoding, routing), plus
+ outbound admission limits and write accounting.
+
+ Transport packages such as `beryl_mist` and `beryl_ewe` supply only the
+ server-specific glue: the WebSocket upgrade call, frame sending, and peer
+ IP extraction. All functions here are generic over the `gleam/http`
+ request body type, so one config value works with any transport whose
+ server exposes `gleam/http` requests.
+
+ A transport integrates in five steps:
  1. Configure path, origin policy, `on_connect`, client IP extraction, and
     outbound limits with `default_config` and `with_*`.
  2. Admit HTTP upgrades with `upgrade` (or `handler`).
@@ -79,7 +92,7 @@ pub type ClientIpError {
 }
 ```
 
-Errors returned by a custom `client_ip_extractor`.
+Why a trustworthy client address could not be obtained.
 
 #### Constructors
 
@@ -97,7 +110,7 @@ No client IP address was available for the connection.
 ClientIpExtractionFailed
 ```
 
-Extracting or parsing the client IP address failed.
+The configured extractor could not validate or resolve an address.
 
 <div class="api-entry-anchor" id="api-type-connecterror" aria-hidden="true"></div>
 
@@ -156,7 +169,7 @@ Error returned by a transport's `force_close` callback when closing the
 ForceCloseFailed(reason: String)
 ```
 
-Closing the underlying transport socket failed with `reason`.
+The transport could not force the underlying socket closed.
 
 <div class="api-entry-anchor" id="api-type-framedisposition" aria-hidden="true"></div>
 
@@ -169,7 +182,7 @@ pub type FrameDisposition {
 }
 ```
 
-Disposition returned by frame handlers and `finish_outbound_write`.
+What a transport must do after it handles an inbound frame.
 
 #### Constructors
 
@@ -187,7 +200,7 @@ Keep the WebSocket connection open with the updated `ConnectionState`.
 Stop
 ```
 
-Close the WebSocket connection.
+Close the connection after a frame limit or transport write failure.
 
 <div class="api-entry-anchor" id="api-type-outboundconfigerror" aria-hidden="true"></div>
 
@@ -202,7 +215,7 @@ pub type OutboundConfigError {
 }
 ```
 
-Validation errors returned by `with_outbound_limits`.
+Errors returned when configuring a connection's outbound budget.
 
 #### Constructors
 
@@ -212,7 +225,7 @@ Validation errors returned by `with_outbound_limits`.
 InvalidMaxOutboundFrames
 ```
 
-`max_frames` was less than `1`.
+The frame limit was less than one.
 
 ##### `InvalidMaxOutboundBytes`
 
@@ -220,7 +233,7 @@ InvalidMaxOutboundFrames
 InvalidMaxOutboundBytes
 ```
 
-`max_bytes` was less than `1`.
+The byte limit was less than one.
 
 ##### `MaxOutboundFramesTooLarge`
 
@@ -228,7 +241,7 @@ InvalidMaxOutboundBytes
 MaxOutboundFramesTooLarge
 ```
 
-`max_frames` exceeded `8_388_607`.
+The frame limit cannot fit in the transport's atomic counter.
 
 ##### `MaxOutboundBytesTooLarge`
 
@@ -236,7 +249,7 @@ MaxOutboundFramesTooLarge
 MaxOutboundBytesTooLarge
 ```
 
-`max_bytes` exceeded `1_099_511_627_775`.
+The byte limit cannot fit in the transport's atomic counter.
 
 <div class="api-entry-anchor" id="api-type-sendrequest" aria-hidden="true"></div>
 
@@ -256,8 +269,12 @@ pub type SendRequest {
 }
 ```
 
-Outbound commands delivered to the WebSocket connection process via the
- `Selector(SendRequest)` returned by `init_connection`.
+Outbound requests from the runtime to a connection process.
+
+ Transports receive these as custom or user WebSocket messages. They send
+ the frame or close the connection. `bytes` is the retained binary charge,
+ not necessarily the frame's logical length. Pass it unchanged to
+ `finish_outbound_write`.
 
 #### Constructors
 
@@ -301,10 +318,10 @@ Close the WebSocket connection immediately.
 pub type TransportConfig(a)
 ```
 
-Opaque configuration for a WebSocket transport adapter handling requests
- with body type `body`.
+Configuration for a WebSocket transport.
 
- Construct with `default_config` and customize with `with_*` builders.
+ The `body` parameter is the server's request body type. The same
+ configuration works with any transport built on `gleam/http` requests.
 
 <div class="api-entry-anchor" id="api-type-writeerror" aria-hidden="true"></div>
 
@@ -327,7 +344,10 @@ Error passed to `finish_outbound_write` when sending an outbound WebSocket
 WriteFailed(reason: String)
 ```
 
-Writing the frame to the underlying WebSocket connection failed.
+A safe description of the transport's write error.
+
+ This reason is logged. Use a socket-error formatter that returns only
+ error descriptions, never frame contents or connection metadata.
 
 ## Functions
 
@@ -339,8 +359,12 @@ Writing the frame to the underlying WebSocket connection failed.
 pub fn admitted_runtime(ConnectionState) -> option.Option(process.Pid)
 ```
 
-Returns the runtime PID that admitted this connection, or `None` if
- admission failed or the runtime was unavailable during `init_connection`.
+Return the exact runtime that successfully admitted this connection.
+
+ `None` means initialization could not admit the socket; use the normal
+ close path. This captured PID does not change after a runtime restart.
+ Transports that need an extra lifecycle monitor must monitor this PID,
+ not resolve the current runtime again.
 
 <div class="api-entry-anchor" id="api-function-close_connection" aria-hidden="true"></div>
 
@@ -366,8 +390,15 @@ pub fn connect_seed(
 ) -> socket.ConnectSeed
 ```
 
-Extracts a `ConnectSeed` from the upgrade `request` and `on_connect`
- `metadata`.
+Build the connection seed for an app-dispatch system's `init` function.
+
+ The function receives the seed as `ConnectInfo.seed`. Systems that do not
+ use connect metadata can ignore it.
+
+ `metadata` is the ordered list of string pairs from the configured
+ `on_connect` callback. It is empty when no callback is configured or the
+ callback returns no metadata. This function preserves order and duplicate
+ keys.
 
 <div class="api-entry-anchor" id="api-function-default_config" aria-hidden="true"></div>
 
@@ -377,17 +408,20 @@ Extracts a `ConnectSeed` from the upgrade `request` and `on_connect`
 pub fn default_config(String) -> TransportConfig(a)
 ```
 
-Returns the default `TransportConfig` for WebSocket upgrades on `path`.
+Create a default transport config with no connect hook.
 
- Normalizes `path` by collapsing empty segments with a leading `"/"` (for
- example `"socket/"` becomes `"/socket"` and `""` becomes `"/"`).
+ The resulting configuration sets `ConnectSeed.metadata` to `[]` and applies
+ the `origin.SameAuthority` policy. A present `Origin` must have the same
+ host and explicit port as `Host` (case-insensitive); its scheme is ignored.
+ Default ports are not normalized and forwarded-host headers are not used.
+ Non-browser clients with no `Origin` header are admitted.
+ Each connection also has an outbound budget of 256 frames
+ and 1 MiB of retained payload binaries. A connection that exceeds either
+ limit is closed.
 
- Defaults:
- - `origin_policy`: `origin.SameAuthority`
- - `on_connect`: `None`
- - `client_ip_extractor`: `None`
- - `max_outbound_frames`: `256`
- - `max_outbound_bytes`: `1_048_576` (1 MiB)
+ Add `with_on_connect` to authenticate connections and/or seed connect
+ metadata. Use `with_allowed_origins` to set an explicit allow-list. Use
+ `with_allow_all_origins` to opt out of origin checking entirely.
 
  #### Examples
 
@@ -411,11 +445,17 @@ pub fn finish_outbound_write(
 ) -> FrameDisposition
 ```
 
-Completes accounting for an outbound `SendText` or `SendBinary` write.
+Complete one outbound write.
 
- Releases `bytes` from the outbound budget. Returns `Continue(state)` on
- `Ok(Nil)`. On `Error(WriteFailed(reason))`, cancels the remaining outbound
- budget, logs a warning, and returns `Stop`.
+ On success, this releases the frame and byte reservation and keeps the
+ connection open. On error, it releases the reservation, records the
+ connection as closed, logs the failure, and tells the transport to stop.
+ Pass the `bytes` from the corresponding `SendRequest` unchanged; do not
+ recompute it from the logical frame size.
+
+ Pass `Ok(Nil)` for a successful write, or map the native transport error
+ to `Error(WriteFailed(reason))`. The reason must contain only a safe error
+ description; it is logged even when payload logging is disabled.
 
 <div class="api-entry-anchor" id="api-function-handle_binary_frame" aria-hidden="true"></div>
 
@@ -447,11 +487,15 @@ pub fn handle_text_frame(
 ) -> FrameDisposition
 ```
 
-Validates, rate-limits, decodes, and routes an inbound UTF-8 text frame.
+Size-check, rate-check, and decode an inbound text frame in the
+ connection process, so parse cost stays there and only valid,
+ rate-admitted messages reach the runtime.
 
- Returns `Stop` if the frame exceeds `max_inbound_frame_bytes` or if runtime
- admission rejects the message. Drops rate-limited or undecodable frames and
- returns `Continue` with updated rate-limiter state.
+ Oversized frames return `Stop` and close the connection. The function
+ silently drops over-rate frames. It logs and drops frames that it cannot
+ decode at debug level. With explicit payload logging opt-in, only this
+ text decode diagnostic includes a grapheme-limited `frame_preview`.
+ Binary frames, successful frames, and connect metadata have no preview.
 
 <div class="api-entry-anchor" id="api-function-handler" aria-hidden="true"></div>
 
@@ -464,9 +508,10 @@ pub fn handler(
 ) -> fn(request.Request(a)) -> response.Response(b)
 ```
 
-Builds an HTTP request handler that dispatches requests passing
- `is_websocket_request` to `upgrade` and all other requests to
- `http_fallback`.
+Build a request handler for WebSocket upgrades and other HTTP requests.
+
+ The handler sends upgrade requests to the transport-specific `upgrade`
+ function. It sends all other requests to HTTP.
 
 <div class="api-entry-anchor" id="api-function-init_connection" aria-hidden="true"></div>
 
@@ -486,22 +531,30 @@ pub fn init_connection(
 ) -> #(ConnectionState, process.Selector(SendRequest))
 ```
 
-Initializes a WebSocket connection inside the connection's own BEAM process.
+Initialize a new WebSocket connection in its connection process.
 
- Performs five setup steps:
- 1. Binds `connection_permit` to `process.self()`.
- 2. Generates a 128-bit random hex `socket_id`, outbound `SendRequest`
-    subject, and outbound budget.
- 3. Captures and monitors `transport.runtime_pid(sockets)` before admission,
-    mapping the monitor's `Down` event to `Close` on the returned selector.
- 4. Admits the socket into that exact runtime with `socket_codec` (or the
-    default codec configured on `sockets` when `None`).
- 5. Configures outbound `send` / `send_binary` callbacks that reserve
-    `binary:referenced_byte_size` bytes against `config`'s outbound limits
-    and invoke `force_close` on overflow.
+ This function binds the held connection slot to the calling process. The
+ limiter reclaims the slot if the process dies without a clean close. The
+ function then monitors the owning runtime and atomically registers the
+ socket and its runtime-triggered closer with that owner. A concurrent
+ restart cannot redirect admission to the next runtime. The connection
+ closes if no runtime is available or the captured owner changed.
 
- If permit binding fails or the runtime is unavailable, releases the permit
- and queues `Close` on the returned selector.
+ Returns the connection state and a selector (extending `base_selector`)
+ that delivers `SendRequest` values from the runtime; the transport must
+ select on it and act on each request. If the request owner died before the
+ transfer, the reservation bind fails, runtime admission is skipped, and
+ the selector immediately delivers `Close`. Call `close_connection` when
+ the connection closes. `logger_name` names the transport in decode diagnostics
+ (e.g. `"beryl_mist"`). `codec` is the codec negotiated for this socket;
+ `None` inherits the app-wide codec.
+
+ `force_close` must immediately close the underlying socket. beryl calls
+ it if binding fails or the outbound budget is full, so a blocked writer
+ cannot build up a mailbox with no limit. Return an error when the close fails
+ unexpectedly; beryl logs that failure. beryl releases the connection slot
+ and reports the disconnect before calling it, since a forced stop can
+ bypass the transport's normal close callback.
 
 <div class="api-entry-anchor" id="api-function-is_websocket_request" aria-hidden="true"></div>
 
@@ -511,8 +564,11 @@ Initializes a WebSocket connection inside the connection's own BEAM process.
 pub fn is_websocket_request(request.Request(a)) -> Bool
 ```
 
-Returns `True` if `request` includes an `Upgrade: websocket` header
- (case-insensitive).
+Determine whether a request is a WebSocket upgrade request.
+
+ This function checks for the standard `Upgrade: websocket` header without
+ regard to case. Use it to distinguish WebSocket handshakes from regular
+ HTTP traffic on the same listener.
 
 <div class="api-entry-anchor" id="api-function-upgrade" aria-hidden="true"></div>
 
@@ -531,18 +587,56 @@ pub fn upgrade(
 ) -> response.Response(b)
 ```
 
-Runs the shared WebSocket upgrade admission pipeline for `request`.
+Run the shared upgrade admission pipeline for a request.
 
- Compares the normalized request path against `config`'s path and calls
- `next()` when they differ. On a matching path, evaluates checks in order:
- 1. `OriginPolicy` (rejects with `403`)
- 2. Protocol `vsn` query parameter (rejects with `403`)
- 3. Client IP resolution when required by `sockets` (rejects with `403`;
-    falls back to `"unknown"` when per-IP limits are not active)
- 4. Connection slot acquisition (rejects with `429`)
- 5. `on_connect` callback (rejects with `403` and releases the slot)
- 6. `accept(metadata, permit)` (releases the slot and records
-    `HandshakeFailed` if the returned response status is `>= 400`)
+ When the request path matches `config.path`, the pipeline:
+ 1. Applies the configured origin policy and the `?vsn` version check,
+    rejecting failures with `reject(403)`.
+ 2. Resolves the client IP using the configured extractor or TCP peer.
+    With either per-IP control enabled, address failure rejects with 403.
+ 3. Acquires a connection slot for that IP (per-IP and per-system ceilings
+    and connection-attempt rate), rejecting with 429 when at a limit.
+ 4. Runs any `on_connect` callback; on `Error(ConnectRejected)` the slot is
+    released and the request is rejected with `reject(403)`.
+ 5. Hands admitted requests to `accept` with the callback's connect
+    metadata (empty when no callback is configured) and the held permit.
+
+ Non-matching paths fall through to `next`.
+
+ #### Path matching
+
+ Request and configured paths are normalized without trailing or doubled
+ slashes before an exact comparison.
+
+ #### Connection limits
+
+ When `beryl.with_max_connections_per_ip` is configured, the limit is
+ enforced before completing the handshake, returning `reject(429)` once the
+ client is at its limit. `request_ip` must return the **real socket peer IP**
+ from the TCP connection, or `Error(Nil)` when unavailable. The default
+ ignores forwarded headers. Use `with_client_ip_extractor` only with an
+ explicit operator trust policy to override that address.
+
+ With either per-IP control enabled, unavailable IPs reject with 403 and
+ `ClientIpUnavailable`; extractor errors use their corresponding outcome.
+ Empty or `"unknown"` extractor results use `ClientIpExtractionFailed`.
+ No slot or rate token is consumed on address failure. Without IP-dependent
+ controls, failed lookup uses `"unknown"` only as an unused per-IP key;
+ total connection ceilings still apply.
+
+ `beryl.with_connection_rate_per_ip` independently caps connection attempts
+ from the same effective client IP and returns `reject(429)` when its bucket is
+ exhausted. Its state survives disconnects and app runtime restarts, so
+ reconnecting does not refresh the configured burst.
+
+ When `beryl.with_max_connections` is configured, a ceiling on concurrent
+ connections across all IPs for the supplied `Sockets` system is likewise
+ enforced with `reject(429)` before allocating any long-lived socket/runtime
+ state. The two limits compose: a connection must be under both to be
+ admitted. The total ceiling bounds resource use when a per-IP limit alone
+ cannot (many distributed source addresses / IPv6 rotation). Each
+ independently constructed system has a separate limiter on its BEAM node.
+ Use the load balancer's controls for a cluster-wide cap.
 
 <div class="api-entry-anchor" id="api-function-with_allow_all_origins" aria-hidden="true"></div>
 
@@ -552,7 +646,13 @@ Runs the shared WebSocket upgrade admission pipeline for `request`.
 pub fn with_allow_all_origins(TransportConfig(a)) -> TransportConfig(a)
 ```
 
-Sets the upgrade `OriginPolicy` to `origin.AllowAll`.
+Disable `Origin` checking, allowing WebSocket upgrades from any origin.
+
+ This disables the default `origin.SameAuthority` CSWSH protection. Use it only
+ for sockets that do not rely on ambient browser credentials (cookies,
+ sessions) for authorization, or that authenticate every message
+ independently. For cookie/session-authenticated apps, prefer the default
+ `SameAuthority` policy or `with_allowed_origins`.
 
 <div class="api-entry-anchor" id="api-function-with_allowed_origins" aria-hidden="true"></div>
 
@@ -565,7 +665,18 @@ pub fn with_allowed_origins(
 ) -> TransportConfig(a)
 ```
 
-Sets the upgrade `OriginPolicy` to `origin.AllowList(origins)`.
+Restrict WebSocket upgrades to requests whose `Origin` header exactly
+ matches one of the given values.
+
+ This replaces the default `origin.SameAuthority` policy with an
+ `origin.AllowList`. Values are matched exactly against the full `Origin`
+ header, including scheme and host (and port when present), such as
+ `"https://app.example.com"`. Missing or non-matching origins are rejected
+ with `403 Forbidden` before the WebSocket handshake.
+
+ Prefer this over `with_allow_all_origins` when you know the exact origins
+ that should be allowed (e.g. behind a reverse proxy that rewrites the
+ `Host` header, where `SameAuthority` cannot see the public host).
 
 <div class="api-entry-anchor" id="api-function-with_client_ip_extractor" aria-hidden="true"></div>
 
@@ -578,25 +689,53 @@ pub fn with_client_ip_extractor(
 ) -> TransportConfig(a)
 ```
 
-Configures a custom client IP extractor for per-IP connection limiting.
+Override the TCP peer address used for both per-IP connection controls.
 
- Receives the HTTP `Request` and the transport's raw peer IP lookup result.
- Returning `Ok("")` or `Ok("unknown")` is treated as
- `Error(ClientIpExtractionFailed)`.
+ The callback receives the request and the real TCP peer lookup result.
+ Return a canonical numeric IP address, or a `ClientIpError`. Empty strings
+ and the reserved `"unknown"` value are treated as extraction failures.
+ The callback runs once after origin/version checks and before admission
+ and authentication. It must return errors rather than raise exceptions.
+
+ Only trust forwarded headers after verifying the immediate peer against
+ your trusted-proxy policy. The operator owns trusted-hop traversal, header
+ ambiguity checks, numeric IP parsing, and canonical formatting. beryl does
+ not parse these headers or validate arbitrary nonempty address strings.
+
+ With either per-IP concurrency or connection-attempt rate limiting enabled,
+ address failure rejects the upgrade with 403 and a distinct telemetry
+ outcome. It never falls back to the peer or an unidentified-client bucket.
+ Without either control, address failure does not block admission; total
+ connection ceilings still apply. Frame and message rate keys do not change.
 
  #### Examples
+
+ This example trusts `X-Forwarded-For` only when the TCP peer is the
+ operator's own proxy at `10.0.0.5`. It takes the last entry, which that
+ proxy appended. Every other peer keeps its TCP address.
 
  ```gleam
  import beryl/transport/server
  import gleam/http/request
+ import gleam/list
+ import gleam/string
 
  let _proxied_config =
    server.default_config("/socket/websocket")
    |> server.with_client_ip_extractor(fn(req, peer) {
-     case request.get_header(req, "x-forwarded-for"), peer {
-       Ok(forwarded), _ -> Ok(forwarded)
-       Error(Nil), Ok(ip) -> Ok(ip)
-       Error(Nil), Error(Nil) -> Error(server.ClientIpUnavailable)
+     case peer {
+       Ok("10.0.0.5") ->
+         case request.get_header(req, "x-forwarded-for") {
+           Ok(forwarded) ->
+             case list.last(string.split(forwarded, ",")) {
+               // Parse and canonicalize the address before returning it.
+               Ok(client) -> Ok(string.trim(client))
+               Error(Nil) -> Error(server.ClientIpExtractionFailed)
+             }
+           Error(Nil) -> Error(server.ClientIpExtractionFailed)
+         }
+       Ok(ip) -> Ok(ip)
+       Error(Nil) -> Error(server.ClientIpUnavailable)
      }
    })
  ```
@@ -612,25 +751,39 @@ pub fn with_on_connect(
 ) -> TransportConfig(a)
 ```
 
-Configures an authentication/authorization callback executed during
- `upgrade` after origin, version, client IP, and connection-limit checks
- succeed.
+Set a socket-level connect/authentication callback on the transport config.
 
- Key/value pairs returned in `Ok(metadata)` become `ConnectSeed.metadata` in
- the socket's `ConnectInfo`. Returning `Error(ConnectRejected)` releases the
- acquired connection permit and rejects the upgrade with HTTP `403`.
+ The callback receives the HTTP request before the WebSocket upgrade. It
+ runs once per socket. Return `Ok(metadata)` to allow the connection and
+ set `ConnectSeed.metadata`. The metadata is an ordered list of string
+ pairs delivered to the app's `init` through `ConnectInfo.seed`. Return
+ `Error(ConnectRejected)` to reject the connection with a 403 Forbidden
+ response before any topic join.
+
+ `ConnectSeed.metadata` preserves callback order and duplicate keys.
+ Transports never log metadata values.
 
  #### Examples
+
+ Browsers cannot set custom headers on a WebSocket upgrade, so browser
+ clients usually send a short-lived token in the query string. Verify it
+ here and put only the derived identity in the metadata.
 
  ```gleam
  import beryl/transport/server
  import gleam/http/request
+ import gleam/list
+ import gleam/result
 
  let _authed_config =
    server.default_config("/socket/websocket")
    |> server.with_on_connect(fn(req) {
-     case request.get_header(req, "authorization") {
-       Ok(token) -> Ok([#("token", token)])
+     let user_id =
+       request.get_query(req)
+       |> result.try(list.key_find(_, "token"))
+       |> result.try(verify_token)
+     case user_id {
+       Ok(user_id) -> Ok([#("user_id", user_id)])
        Error(Nil) -> Error(server.ConnectRejected)
      }
    })
@@ -648,14 +801,20 @@ pub fn with_outbound_limits(
 ) -> Result(TransportConfig(a), OutboundConfigError)
 ```
 
-Validates and sets per-connection outbound queue limits on `config`.
+Set the per-connection outbound frame and retained-payload-byte limits.
 
- Valid ranges:
- - `max_frames`: `1` through `8_388_607`
- - `max_bytes`: `1` through `1_099_511_627_775`
+ `max_frames` must be from 1 through 8,388,607. `max_bytes` must be from 1
+ through 1,099,511,627,775 (one byte less than 1 TiB). Before beryl enqueues
+ a text or binary frame, it reserves one frame and the payload's referenced
+ BEAM binary size. A sub-binary is charged for its full backing allocation,
+ not only its logical length. Shared backing allocations are charged once
+ per frame; beryl does not copy or deduplicate them.
 
- When a connection exceeds either limit, `beryl` force-closes the socket to
- protect memory against stalled clients.
+ If either limit would be exceeded, the frame is rejected and the slow
+ connection is closed. This transport reservation is independent of runtime
+ work reservations and lasts until a successful write, a write error, or
+ connection close. It is not a total-memory cap: process heaps, WebSocket
+ framing, and transport or kernel buffers are outside this budget.
 
  #### Examples
 

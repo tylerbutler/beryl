@@ -1,8 +1,11 @@
 //// Topic pattern parsing, wildcard extraction, segment utilities, and
-//// topic/event validation for `beryl` channels.
+//// topic/event validation for beryl channels.
 ////
-//// Topics use `:`-delimited segments such as `"room:lobby"` or
-//// `"org:acme:room:42"`.
+//// Topics are string identifiers that clients join (e.g., "room:lobby").
+//// Patterns route topics to channel handlers or to branches of the app's
+//// `update` function. A pattern can be exact, a prefix wildcard that ends in
+//// "*", or a segment wildcard where "*" occupies a complete colon-delimited
+//// segment.
 
 import beryl_protocol
 import gleam/bool
@@ -243,6 +246,13 @@ fn collect_wildcard_values(
 }
 
 /// Splits `topic` on `":"` into its segment list.
+///
+/// ## Examples
+///
+/// ```gleam
+/// segments("room:lobby") // -> ["room", "lobby"]
+/// segments("doc:tenant:123:ops") // -> ["doc", "tenant", "123", "ops"]
+/// ```
 pub fn segments(topic: String) -> List(String) {
   string.split(topic, ":")
 }
@@ -270,14 +280,23 @@ pub fn namespace(topic: String) -> Result(String, ExtractError) {
 }
 
 /// Joins `parts` with `":"` to construct a topic string.
+///
+/// ## Examples
+///
+/// ```gleam
+/// from_segments(["room", "lobby"]) // -> "room:lobby"
+/// from_segments(["doc", "tenant", "123"]) // -> "doc:tenant:123"
+/// ```
 pub fn from_segments(parts: List(String)) -> String {
   string.join(parts, ":")
 }
 
-/// Validates a concrete channel topic name.
+/// Validate a topic string.
 ///
-/// Rejects empty strings, leading or trailing `":"` characters, and C0/DEL/C1
-/// control characters.
+/// A topic must:
+/// - not be empty;
+/// - not contain control characters (codepoints 0–31 or 127); and
+/// - not start or end with `":"`.
 ///
 /// ## Examples
 ///
@@ -295,24 +314,34 @@ pub fn validate(topic: String) -> Result(String, TopicError) {
   |> result.map_error(validation_error)
 }
 
-/// Validates a topic pattern string.
+/// Validate a topic pattern string.
 ///
-/// Rejects empty strings and C0/DEL/C1 control characters.
+/// A pattern must:
+/// - not be empty; and
+/// - not contain control characters (codepoints 0–31 or 127).
+///
+/// The bare pattern `"*"` is valid: it parses to a catch-all wildcard that
+/// matches every topic.
 pub fn validate_pattern(pattern: String) -> Result(String, TopicError) {
   beryl_protocol.validate_pattern(pattern)
   |> result.map_error(validation_error)
 }
 
-/// Validates an event name.
+/// Validate an event name.
 ///
-/// Rejects empty strings and C0/DEL/C1 control characters.
+/// An event name must:
+/// - not be empty; and
+/// - not contain control characters (codepoints 0–31 or 127).
 pub fn validate_event(event: String) -> Result(String, TopicError) {
   beryl_protocol.validate_event(event)
   |> result.map_error(validation_error)
 }
 
-/// Replaces C0 (`< 32`) and DEL/C1 (`127..159`) control characters with `"?"`
-/// before writing untrusted strings to logs.
+/// Escape control characters in a string for safe use in log metadata.
+///
+/// Replaces codepoints in the range 0–31 and 127 with `?` so that
+/// client-supplied strings cannot inject additional fields into structured
+/// log output.
 @internal
 pub fn sanitize_for_log(value: String) -> String {
   string.to_utf_codepoints(value)
@@ -333,11 +362,14 @@ fn validation_error(error: beryl_protocol.ValidationError) -> TopicError {
   }
 }
 
-/// Validation errors returned by `validate`, `validate_pattern`, and
-/// `validate_event`.
+/// Errors returned when validating a topic or topic pattern.
+///
+/// The variants are exhaustive; match each error explicitly. Adding a
+/// variant affects API compatibility and requires updating exhaustive matches.
 pub type TopicError {
-  /// The topic or pattern string was empty.
+  /// The topic or pattern was an empty string.
   EmptyTopic
-  /// The topic, pattern, or event name failed format or character validation.
+  /// The topic, pattern, or event was malformed; the wrapped `String`
+  /// describes the problem (e.g. leading/trailing `:` or control characters).
   InvalidFormat(String)
 }

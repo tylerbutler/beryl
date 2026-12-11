@@ -6,7 +6,10 @@ import gleam/erlang/process
 import gleam/int
 import gleam/otp/actor
 
-/// Errors returned by synchronous actor calls.
+/// A synchronous actor call could not obtain a reply.
+///
+/// Exhaustive matches must include `CallInvalidTimeout`, even when the
+/// configured timeout is known to be valid.
 pub type CallError {
   /// The target actor process was not registered or no longer existed.
   CallUnavailable
@@ -17,16 +20,17 @@ pub type CallError {
   )
   /// The actor did not reply before the call timeout elapsed.
   CallTimedOut
-  /// The caller passed a non-positive timeout value.
+  /// The timeout is outside the supported range of 1..4_294_967_295 ms.
   CallInvalidTimeout(
     /// The rejected timeout duration in milliseconds.
     timeout_milliseconds: Int,
   )
 }
 
-/// Opaque Erlang term describing a lower-level runtime or FFI operation failure.
+/// An underlying native operation failure, retained without lossy conversion.
 ///
-/// Format with `describe_operation_failure` for logging or diagnostics.
+/// Only native operation boundaries construct this value. Format it on demand
+/// with `describe_operation_failure`; the original reason remains intact.
 pub type OperationFailure
 
 /// Formats an `OperationFailure` term into a printable string.
@@ -36,7 +40,7 @@ pub type OperationFailure
 @external(erlang, "beryl_error_ffi", "describe_operation_failure")
 pub fn describe_operation_failure(failure: OperationFailure) -> String
 
-/// Formats a `CallError` as a human-readable string.
+/// Describe an actor-call failure, including its original exit reason.
 ///
 /// ## Examples
 ///
@@ -56,10 +60,10 @@ pub fn describe_call_error(error: CallError) -> String {
   }
 }
 
-/// Opaque error describing why an actor failed to start.
+/// A stable description of an internal beryl actor startup failure.
 ///
-/// Construct from `gleam/otp/actor.StartError` with `from_actor_start_error`
-/// and format with `describe_start_failure`.
+/// This type hides OTP's `actor.StartError` so public APIs do not expose
+/// dependency-specific error constructors.
 pub opaque type StartFailure {
   StartFailure(reason: StartFailureReason)
 }
@@ -70,7 +74,11 @@ type StartFailureReason {
   StartExited(process.ExitReason)
 }
 
-/// Formats a `StartFailure` as a human-readable string.
+/// Return a human-readable description of a startup failure.
+///
+/// Abnormal exits retain their underlying reason internally. Their description
+/// includes a depth- and length-limited rendering so large exit terms cannot
+/// produce diagnostic output of any size.
 ///
 /// ## Examples
 ///
@@ -102,7 +110,7 @@ pub fn actor_start_error_to_start_failure(
   }
 }
 
-/// Alias for `actor_start_error_to_start_failure`.
+/// Compatibility alias for `actor_start_error_to_start_failure`.
 pub fn from_actor_start_error(error: actor.StartError) -> StartFailure {
   actor_start_error_to_start_failure(error)
 }
