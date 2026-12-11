@@ -6,6 +6,7 @@ import gleam/dynamic/decode
 import gleam/json
 import gleam/option.{Some}
 import gleam/result
+import gleam/string
 
 type Push {
   Text(dynamic.Dynamic)
@@ -39,16 +40,21 @@ fn decode_text(raw: String) -> Result(codec.Inbound, codec.DecodeError) {
     codec.inbound_join_reference(frame)
   {
     codec.Join, "js_view", Some(join_ref) if join_ref != "" ->
-      Ok(codec.inbound(
-        join_reference: Some(join_ref),
-        reference: codec.inbound_reference(frame),
-        topic: "js_view",
-        kind: codec.Join,
-        payload: dynamic.properties([
-          #(dynamic.string("join_ref"), dynamic.string(join_ref)),
-          #(dynamic.string("params"), codec.inbound_payload(frame)),
-        ]),
-      ))
+      case string.byte_size(join_ref) <= 255 {
+        True ->
+          Ok(codec.inbound(
+            join_reference: Some(join_ref),
+            reference: codec.inbound_reference(frame),
+            topic: "js_view",
+            kind: codec.Join,
+            payload: dynamic.properties([
+              #(dynamic.string("join_ref"), dynamic.string(join_ref)),
+              #(dynamic.string("params"), codec.inbound_payload(frame)),
+            ]),
+          ))
+        False ->
+          Error(codec.InvalidFormat("js_view join reference exceeds 255 bytes"))
+      }
     codec.Join, "js_view", _ ->
       Error(codec.InvalidFormat("js_view join requires a join reference"))
     _, _, _ -> Ok(frame)

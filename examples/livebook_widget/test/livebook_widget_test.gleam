@@ -45,7 +45,25 @@ pub fn custom_codec_emits_scoped_phoenix_kind_zero_with_annotated_bytes_test() -
   file |> should.equal(bytes)
 }
 
-pub fn invalid_credentials_do_not_attach_and_actor_replies_keep_connect_order_test() -> Nil {
+pub fn join_ref_must_fit_the_binary_header_in_utf8_bytes_test() -> Nil {
+  let valid = string.repeat("é", 127) <> "x"
+  let assert Ok(frame) = decode_join(valid)
+  codec.inbound_join_reference(frame) |> should.equal(Some(valid))
+  decode_join(valid <> "x")
+  |> should.equal(
+    Error(codec.InvalidFormat("js_view join reference exceeds 255 bytes")),
+  )
+}
+
+fn decode_join(ref: String) -> Result(codec.Inbound, codec.DecodeError) {
+  codec.apply_decode_text(
+    widget_wire.new(),
+    "[\"" <> ref <> "\",\"1\",\"js_view\",\"phx_join\",{}]",
+  )
+}
+
+pub fn invalid_credentials_do_not_attach_and_actor_replies_match_ids_test() -> Nil {
+  use <- isolated
   let session = start()
   route(
     session,
@@ -76,35 +94,36 @@ pub fn invalid_credentials_do_not_attach_and_actor_replies_keep_connect_order_te
 
   connect(session, "2", "5", "first")
   connect(session, "2", "6", "second")
-  let first = await_connect(session)
-  let second = await_connect(session)
+  let first = await_connect(session, "first")
+  let second = await_connect(session, "second")
   process.receive(session.frames, 0) |> should.equal(Error(Nil))
 
-  channel.notify(first, widget.Init("first.bin", "First")) |> should.be_ok
-  channel.notify(second, widget.Init("second.bin", "Second")) |> should.be_ok
-  expect_text(
-    session,
-    "[\"2\",null,\"js_view\",\"init:fixture-ref:first\",{\"root\":[[true],{\"filename\":\"first.bin\",\"label\":\"First\"}]}]",
-  )
+  widget.deliver(second, widget.Init("second", "second.bin", "Second"))
+  widget.deliver(first, widget.Init("first", "first.bin", "First"))
   expect_text(
     session,
     "[\"2\",null,\"js_view\",\"init:fixture-ref:second\",{\"root\":[[true],{\"filename\":\"second.bin\",\"label\":\"Second\"}]}]",
+  )
+  expect_text(
+    session,
+    "[\"2\",null,\"js_view\",\"init:fixture-ref:first\",{\"root\":[[true],{\"filename\":\"first.bin\",\"label\":\"First\"}]}]",
   )
   stop(session)
 }
 
 pub fn actor_down_fails_pending_init_and_ignores_late_completion_test() -> Nil {
+  use <- isolated
   let session = start()
   join(session, "1")
   connect(session, "1", "2", "lost")
-  let sender = await_connect(session)
+  let recipient = await_connect(session, "lost")
   process.kill(session.actor)
   expect_text(
     session,
     "[\"1\",null,\"js_view\",\"init:fixture-ref:lost\",{\"root\":[[false],null]}]",
   )
 
-  channel.notify(sender, widget.Init("late.bin", "Late")) |> should.be_ok
+  widget.deliver(recipient, widget.Init("lost", "late.bin", "Late"))
   connect(session, "1", "3", "next")
   expect_text(
     session,
@@ -113,11 +132,94 @@ pub fn actor_down_fails_pending_init_and_ignores_late_completion_test() -> Nil {
   stop(session)
 }
 
+pub fn killing_the_real_fixture_leaves_the_server_running_test() -> Nil {
+  use <- isolated
+  let assert Ok(fixture) = widget.start()
+  let session =
+    start_session(
+      beryl.config(widget_wire.new()),
+      widget.handler(fixture.data),
+      fixture.pid,
+      process.new_subject(),
+    )
+  join(session, "1")
+  let monitor = process.monitor(fixture.pid)
+  process.kill(fixture.pid)
+  let assert Ok(process.ProcessDown(..)) =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+  connect(session, "1", "2", "lost")
+  expect_text(
+    session,
+    "[\"1\",null,\"js_view\",\"init:fixture-ref:lost\",{\"root\":[[false],null]}]",
+  )
+  stop(session)
+}
+
+pub fn rejected_actor_down_retires_the_join_test() -> Nil {
+  use <- isolated
+  let assert Ok(limits) = overload.limits(items: 1, bytes: 1024)
+  let joined = process.new_subject()
+  let blocked = process.new_subject()
+  let handler =
+    channel.handler("js_view", fn(context) {
+      process.send(joined, widget.Recipient(context.self, process.self()))
+      channel.accept(Nil)
+      |> channel.on_info(fn(_, _) {
+        process.send(blocked, Nil)
+        process.sleep_forever()
+        channel.stay(Nil)
+      })
+    })
+  let config =
+    beryl.config(widget_wire.new()) |> beryl.with_worker_queue_limits(limits)
+  let session =
+    start_session(config, handler, process.self(), process.new_subject())
+  join(session, "1")
+  let assert Ok(recipient) = process.receive(joined, 1000)
+  channel.notify(
+    recipient.sender,
+    widget.Init("first", "widget.bin", "Download"),
+  )
+  |> should.be_ok
+  let assert Ok(Nil) = process.receive(blocked, 1000)
+  widget.deliver(recipient, widget.ActorDown)
+  expect_frame(session, wire.channel_error(Some("1"), "js_view"))
+  join(session, "3")
+  let assert Ok(_) = process.receive(joined, 1000)
+  let assert Ok(Nil) = beryl.stop(session.sockets)
+  Nil
+}
+
+pub fn only_one_download_can_wait_for_the_fixture_test() -> Nil {
+  use <- isolated
+  let session = start()
+  join(session, "1")
+  connect(session, "1", "2", "widget")
+  let recipient = await_connect(session, "widget")
+  widget.deliver(recipient, widget.Init("widget", "widget.bin", "Download"))
+  expect_text(
+    session,
+    "[\"1\",null,\"js_view\",\"init:fixture-ref:widget\",{\"root\":[[true],{\"filename\":\"widget.bin\",\"label\":\"Download\"}]}]",
+  )
+  download(session, "3")
+  let assert Ok(widget.Download(_)) = process.receive(session.requests, 1000)
+  download(session, "4")
+  expect_text(
+    session,
+    "[\"1\",\"4\",\"js_view\",\"phx_reply\",{\"status\":\"error\",\"response\":{\"reason\":\"widget download already pending\"}}]",
+  )
+  process.receive(session.requests, 0) |> should.equal(Error(Nil))
+  stop(session)
+}
+
 pub fn leave_closes_the_old_sender_and_a_fresh_join_uses_its_own_scope_test() -> Nil {
+  use <- isolated
   let session = start()
   join(session, "1")
   connect(session, "1", "2", "old")
-  let old = await_connect(session)
+  let old = await_connect(session, "old")
 
   route(session, "[\"1\",\"3\",\"js_view\",\"phx_leave\",{}]")
   expect_reply(session, "1", "3")
@@ -125,15 +227,15 @@ pub fn leave_closes_the_old_sender_and_a_fresh_join_uses_its_own_scope_test() ->
 
   join(session, "4")
   connect(session, "4", "5", "fresh")
-  let current = await_connect(session)
-  case channel.notify(old, widget.Init("stale.bin", "Stale")) {
+  let current = await_connect(session, "fresh")
+  case channel.notify(old.sender, widget.Init("old", "stale.bin", "Stale")) {
     Error(overload.Closed) | Error(overload.Unavailable) -> Nil
     result ->
       panic as {
         "stale sender unexpectedly admitted: " <> string.inspect(result)
       }
   }
-  channel.notify(current, widget.Init("fresh.bin", "Fresh")) |> should.be_ok
+  widget.deliver(current, widget.Init("fresh", "fresh.bin", "Fresh"))
   expect_text(
     session,
     "[\"4\",null,\"js_view\",\"init:fixture-ref:fresh\",{\"root\":[[true],{\"filename\":\"fresh.bin\",\"label\":\"Fresh\"}]}]",
@@ -166,10 +268,22 @@ fn start() -> Session {
       forward(selector, requests)
     })
   let assert Ok(subject) = process.receive(ready, 1000)
+  start_session(
+    beryl.config(widget_wire.new()),
+    widget.handler(subject),
+    actor,
+    requests,
+  )
+}
+
+fn start_session(
+  config: beryl.Config,
+  handler: channel.Handler,
+  actor: process.Pid,
+  requests: process.Subject(widget.Request),
+) -> Session {
   let assert Ok(#(sockets, specification)) =
-    channel.supervised(beryl.config(widget_wire.new()), handlers: [
-      widget.handler(subject),
-    ])
+    channel.supervised(config, handlers: [handler])
   let assert Ok(_) =
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(specification)
@@ -241,10 +355,20 @@ fn connect(session: Session, join_ref: String, ref: String, id: String) -> Nil {
   )
 }
 
-fn await_connect(session: Session) -> channel.Sender(widget.Info) {
-  let assert Ok(widget.Connect(sender)) =
+fn await_connect(session: Session, expected: String) -> widget.Recipient {
+  let assert Ok(widget.Connect(recipient, id)) =
     process.receive(session.requests, 1000)
-  sender
+  id |> should.equal(expected)
+  recipient
+}
+
+fn download(session: Session, ref: String) -> Nil {
+  route(
+    session,
+    "[\"1\",\""
+      <> ref
+      <> "\",\"js_view\",\"event\",{\"root\":[[\"download\",\"fixture-ref\"],{}]}]",
+  )
 }
 
 fn expect_reply(session: Session, join_ref: String, ref: String) -> Nil {
@@ -271,4 +395,36 @@ fn expect_frame(session: Session, frame: codec.Frame) -> Nil {
 fn stop(session: Session) -> Nil {
   let assert Ok(Nil) = beryl.stop(session.sockets)
   process.kill(session.actor)
+}
+
+fn isolated(run: fn() -> Nil) -> Nil {
+  let completed = process.new_subject()
+  let caller =
+    process.spawn_unlinked(fn() {
+      run()
+      process.send(completed, Nil)
+      process.sleep_forever()
+    })
+  let monitor = process.monitor(caller)
+  let result =
+    process.new_selector()
+    |> process.select_map(completed, fn(_) { Ok(Nil) })
+    |> process.select_specific_monitor(monitor, Error)
+    |> process.selector_receive(3500)
+  process.kill(caller)
+  case result {
+    Ok(Error(_)) -> Nil
+    Ok(Ok(Nil)) | Error(Nil) -> {
+      let assert Ok(_) =
+        process.new_selector()
+        |> process.select_specific_monitor(monitor, fn(down) { down })
+        |> process.selector_receive(1000)
+      Nil
+    }
+  }
+  process.demonitor_process(monitor)
+  case process.receive(completed, 0) {
+    Ok(Nil) | Error(Nil) -> Nil
+  }
+  result |> should.equal(Ok(Ok(Nil)))
 }
