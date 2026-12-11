@@ -1,9 +1,10 @@
-//// Phoenix wire protocol: encoding and decoding helpers and the canonical
-//// `phoenix_codec()` for `beryl/wire/codec`.
+//// Phoenix V2 JSON text and binary wire protocol codec and frame helpers.
 ////
-//// Phoenix uses a JSON array format: `[join_ref, ref, topic, event, payload]`.
-//// This module parses and emits that format, and exposes a `Codec` value
-//// that plugs the Phoenix framing into the runtime.
+//// Text frames use the 5-element Phoenix JSON array format:
+//// `[join_ref, ref, topic, event, payload]`.
+////
+//// Binary frames use the Phoenix V2 length-prefixed binary format for client
+//// pushes and server push, reply, and broadcast messages.
 ////
 //// Phoenix framing must be selected explicitly when constructing beryl:
 ////
@@ -47,6 +48,15 @@ const max_decode_error_length = 256
 ///
 /// All outbound callbacks wrap the standalone text encoders in `Ok`, preserving
 /// their frame bytes. Standalone helpers retain their original return types.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl
+/// import beryl/wire
+///
+/// let _app_config = beryl.config(wire.phoenix_codec())
+/// ```
 pub fn phoenix_codec() -> Codec {
   codec.new(
     decode_text: decode_message,
@@ -65,10 +75,33 @@ pub fn phoenix_codec() -> Codec {
   |> codec.with_binary_decoder(decode_binary_message)
 }
 
-/// Parse a JSON string into an `Inbound`.
+/// Decodes a Phoenix V2 JSON text frame into an `Inbound` message.
 ///
-/// Expected format: `[join_ref, ref, topic, event, payload]`. The `join_ref`
-/// and `ref` values can be `null`.
+/// Expects a 5-element JSON array `[join_ref, ref, topic, event, payload]`
+/// where `join_ref` and `ref` are nullable strings and `topic` and `event` are
+/// strings. Classifies `"phx_join"` as `Join`, `"phx_leave"` as `Leave`,
+/// topic `"phoenix"` with event `"heartbeat"` as `Heartbeat`, and all other
+/// pairs as `Event(event)`.
+///
+/// Rejects payloads nested deeper than 64 container levels with
+/// `InvalidFormat("JSON nesting depth exceeded")`. Truncates formatted decode
+/// error messages to at most 256 characters.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/wire
+/// import beryl/wire/codec
+///
+/// let assert Ok(inbound) =
+///   wire.decode_message("[\"1\",\"2\",\"room:lobby\",\"phx_join\",{}]")
+///
+/// codec.inbound_topic(inbound)
+/// // -> "room:lobby"
+///
+/// codec.inbound_kind(inbound)
+/// // -> codec.Join
+/// ```
 pub fn decode_message(json_string: String) -> Result(Inbound, DecodeError) {
   case json.parse(from: json_string, using: decode.dynamic) {
     Ok(value) -> decode_inbound_value(value)
@@ -238,10 +271,12 @@ fn phoenix_event_name(kind: InboundKind) -> String {
   }
 }
 
-/// Convert a `Dynamic` value decoded from JSON back to `json.Json`.
+/// Converts a JSON-compatible `Dynamic` value into `json.Json`.
 ///
-/// Returns `Error(Nil)` when the value exceeds the wire protocol's maximum
-/// JSON depth or contains a value that JSON cannot represent.
+/// Supports string-keyed maps (`Dict`), lists/arrays, strings, integers,
+/// floats, booleans, and `Nil` (encoded as `null`), up to a maximum nesting
+/// depth of `64`. Returns `Error(Nil)` for unsupported Erlang terms,
+/// non-string map keys, or values exceeding the nesting limit.
 pub fn dynamic_to_json(value: Dynamic) -> Result(json.Json, Nil) {
   dynamic_to_json_limited(value, max_json_nesting_depth)
 }
@@ -350,9 +385,10 @@ fn within_object_depth(value: Dynamic, remaining_depth: Int) -> Bool {
   }
 }
 
-/// Create a Phoenix `phx_reply` as a `codec.Frame`.
+/// Encodes a Phoenix V2 `phx_reply` JSON text frame.
 ///
-/// Returns `codec.TextFrame` containing the encoded JSON array.
+/// Produces `[join_reference, reference, topic, "phx_reply",
+/// {"status": "ok"|"error", "response": response}]`.
 pub fn reply_json(
   join_reference: Option(String),
   reference: Option(String),
@@ -384,7 +420,18 @@ pub fn reply_json(
   )
 }
 
-/// Create a server-initiated push message.
+/// Encodes a server-push Phoenix V2 JSON text frame:
+/// `[null, null, topic, event, payload]`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/wire
+/// import gleam/json
+///
+/// let _frame =
+///   wire.push("room:lobby", "new_msg", json.object([#("body", json.string("hi"))]))
+/// ```
 pub fn push(topic: String, event: String, payload: json.Json) -> Frame {
   TextFrame(
     json.to_string(
@@ -432,7 +479,8 @@ fn terminal_event(
   )
 }
 
-/// Create a Phoenix heartbeat reply.
+/// Encodes a Phoenix V2 heartbeat reply JSON text frame:
+/// `[null, reference, "phoenix", "phx_reply", {"status": "ok", "response": {}}]`.
 pub fn heartbeat_reply(reference: Option(String)) -> Frame {
   TextFrame(
     json.to_string(
@@ -536,9 +584,10 @@ fn required_utf8(bytes: BitArray, name: String) -> Result(String, DecodeError) {
 
 /// An error returned when encoding a Phoenix binary frame.
 pub type BinaryEncodeError {
-  /// A metadata component is too large for the protocol's one-byte length.
+  /// A UTF-8 metadata component (`"join_ref"`, `"ref"`, `"topic"`, `"event"`,
+  /// or `"status"`) exceeded the 255-byte `u8` length limit.
   MetadataTooLong(component: String, byte_size: Int)
-  /// The payload contains a partial byte.
+  /// The binary `payload` bit array was not aligned to whole bytes.
   PayloadNotByteAligned
 }
 
@@ -557,11 +606,11 @@ pub fn binary_encode_error_to_encode_error(
   }
 }
 
-/// Encode a Phoenix V2 binary server push: `(join_ref, topic, event, payload)`.
+/// Encodes a Phoenix V2 server binary push frame (kind byte `0`):
+/// `<<0, jr_len, topic_len, event_len, join_ref, topic, event, payload>>`.
 ///
-/// Returns `Error(MetadataTooLong(component, byte_size))` when a metadata
-/// component exceeds the framing's 255-byte limit, or
-/// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
+/// Fails with `MetadataTooLong` if any UTF-8 metadata component exceeds 255
+/// bytes, or `PayloadNotByteAligned` if `payload` has trailing non-byte bits.
 pub fn binary_push(
   join_reference join_reference: Option(String),
   topic topic: String,
@@ -589,11 +638,13 @@ pub fn binary_push(
   )
 }
 
-/// Encode a Phoenix V2 binary reply: `(join_ref, ref, topic, status, payload)`.
+/// Encodes a Phoenix V2 server binary reply frame (kind byte `1`):
+/// `<<1, jr_len, ref_len, topic_len, status_len, join_ref, ref, topic, status,
+/// payload>>`.
 ///
-/// Returns `Error(MetadataTooLong(component, byte_size))` when a metadata
-/// component exceeds the framing's 255-byte limit, or
-/// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
+/// Encodes `StatusOk` as `"ok"` and `StatusError` as `"error"`. Fails with
+/// `MetadataTooLong` if any UTF-8 metadata component exceeds 255 bytes, or
+/// `PayloadNotByteAligned` if `payload` is not byte-aligned.
 pub fn binary_reply(
   join_reference join_reference: Option(String),
   reference reference: Option(String),
@@ -632,11 +683,24 @@ pub fn binary_reply(
   )
 }
 
-/// Encode a Phoenix V2 binary broadcast: `(topic, event, payload)`.
+/// Encodes a Phoenix V2 server binary broadcast frame (kind byte `2`):
+/// `<<2, topic_len, event_len, topic, event, payload>>`.
 ///
-/// Returns `Error(MetadataTooLong(component, byte_size))` when a metadata
-/// component exceeds the framing's 255-byte limit, or
-/// `Error(PayloadNotByteAligned)` when the payload contains a partial byte.
+/// Fails with `MetadataTooLong` if `topic` or `event` exceeds 255 UTF-8 bytes,
+/// or `PayloadNotByteAligned` if `payload` is not byte-aligned.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/wire
+///
+/// let assert Ok(_frame) =
+///   wire.binary_broadcast(
+///     topic: "room:lobby",
+///     event: "chunk",
+///     payload: <<1, 2, 3>>,
+///   )
+/// ```
 pub fn binary_broadcast(
   topic topic: String,
   event event: String,
@@ -678,7 +742,9 @@ fn u8_component(
   }
 }
 
-/// Format a `DecodeError` as a human-readable string.
+/// Formats a `DecodeError` as a human-readable string.
+///
+/// Delegates to `beryl/wire/codec.format_decode_error`.
 pub fn format_decode_error(error: DecodeError) -> String {
   codec.format_decode_error(error)
 }

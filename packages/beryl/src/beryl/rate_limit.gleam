@@ -1,35 +1,33 @@
-//// Pure token-bucket rate limiting.
+//// Monotonic-clock token bucket for per-socket frame, join, message, and
+//// per-IP connection rate limiting.
 ////
-//// A `Bucket` is plain data refilled against the monotonic clock — there is
-//// no registry actor and no messaging. Callers own bucket storage (the
-//// socket actors keep per-socket and per-channel buckets in their state;
-//// transports keep one per connection). These buckets disappear when their
-//// owner exits. A new connection starts with a fresh allowance.
-////
-//// The separate connection limiter checkpoints per-IP admission buckets in
-//// ETS so they survive limiter-worker restarts. See `beryl/connection_limit`
-//// for that storage lifetime; this module does not persist buckets.
+//// Credit is stored in integer nanoseconds (`tokens_ns`) so refills avoid
+//// floating-point rounding drift. One token costs
+//// `1_000_000_000 / max(per_second, 1)` nanoseconds, and capacity caps at
+//// `burst * ns_per_token`.
 
 import gleam/int
 import rasa/monotonic
 
+/// Reads the BEAM monotonic clock in nanoseconds.
 fn monotonic_time_ns() -> Int {
   monotonic.time(monotonic.Nanosecond)
 }
 
 // ── Configuration ───────────────────────────────────────────────────────────
 
-/// Rate limit configuration
+/// Refill rate and burst capacity for a `Bucket`.
 pub type RateLimitConfig {
   RateLimitConfig(
-    /// Tokens added per second (sustained rate)
+    /// Sustained tokens refilled per second.
     per_second: Int,
-    /// Maximum tokens (burst capacity). Defaults to per_second if 0.
+    /// Maximum tokens held in the bucket at once.
     burst: Int,
   )
 }
 
-/// Create a rate limit config. Burst defaults to per_second if set to 0.
+/// Builds a `RateLimitConfig`, defaulting `burst` to `per_second` when
+/// `burst` is `0`.
 pub fn config(per_second per_second: Int, burst burst: Int) -> RateLimitConfig {
   let effective_burst = case burst {
     0 -> per_second
@@ -40,7 +38,8 @@ pub fn config(per_second per_second: Int, burst burst: Int) -> RateLimitConfig {
 
 // ── Token bucket ────────────────────────────────────────────────────────────
 
-/// A token bucket. Create with `new_bucket`, consume with `take`.
+/// Immutable token bucket state tracking current nanosecond credit, maximum
+/// credit, per-token cost, and last refill timestamp.
 pub opaque type Bucket {
   Bucket(
     tokens_ns: Int,
@@ -50,9 +49,11 @@ pub opaque type Bucket {
   )
 }
 
+/// Nanoseconds in one second (`10^9`).
 const one_second_ns = 1_000_000_000
 
-/// Create a full bucket for the given config.
+/// Allocates a full `Bucket` at the current monotonic nanosecond timestamp
+/// with `config.burst` tokens available right away.
 pub fn new_bucket(config: RateLimitConfig) -> Bucket {
   let ns_per_token = one_second_ns / int.max(config.per_second, 1)
   Bucket(
@@ -63,10 +64,12 @@ pub fn new_bucket(config: RateLimitConfig) -> Bucket {
   )
 }
 
-/// Refill the bucket for elapsed time and try to take one token.
+/// Refills `bucket` from elapsed monotonic time and attempts to spend one
+/// token.
 ///
-/// Returns the updated bucket and `Ok(Nil)` when a token was available, or
-/// `Error(Nil)` when the caller is rate limited.
+/// Returns `#(updated_bucket, Ok(Nil))` when at least `ns_per_token` credit is
+/// available, or `#(refilled_bucket, Error(Nil))` when the bucket lacks a full
+/// token.
 pub fn take(bucket: Bucket) -> #(Bucket, Result(Nil, Nil)) {
   let bucket = refill(bucket)
   case bucket.tokens_ns >= bucket.ns_per_token {
@@ -78,6 +81,9 @@ pub fn take(bucket: Bucket) -> #(Bucket, Result(Nil, Nil)) {
   }
 }
 
+/// Adds positive elapsed nanoseconds since `bucket.last_refill_ns`, capped at
+/// `bucket.max_tokens_ns`. Leaves `bucket` unchanged if the clock has not
+/// advanced.
 fn refill(bucket: Bucket) -> Bucket {
   let now = monotonic_time_ns()
   let elapsed = now - bucket.last_refill_ns

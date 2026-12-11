@@ -1,9 +1,10 @@
-//// Internal logging shim over `palabres`.
+//// Structured logging facade over `palabres` with per-logger severity
+//// filtering, OTP primary-level debug gating, and metadata sanitization.
 ////
-//// Not part of the public API. Provides a thin, named-logger call surface
-//// (`logger |> log.debug(message, metadata)`) with a local minimum level.
-//// The host application owns OTP Logger configuration and applies its own
-//// filters after beryl's local threshold.
+//// Every emitted log includes `"logger"` set to the logger's component name.
+//// All metadata values except `"frame_preview"` and `"crash"` pass through
+//// `field`, which replaces ASCII and C1 control codepoints with `"?"` and
+//// truncates strings over 256 UTF-8 bytes to at most 253 bytes plus `"..."`.
 
 import gleam/bit_array
 import gleam/bool
@@ -14,32 +15,38 @@ import palabres
 @external(erlang, "beryl_ffi", "logging_debug_enabled")
 fn host_debug_enabled() -> Bool
 
-/// Logging verbosity for beryl diagnostics.
+/// Log severity ordered from lowest to highest: `Debug < Info < Warn < ErrorLevel`.
 pub type Level {
+  /// Verbose diagnostics and hot-path rejection traces.
   Debug
+  /// Lifecycle milestones such as startup and normal state transitions.
   Info
+  /// Recoverable anomalies and configuration warnings.
   Warn
+  /// Callback crashes and unexpected operational failures.
   ErrorLevel
 }
 
-/// A named logger with a local threshold.
+/// Named logger storing its component `name` and `minimum` emitted severity.
 pub opaque type Logger {
   Logger(name: String, minimum: Level)
 }
 
-/// Create a named logger that defers filtering to the host application.
+/// Creates a `Logger` named `name` with `Debug` as its minimum severity.
 pub fn new(name: String) -> Logger {
   Logger(name, Debug)
 }
 
-/// Set this logger's minimum level without changing OTP Logger.
+/// Returns a copy of `logger` with its minimum severity set to `minimum`.
 pub fn with_level(logger: Logger, minimum: Level) -> Logger {
   Logger(..logger, minimum:)
 }
 
+/// Structured key-value pairs attached to a log entry.
 type Metadata =
   List(#(String, String))
 
+/// Maps `level` to an integer rank for minimum-level comparison.
 fn rank(level: Level) -> Int {
   case level {
     Debug -> 0
@@ -49,6 +56,8 @@ fn rank(level: Level) -> Int {
   }
 }
 
+/// Emits `message` and `metadata` through `palabres` when `level` meets or
+/// exceeds `logger.minimum`.
 fn emit(
   logger: Logger,
   level: Level,
@@ -68,6 +77,8 @@ fn emit(
   |> palabres.log
 }
 
+/// Appends each metadata pair to `builder`, skipping `field` sanitization for
+/// pre-formatted `"frame_preview"` and `"crash"` entries.
 fn apply_metadata(builder: palabres.Log, metadata: Metadata) -> palabres.Log {
   use builder, #(key, value) <- list.fold(metadata, builder)
   let value = case key {
@@ -77,14 +88,14 @@ fn apply_metadata(builder: palabres.Log, metadata: Metadata) -> palabres.Log {
   palabres.string(builder, key, value)
 }
 
-/// Emit a debug-level log.
+/// Logs `message` at `Debug` severity when `logger.minimum` is `Debug` and
+/// OTP's primary `:logger` level is `all` or `debug`.
 pub fn debug(logger: Logger, message: String, metadata: Metadata) -> Nil {
   debug_lazy(logger, message, fn() { metadata })
 }
 
-/// Construct debug metadata only when local and host levels permit debug.
-///
-/// Host primary and handler filters still apply at emission.
+/// Evaluates `metadata` and emits a `Debug` log only when `logger.minimum` is
+/// `Debug` and OTP's primary `:logger` level is `all` or `debug`.
 pub fn debug_lazy(
   logger: Logger,
   message: String,
@@ -95,7 +106,9 @@ pub fn debug_lazy(
   emit(logger, Debug, message, metadata())
 }
 
-/// Log an expected client rejection at debug with length-limited string fields.
+/// Calls `debug_lazy` for hot rejection paths (rate limits, decode failures,
+/// admission rejections) so metadata formatting is skipped when debug logging
+/// is disabled.
 pub fn rejection(
   logger: Logger,
   message: String,
@@ -104,10 +117,9 @@ pub fn rejection(
   debug_lazy(logger, message, metadata)
 }
 
-/// Sanitize a diagnostic field and bound it to 256 UTF-8 bytes.
-///
-/// C0, DEL, and C1 controls become `?`. Truncated text ends in `...`, included
-/// in the byte limit. Scanning stops at the limit, even inside a grapheme.
+/// Sanitizes an untrusted metadata value by replacing control codepoints
+/// (`< 32` or `127..159`) with `"?"` and truncating inputs over 256 UTF-8
+/// bytes to at most 253 valid UTF-8 bytes followed by `"..."`.
 pub fn field(text: String) -> String {
   let limit = case string.byte_size(text) > 256 {
     True -> 253
@@ -116,6 +128,8 @@ pub fn field(text: String) -> String {
   field_prefix(bit_array.from_string(text), limit, [])
 }
 
+/// Walks UTF-8 codepoints in `remaining`, replacing control characters and
+/// stopping cleanly at `available` UTF-8 bytes without splitting a codepoint.
 fn field_prefix(
   remaining: BitArray,
   available: Int,
@@ -139,17 +153,17 @@ fn field_prefix(
   }
 }
 
-/// Emit an info-level log.
+/// Logs `message` at `Info` severity when permitted by `logger.minimum`.
 pub fn info(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, Info, message, metadata)
 }
 
-/// Emit a warning-level log.
+/// Logs `message` at `Warn` severity when permitted by `logger.minimum`.
 pub fn warn(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, Warn, message, metadata)
 }
 
-/// Emit an error-level log.
+/// Logs `message` at `ErrorLevel` severity when permitted by `logger.minimum`.
 pub fn error(logger: Logger, message: String, metadata: Metadata) -> Nil {
   emit(logger, ErrorLevel, message, metadata)
 }

@@ -18,67 +18,67 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl/"><code>beryl</code></a>
-  <p>beryl: type-safe real-time communication</p>
+  <p>Core configuration, supervision, and broadcasting entry point for beryl.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-channel/"><code>beryl/channel</code></a>
-  <p>The channel composition surface: a channel is a topic pattern paired with a typed <code>join</code> callback and callbacks over private state.</p>
+  <p>Per-topic typed channel composition API built on top of beryl.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-error/"><code>beryl/error</code></a>
-  <p>Shared beryl-owned error helpers.</p>
+  <p>Shared error types and formatting helpers for actor calls, actor startup, and Erlang operation failures.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-group/"><code>beryl/group</code></a>
-  <p>Topic groups</p>
+  <p>Named channel groups for fanning out broadcasts across sets of topics.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-overload/"><code>beryl/overload</code></a>
-  <p>Admission limits for local beryl work.</p>
+  <p>Work-queue boundaries, admission errors, occupancy snapshots, and capacity limits for overload protection across beryl.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-presence/"><code>beryl/presence</code></a>
-  <p>Distributed presence tracking with a CRDT</p>
+  <p>CRDT-backed distributed presence tracking with lock-free ETS reads and <code>pg</code>-based PubSub replication.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-presence-wire/"><code>beryl/presence/wire</code></a>
-  <p>Phoenix-compatible wire encoding for presence diffs.</p>
+  <p>Phoenix wire JSON encoders for presence state snapshots and diffs.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-pubsub/"><code>beryl/pubsub</code></a>
-  <p>Distributed PubSub with Erlang <code>pg</code></p>
+  <p>Distributed topic-based PubSub backed by Erlang OTP <code>pg</code> process groups.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-snapshot/"><code>beryl/snapshot</code></a>
-  <p>A point-in-time snapshot of local runtime state.</p>
+  <p>Runtime occupancy and connection-count snapshots for <code>beryl.Sockets</code>.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-socket/"><code>beryl/socket</code></a>
-  <p>Types for building app-side dispatch systems with <code>beryl.supervised</code>.</p>
+  <p>Typed socket events, effects, opaque reply/join references, and sender handles for beryl's app-dispatch runtime.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-topic/"><code>beryl/topic</code></a>
-  <p>Pattern matching for topic routing.</p>
+  <p>Topic pattern parsing, wildcard extraction, segment utilities, and topic/event validation for beryl channels.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-transport/"><code>beryl/transport</code></a>
-  <p>Transport SPI: the contract between beryl core and WebSocket transport implementations such as the <code>beryl_mist</code> and <code>beryl_ewe</code> packages.</p>
+  <p>Public transport SPI connecting WebSocket server adapters to a beryl runtime.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-transport-origin/"><code>beryl/transport/origin</code></a>
-  <p>Origin and handshake-version checks for WebSocket upgrades.</p>
+  <p>Origin policies and protocol-version checks for WebSocket upgrade requests.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-transport-server/"><code>beryl/transport/server</code></a>
-  <p>Server-agnostic WebSocket transport infrastructure.</p>
+  <p>Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and inbound frame pipeline for beryl transport adapters.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-wire/"><code>beryl/wire</code></a>
-  <p>Phoenix wire protocol: encoding and decoding helpers and the canonical <code>phoenix_codec()</code> for <code>beryl/wire/codec</code>.</p>
+  <p>Phoenix V2 JSON text and binary wire protocol codec and frame helpers.</p>
 </li>
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl-wire-codec/"><code>beryl/wire/codec</code></a>
-  <p>Pluggable wire codec for beryl.</p>
+  <p>Wire codec abstraction for decoding inbound WebSocket frames and encoding outbound protocol frames.</p>
 </li>
 </ul>
 
@@ -87,7 +87,7 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl_ewe/"><code>beryl_ewe</code></a>
-  <p>Ewe WebSocket transport for beryl</p>
+  <p>WebSocket transport adapter connecting Ewe servers to beryl.</p>
 </li>
 </ul>
 
@@ -96,7 +96,7 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl_heirloom/"><code>beryl_heirloom</code></a>
-  <p>Typed ETS tables, heirs, and ownership transfers.</p>
+  <p>Typed ETS tables, heirs, and ownership transfers for the Erlang runtime.</p>
 </li>
 </ul>
 
@@ -105,7 +105,7 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl_mist/"><code>beryl_mist</code></a>
-  <p>Mist WebSocket transport for beryl</p>
+  <p>WebSocket transport adapter connecting Mist servers to beryl.</p>
 </li>
 </ul>
 
@@ -114,6 +114,6 @@ Find public types, functions, and constants by package and module.
 <ul class="api-module-list">
 <li class="api-module-list__item">
   <a class="api-module-list__name" href="/reference/api/beryl_protocol/"><code>beryl_protocol</code></a>
-  <p>A deterministic channel protocol. Hosts supply time, decoded messages and application decisions, then execute returned actions in list order.</p>
+  <p>Pure, dual-target sans-IO channel protocol state machine for beryl.</p>
 </li>
 </ul>

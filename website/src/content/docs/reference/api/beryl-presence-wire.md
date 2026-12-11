@@ -1,6 +1,6 @@
 ---
 title: "beryl/presence/wire"
-description: "Phoenix-compatible wire encoding for presence diffs."
+description: "Phoenix wire JSON encoders for presence state snapshots and diffs."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,11 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Phoenix-compatible wire encoding for presence diffs.
+Phoenix wire JSON encoders for presence state snapshots and diffs.
+
+ Formats presence entries as `{"<key>": {"metas": [...]}}`, matching the
+ payload shape expected by Phoenix Presence JavaScript and native clients
+ for `presence_state` and `presence_diff` events.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -55,6 +59,23 @@ Encode a presence diff for one topic as a Phoenix-compatible payload.
  }
  ```
 
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/presence/wire as presence_wire
+ import gleam/json
+
+ let joined =
+   presence.PresenceEntry(
+     session_id: "sock-1",
+     key: "user:1",
+     metadata: json.object([#("phx_ref", json.string("abc"))]),
+   )
+ let diff = presence.diff(joins: [#("room:lobby", [joined])], leaves: [])
+ let _payload = presence_wire.encode_diff(diff, "room:lobby")
+ ```
+
 <div class="api-entry-anchor" id="api-function-encode_state" aria-hidden="true"></div>
 
 ### `encode_state`
@@ -77,3 +98,20 @@ Encode a topic's full presence list as a Phoenix-compatible
  Phoenix clients expect a `presence_state` event with this payload after
  they join a presence-enabled topic. Incremental `presence_diff` events
  follow it. Build the entry list with `presence.list`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/presence/wire as presence_wire
+ import gleam/json
+
+ let entries = [
+   presence.PresenceEntry(
+     session_id: "sock-1",
+     key: "user:1",
+     metadata: json.object([#("phx_ref", json.string("abc"))]),
+   ),
+ ]
+ let _state_json = presence_wire.encode_state(entries)
+ ```

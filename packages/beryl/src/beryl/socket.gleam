@@ -1,10 +1,47 @@
-//// Types for building app-side dispatch systems with `beryl.supervised`.
+//// Typed socket events, effects, opaque reply/join references, and sender
+//// handles for beryl's app-dispatch runtime.
 ////
 //// With app-side dispatch the application owns routing: beryl delivers
 //// every wire event for a socket to one `update` function, and the
 //// function returns the next model plus a list of `Effect`s for beryl to
 //// apply. There are no channel modules, no registry, and no type erasure.
 //// Each socket has a single `model` and a single `message` type.
+////
+//// Applications implement `init(ConnectInfo(message))` and
+//// `update(model, Input(message)) -> Next(model)` callbacks passed to
+//// `beryl.supervised`. The runtime delivers `Input` events and applies the
+//// returned `Effect` list as described in "Effect ordering guarantee" below.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl/socket
+//// import gleam/json
+//// import gleam/option.{None}
+////
+//// pub fn update(model: String, input: socket.Input(Nil)) -> socket.Next(String) {
+////   case input {
+////     socket.Join(topic: "room:lobby", reference: ref, ..) ->
+////       socket.Next(model, [socket.AcceptJoin(ref, None)])
+////     socket.Join(reference: ref, ..) ->
+////       socket.Next(model, [
+////         socket.RejectJoin(
+////           ref,
+////           json.object([#("reason", json.string("unauthorized"))]),
+////         ),
+////       ])
+////     socket.Message(topic: topic, event: "shout", reference: ref, ..) ->
+////       socket.Next(model, [
+////         socket.BroadcastFrom(topic, "shout", json.object([#("from", json.string(model))])),
+////         ..socket.reply_ok(ref, json.object([]))
+////       ])
+////     socket.Message(reference: ref, ..) ->
+////       socket.Next(model, socket.discard_reply(ref))
+////     socket.Binary(..) | socket.Closed(..) | socket.Info(_) ->
+////       socket.Next(model, [])
+////   }
+//// }
+//// ```
 ////
 //// ## Effect ordering guarantee
 ////
@@ -73,6 +110,7 @@ pub opaque type ReplyReference {
   )
 }
 
+/// Creates a fresh `JoinReference` tagged with a unique runtime reference.
 @internal
 pub fn make_join_reference(
   topic topic: String,
@@ -87,6 +125,7 @@ pub fn make_join_reference(
   )
 }
 
+/// Creates a fresh `ReplyReference` tagged with a unique runtime reference.
 @internal
 pub fn make_reply_reference(
   topic topic: String,
@@ -101,11 +140,13 @@ pub fn make_reply_reference(
   )
 }
 
+/// Returns the topic associated with a `JoinReference`.
 @internal
 pub fn join_reference_topic(reference: JoinReference) -> String {
   reference.topic
 }
 
+/// Returns the topic associated with a `ReplyReference`.
 @internal
 pub fn reply_reference_topic(reference: ReplyReference) -> String {
   reference.topic
@@ -117,11 +158,12 @@ pub fn reply_reference_topic(reference: ReplyReference) -> String {
 /// The variants are exhaustive; match each reason explicitly. Adding a
 /// variant affects API compatibility and requires updating exhaustive matches.
 pub type StopReason {
-  /// Normal shutdown (client left or disconnected cleanly).
+  /// Client left the topic or disconnected cleanly.
   Normal
-  /// Server-initiated shutdown (system stop, `KickTopic`).
+  /// Runtime or application requested an orderly shutdown (for example
+  /// `KickTopic`, `beryl.stop`, or `Stop(Shutdown)`).
   Shutdown
-  /// The client failed to send a heartbeat within the configured timeout.
+  /// Client failed to send a heartbeat before the configured timeout elapsed.
   HeartbeatTimeout
   /// An error stopped the socket or topic. The name `Errored` prevents an
   /// unqualified import from shadowing the prelude's `Result` `Error`
@@ -135,14 +177,14 @@ pub type StopReason {
 }
 
 // #region input
-/// Everything the runtime delivers to the app's `update` function.
+/// Typed events delivered to an app-dispatch socket's `update` callback.
 pub type Input(message) {
   /// A client asked to join a topic. Return an `AcceptJoin` or `RejectJoin`
   /// effect. The runtime rejects a `Join` that is unanswered at the end of
   /// the update turn.
   Join(topic: String, payload: Dynamic, reference: JoinReference)
-  /// A client message on a joined topic. `reference` is present for messages
-  /// that expect a reply.
+  /// Client sent an application event `event` with `payload` on an established
+  /// `topic`. `reference` is `Some` when the client included a reply reference.
   Message(
     topic: String,
     event: String,
@@ -169,7 +211,7 @@ pub type Input(message) {
 /// It contains the next model and effects, or an instruction to stop the
 /// socket.
 pub type Next(model) {
-  /// Continue with the given model, applying the effects in order.
+  /// Keep the socket running with `model` and execute `effects` in order.
   Next(model: model, effects: List(Effect))
   /// Tear down the socket: every joined topic receives a `Closed` input,
   /// configured terminal frames are sent, and the transport connection is
@@ -185,9 +227,10 @@ pub type Effect {
   /// the join acknowledgment with an optional reply payload. The effect is
   /// valid only while the `Join` input's reference is pending.
   AcceptJoin(reference: JoinReference, reply: Option(Json))
-  /// Reject a pending join with an error payload.
+  /// Rejects the pending join for `reference` with an `"error"` reply
+  /// containing `reason`.
   RejectJoin(reference: JoinReference, reason: Json)
-  /// Reply successfully to a client message reference.
+  /// Sends an `"ok"` reply with `payload` for `reference`.
   ReplyOk(reference: ReplyReference, payload: Json)
   /// Reply with an error to a client message reference.
   ReplyError(reference: ReplyReference, payload: Json)
@@ -204,7 +247,8 @@ pub type Effect {
   /// Broadcast to every subscriber of a topic (including this socket, when
   /// joined). Distributed via PubSub when configured.
   Broadcast(topic: String, event: String, payload: Json)
-  /// Broadcast to every subscriber of a topic except this socket.
+  /// Broadcasts `event` with `payload` to every subscriber on `topic` except
+  /// this socket.
   BroadcastFrom(topic: String, event: String, payload: Json)
   /// Track this socket's presence under a key in a topic and broadcast the
   /// corresponding `presence_diff` join. This effect requires a presence
@@ -262,6 +306,22 @@ pub type Effect {
 ///
 /// `Message` inputs carry `Option(ReplyReference)`, while `ReplyOk` requires
 /// a `ReplyReference`. This helper returns no effects for `None`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+/// import gleam/json
+/// import gleam/list
+/// import gleam/option.{type Option}
+///
+/// fn handle_ping(topic: String, reply: Option(socket.ReplyReference)) {
+///   list.flatten([
+///     [socket.Push(topic, "pong", json.object([]))],
+///     socket.reply_ok(reply, json.object([#("status", json.string("ok"))])),
+///   ])
+/// }
+/// ```
 pub fn reply_ok(
   reference: Option(ReplyReference),
   payload: Json,
@@ -307,9 +367,9 @@ pub type ConnectSeed {
   ConnectSeed(
     /// Request path of the upgrade request (e.g. `"/socket"`).
     path: String,
-    /// Query parameters of the upgrade request.
+    /// Decoded query parameters from the upgrade URL.
     query: List(#(String, String)),
-    /// HTTP headers of the upgrade request.
+    /// HTTP headers from the upgrade request.
     headers: List(#(String, String)),
     /// Transport- or app-provided extras (e.g. values produced by a
     /// transport `on_connect` hook).
@@ -334,6 +394,8 @@ pub opaque type Sender(message) {
   )
 }
 
+/// Constructs a `Sender` wrapping queue admission and occupancy snapshot
+/// callbacks.
 @internal
 pub fn make_sender(
   send: fn(message) -> Result(Nil, AdmissionError),
@@ -342,7 +404,8 @@ pub fn make_sender(
   Sender(send, snapshot)
 }
 
-/// Read socket queue accounting without waiting for its callback.
+/// Returns a point-in-time `overload.Occupancy` snapshot for the socket queue
+/// targeted by `sender`.
 pub fn queue_snapshot(
   sender: Sender(message),
 ) -> Result(overload.Occupancy, AdmissionError) {
@@ -354,6 +417,20 @@ pub fn queue_snapshot(
 /// The socket's `update` function receives `Info(message)`. The runtime
 /// reports an admission error if the socket is closed or its queue is full.
 /// `Ok` means admitted, not handled by the application's callback.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+///
+/// type AppMessage {
+///   Refresh
+/// }
+///
+/// fn request_refresh(sender: socket.Sender(AppMessage)) {
+///   socket.notify(sender, Refresh)
+/// }
+/// ```
 pub fn notify(
   sender: Sender(message),
   message: message,
@@ -361,14 +438,15 @@ pub fn notify(
   sender.send(message)
 }
 
-/// Everything the app's `init` receives when a socket connects.
+/// Connection metadata passed to the application's `init` callback when a
+/// socket is admitted.
 pub type ConnectInfo(message) {
   ConnectInfo(
-    /// Unique id of the connecting socket.
+    /// Unique identifier generated for this WebSocket connection.
     socket_id: String,
-    /// Request data assembled by the transport.
+    /// Handshake path, query parameters, headers, and `on_connect` metadata.
     seed: ConnectSeed,
-    /// Sender for delivering typed `Info` messages to this socket.
+    /// Typed sender for delivering `Info(message)` events to this socket.
     self: Sender(message),
   )
 }
@@ -425,10 +503,10 @@ pub type Worker {
   )
 }
 
-/// The result of one worker callback.
+/// Transition returned by a `Worker` callback.
 @internal
 pub type WorkerStep {
-  /// Apply `effects`, then keep serving with `next`.
+  /// Replace the worker with `next` and execute `effects`.
   WorkerContinue(next: Worker, effects: List(Effect))
   /// Apply `effects`, then close the topic. `on_terminate` still runs.
   WorkerClose(effects: List(Effect))
@@ -440,6 +518,8 @@ pub type WorkerStep {
 /// them after the join acknowledgment in the same turn.
 @internal
 pub type WorkerOutcome {
+  /// Join succeeded with optional `reply`, initial `effects`, and `worker`.
   WorkerAccepted(reply: Option(Json), effects: List(Effect), worker: Worker)
+  /// Join was rejected with JSON error `reason`.
   WorkerRejected(reason: Json)
 }

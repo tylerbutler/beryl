@@ -1,13 +1,63 @@
-//// A deterministic channel protocol. Hosts supply time, decoded messages and
-//// application decisions, then execute returned actions in list order.
+//// Pure, dual-target sans-IO channel protocol state machine for beryl.
 ////
-//// Admission and cleanup are barriers: feed their completion back before
-//// later external input. `DrainBeforeCleanup` lets committed worker results
-//// reply and push until the host reports cleanup complete. Raw callbacks use
-//// `InvalidateImmediately` and finish unanswered joins with `CallbackFinished`.
+//// `beryl_protocol` compiles on both Erlang and JavaScript and performs no
+//// I/O, scheduling, or application execution. A host decodes wire frames into
+//// `Decoded` values, passes inputs and monotonic millisecond timestamps to
+//// `step`, and executes the resulting `Action` list.
 ////
-//// Connection epochs are trusted host-issued unique strings, not socket IDs
-//// or client references. Never reuse an epoch for another connection.
+//// ## Lifecycle and capabilities
+////
+//// Every join, admission check, replyable message, and channel cleanup creates
+//// a typed, single-use `Operation(kind)` bound to a specific `Connection`
+//// epoch and `Channel` generation. Stale or cross-connection operations are
+//// ignored when fed back into `step`.
+////
+//// ## Clocks and snapshots
+////
+//// All limits, counters, and timestamps stay within the IEEE-754 safe integer
+//// range (`9_007_199_254_740_991`) so Erlang and JavaScript hosts behave
+//// identically. Negative monotonic clock origins are valid. Only `Heartbeat`
+//// frames refresh the heartbeat deadline; normal channel messages do not.
+////
+//// Hosts that hibernate or migrate connections can serialize state with
+//// `export` and reconstruct it with `restore`. Snapshots are versioned JSON
+//// payloads capped at 1 MiB (`1_048_576` bytes). On restore, channels that
+//// were not established or that had pending replies close with
+//// `Fault("work_lost")` while monotonic identity counters are preserved.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl_protocol
+//// import gleam/dynamic
+//// import gleam/json
+//// import gleam/option.{Some}
+////
+//// let assert Ok(state) =
+////   beryl_protocol.new(beryl_protocol.config(), "conn-1", 1000)
+//// let join =
+////   beryl_protocol.Join(
+////     topic: "room:lobby",
+////     payload: dynamic.nil(),
+////     join_reference: Some("1"),
+////     reference: Some("1"),
+////   )
+////
+//// let assert Ok(#(state, [beryl_protocol.DeliverJoin(_, join_op, _, _), ..])) =
+////   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+//// let assert Ok(#(state, [beryl_protocol.AdmitJoin(_, admit_op, _), ..])) =
+////   beryl_protocol.step(
+////     state,
+////     beryl_protocol.AcceptJoin(
+////       join_op,
+////       json.object([]),
+////       beryl_protocol.InvalidateImmediately,
+////     ),
+////     1005,
+////   )
+//// let assert Ok(#(_state, _actions)) =
+////   beryl_protocol.step(state, beryl_protocol.AdmissionFinished(admit_op, True), 1010)
+//// ```
 
 import gleam/bool
 import gleam/dict.{type Dict}
@@ -24,7 +74,10 @@ const maximum_integer = 9_007_199_254_740_991
 
 const maximum_snapshot_bytes = 1_048_576
 
-/// Validated resource limits. Payload byte admission remains the host's job.
+/// Protocol limits and dispatch rules for a connection.
+///
+/// Construct with `config` and adjust with `with_limits` or the individual
+/// `with_*` builders.
 pub opaque type Config {
   Config(
     max_topic_bytes: Int,
@@ -36,78 +89,84 @@ pub opaque type Config {
   )
 }
 
-/// Trusted connection identity.
+/// Opaque identity of a single protocol connection, scoped by its epoch label.
 pub opaque type Connection {
   Connection(epoch: String)
 }
 
-/// One topic instance, independent of all wire references.
+/// Unique identity of one channel membership instance on a `Connection`.
+///
+/// Rejoining the same topic allocates a new generation so late operations from
+/// a previous membership cannot affect the replacement channel.
 pub opaque type Channel {
   Channel(connection: Connection, generation: Int)
 }
 
-/// Kind of capability delivered for join authorization.
+/// Phantom kind tag for a pending join authorization operation.
 pub type JoinKind {
   /// Marks a join-authorization capability.
   JoinKind
 }
 
-/// Kind of capability delivered for an application reply or discard.
+/// Phantom kind tag for a pending client message reply operation.
 pub type ReplyKind {
   /// Marks an application reply/discard capability.
   ReplyKind
 }
 
-/// Kind of capability delivered for subscription admission.
+/// Phantom kind tag for a pending host admission operation after join acceptance.
 pub type AdmissionKind {
   /// Marks a host subscription-admission capability.
   AdmissionKind
 }
 
-/// Kind of capability delivered for channel drain and cleanup.
+/// Phantom kind tag for a pending channel close and cleanup operation.
 pub type CleanupKind {
   /// Marks a channel drain/cleanup capability.
   CleanupKind
 }
 
-/// Single-use capability. The kind limits which inputs and queries accept it.
-/// Return the exact handle delivered by the matching action; stale handles of
-/// the correct kind remain successful no-ops.
+/// Single-use capability token for a pending protocol operation of `kind`.
+///
+/// Bound to a specific `Channel` instance and monotonic sequence number. Return
+/// the exact token from an `Action` in the matching `Input` variant.
 pub opaque type Operation(kind) {
   Operation(channel: Channel, sequence: Int)
 }
 
-/// When the host invalidates a closing channel's pending replies and pushes.
+/// Controls how pending replies and server pushes behave while a channel closes.
 pub type CloseMode {
-  /// Invalidate pending replies and pushes when channel close begins.
+  /// Drops pending replies and blocks `Push` actions immediately when close
+  /// starts.
   InvalidateImmediately
-  /// Permit committed replies and pushes until drain or cleanup completes.
+  /// Allows in-flight replies and `Push` actions to complete until
+  /// `DrainFinished` or `CleanupFinished` is supplied.
   DrainBeforeCleanup
 }
 
-/// Logical channel/connection closure reason.
+/// Reason a channel or connection closed.
 pub type CloseReason {
-  /// A normal channel leave, replacement, or host-requested close.
+  /// Expected client leave, duplicate-join replacement, or clean close.
   Normal
   /// The host is shutting down.
   Shutdown
-  /// The connection missed its heartbeat deadline.
+  /// Connection exceeded its heartbeat deadline without receiving a heartbeat.
   HeartbeatTimeout
   /// A host or protocol failure, with a description supplied by its caller.
   Fault(String)
 }
 
-/// Reply status before framing.
+/// Reply status sent to clients in `ReplyMessage` frames.
 pub type Status {
-  /// A successful application or protocol reply.
+  /// Operation succeeded (`"ok"` on the wire).
   StatusOk
-  /// An application or protocol error reply.
+  /// Operation failed (`"error"` on the wire).
   StatusError
 }
 
 /// Codec-normalized inbound frames. Framing and rate limiting stay in the host.
 pub type Decoded {
-  /// A request to authorize and join a topic.
+  /// Request to join `topic` with an arbitrary decoded `payload`.
   Join(
     /// The requested topic name.
     topic: String,
@@ -118,7 +177,7 @@ pub type Decoded {
     /// The client's reply correlation reference, when supplied.
     reference: Option(String),
   )
-  /// An application event for a joined topic.
+  /// Application event delivered to an established channel on `topic`.
   Message(
     /// The target topic; topicless resolution requires explicit configuration.
     topic: String,
@@ -149,9 +208,9 @@ pub type Decoded {
 
 /// A transition input. Stale capabilities and completions are successful no-ops.
 pub type Input {
-  /// Process one frame decoded by the host.
+  /// Processes a decoded inbound client frame unless the connection is closing.
   Receive(Decoded)
-  /// Authorize a join and request host subscription admission.
+  /// Authorizes a pending join and moves it to host admission with `close_mode`.
   AcceptJoin(
     /// The exact capability from `DeliverJoin`.
     operation: Operation(JoinKind),
@@ -160,79 +219,94 @@ pub type Input {
     /// How this channel handles pending work when it closes.
     close_mode: CloseMode,
   )
-  /// Reject a pending join with an application response.
+  /// Rejects a pending join and sends `StatusError` with `payload`.
   RejectJoin(
-    /// The exact capability from `DeliverJoin`.
+    /// Pending join operation from `DeliverJoin`.
     operation: Operation(JoinKind),
     /// The error response to send to the client.
     payload: Json,
   )
-  /// Reject a join left unanswered when the raw host callback returns.
+  /// Signals that the host's join callback returned without accepting or
+  /// rejecting `operation`.
+  ///
+  /// If `operation` is still authorizing, rejects it with
+  /// `{"reason":"join not acknowledged"}`. Ignored if already answered.
   CallbackFinished(
     /// The join capability whose callback has finished.
     operation: Operation(JoinKind),
   )
-  /// Report completion of the host's subscription-admission barrier.
+  /// Reports whether host admission succeeded for a previously accepted join.
+  ///
+  /// On `True`, establishes the channel and emits `Joined` plus the `StatusOk`
+  /// join reply. On `False`, removes the membership and disconnects the
+  /// connection with `Fault("admission_rejected")` without sending a join reply.
   AdmissionFinished(
-    /// The exact capability from `AdmitJoin`.
+    /// Pending admission operation from `AdmitJoin`.
     operation: Operation(AdmissionKind),
     /// Whether host admission succeeded; `False` begins connection teardown.
     accepted: Bool,
   )
-  /// Consume a pending application reply capability and send its response.
+  /// Sends a `ReplyMessage` for a pending message operation and releases its
+  /// wire reference for reuse.
   Reply(
-    /// The exact capability from `DeliverMessage`.
+    /// Pending reply operation from `DeliverMessage`.
     operation: Operation(ReplyKind),
     /// The response status before codec framing.
     status: Status,
-    /// The response payload.
+    /// JSON reply body.
     payload: Json,
   )
-  /// Consume a pending reply capability without sending a response.
+  /// Releases a pending reply capability without sending a reply frame.
   Discard(
-    /// The exact capability from `DeliverMessage`.
+    /// Pending reply operation to release.
     operation: Operation(ReplyKind),
   )
   /// Send an unsolicited event to an instance that can still receive pushes.
   Push(
     /// The exact target channel instance.
     channel: Channel,
-    /// The outbound event name.
+    /// Event name sent to the client.
     event: String,
     /// The outbound event payload.
     payload: Json,
   )
-  /// Begin teardown of one channel instance.
+  /// Begins closing a single `channel` with `reason`.
   BeginClose(
     /// The channel instance to close.
     channel: Channel,
-    /// The initial channel closure reason.
+    /// Reason recorded for cleanup and the terminal frame.
     reason: CloseReason,
   )
-  /// Finish committed work and retain its final close outcome for cleanup.
+  /// Signals that draining finished during `DrainBeforeCleanup`, dropping any
+  /// remaining pending replies, blocking further pushes, and recording `reason`
+  /// as the terminal close reason.
   DrainFinished(
-    /// The exact capability from `CloseChannel`.
+    /// Pending cleanup operation from `CloseChannel`.
     operation: Operation(CleanupKind),
-    /// The final channel closure reason after draining.
+    /// Final close reason used when cleanup finishes.
     reason: CloseReason,
   )
-  /// Release the cleanup barrier and emit the channel's terminal message.
+  /// Completes channel cleanup, emits `TerminalMessage`, and starts any queued
+  /// duplicate-join replacement or finishes a pending connection close.
   CleanupFinished(
-    /// The exact capability from `CloseChannel`.
+    /// Pending cleanup operation from `CloseChannel`.
     operation: Operation(CleanupKind),
   )
-  /// Check heartbeat expiry using the time supplied to `step`.
+  /// Checks the heartbeat deadline against `now_milliseconds` and disconnects
+  /// with `HeartbeatTimeout` when the deadline has been reached.
   CheckDeadline
-  /// Begin connection teardown and close it after its cleanup barriers finish.
+  /// Begins disconnecting the connection and closing all memberships in sorted
+  /// topic order.
   Disconnect(
-    /// The connection closure reason.
+    /// Connection close reason applied to remaining memberships and
+    /// `CloseConnection`.
     reason: CloseReason,
   )
 }
 
-/// Logical outbound messages, translated through the host's active codec.
+/// Outbound protocol messages emitted by `Send` actions for the host to encode.
 pub type Outbound {
-  /// A correlated join, leave, application, or protocol reply.
+  /// Reply to a join, leave, or client message reference.
   ReplyMessage(
     /// The wire join reference for this reply.
     join_reference: Option(String),
@@ -245,16 +319,17 @@ pub type Outbound {
     /// The response payload.
     payload: Json,
   )
-  /// An unsolicited application event.
+  /// Server-initiated event pushed to an active or draining channel.
   PushMessage(
-    /// The destination topic.
+    /// Channel topic name.
     topic: String,
     /// The application event name.
     event: String,
-    /// The event payload.
+    /// JSON event payload.
     payload: Json,
   )
-  /// A channel close or error notification after host cleanup.
+  /// Final close or error frame emitted once a channel finishes cleanup or is
+  /// lost during snapshot restore.
   TerminalMessage(
     /// The closing channel's wire join reference.
     join_reference: Option(String),
@@ -263,14 +338,14 @@ pub type Outbound {
     /// The reason the host uses to select close or error framing.
     reason: CloseReason,
   )
-  /// A connection heartbeat acknowledgement.
+  /// Reply to an inbound `Heartbeat` frame.
   HeartbeatReply(
-    /// The reference from the inbound heartbeat.
+    /// Client reference echoed from the inbound heartbeat.
     reference: Option(String),
   )
 }
 
-/// Execute in order. Never bypass an admission or cleanup barrier on failure.
+/// Side effects produced by `step` and `restore` for the host to execute in order.
 pub type Action {
   /// Ask the host application to authorize a new channel instance.
   DeliverJoin(
@@ -294,12 +369,13 @@ pub type Action {
   )
   /// Notify the host that authorization and subscription admission succeeded.
   Joined(
-    /// The established instance.
+    /// Established channel handle.
     channel: Channel,
-    /// The joined topic.
+    /// Topic name of the established channel.
     topic: String,
   )
-  /// Deliver an application event to the host.
+  /// Delivers an inbound application event to `channel`, with an optional reply
+  /// capability when the frame included a client reference.
   DeliverMessage(
     /// The established channel instance.
     channel: Channel,
@@ -325,65 +401,72 @@ pub type Action {
   )
   /// Encode and send one logical outbound message through the active codec.
   Send(Outbound)
-  /// Close the transport after the connection's cleanup barriers finish.
+  /// Instructs the host to terminate the underlying transport connection.
   CloseConnection(
-    /// The connection teardown reason.
+    /// Reason for closing the connection.
     reason: CloseReason,
   )
-  /// Set or cancel the host's heartbeat timer.
+  /// Updates the host's next heartbeat timer to `deadline_milliseconds`, or
+  /// cancels the timer when `None`.
+  ///
+  /// Appended as the final action of every non-closed `step` result.
   Deadline(
     /// The absolute instant on the host's clock, or `None` to cancel the timer.
     deadline_milliseconds: Option(Int),
   )
 }
 
-/// A configurable protocol limit.
+/// Identifies which limit failed validation in `InvalidConfig`.
 pub type ConfigLimit {
-  /// Maximum UTF-8 bytes in an inbound topic.
+  /// Maximum UTF-8 byte length of a topic name.
   MaxTopicBytes
   /// Maximum UTF-8 bytes in an inbound application event name.
   MaxEventBytes
   /// Maximum retained channel instances, including cleanup barriers.
   MaxChannels
-  /// Maximum pending join and application reply operations.
+  /// Maximum combined pending joins and in-flight reply capabilities.
   MaxPending
   /// Maximum time between heartbeats, in milliseconds.
   HeartbeatTimeoutMilliseconds
 }
 
-/// A rejected transition commits no state or actions.
+/// Errors returned by configuration, state construction, stepping, and
+/// snapshot operations.
 pub type Error {
-  /// The named limit is outside its supported range.
+  /// A configuration limit fell outside its valid safe-integer range.
   InvalidConfig(
     /// The configuration limit that failed validation.
     limit: ConfigLimit,
-    /// The rejected value.
+    /// The invalid value supplied.
     value: Int,
   )
-  /// The connection epoch is empty or exceeds 256 UTF-8 bytes.
+  /// The connection `epoch` was empty or exceeded 256 UTF-8 bytes.
   InvalidIdentity
-  /// A supplied time is outside the safe range or precedes a required checkpoint.
+  /// A timestamp, elapsed duration, or computed deadline was invalid, moved
+  /// backward relative to the last heartbeat, or overflowed the safe-integer
+  /// range.
   InvalidClock
-  /// Allocating another channel or operation would exhaust the identity counter.
+  /// The monotonic channel or operation sequence counter reached the safe
+  /// integer ceiling.
   CounterExhausted
-  /// The snapshot is malformed or violates protocol state invariants.
+  /// The snapshot JSON was malformed or violated state invariants.
   InvalidSnapshot
   /// The snapshot declares an unsupported version; carries that version number.
   UnsupportedVersion(Int)
-  /// The encoded or supplied snapshot exceeds 1 MiB.
+  /// The serialized or input snapshot exceeded 1 MiB (`1_048_576` bytes).
   SnapshotTooLarge
 }
 
-/// Validation errors that beryl translates for its public API.
+/// Errors returned when validating a topic, topic pattern, or event name.
 pub type ValidationError {
-  /// The topic or topic pattern is empty.
+  /// The topic or pattern string was empty.
   EmptyTopic
   /// The topic, pattern, or event violates syntax rules; carries the reason.
   InvalidFormat(String)
 }
 
 // nolint: unused_exports -- host API used by BEAM and JavaScript adapters
-/// Describe a rejected transition without application data.
+/// Formats an `Error` as a human-readable diagnostic message.
 pub fn describe_error(error: Error) -> String {
   case error {
     InvalidConfig(limit, value) -> {
@@ -437,7 +520,10 @@ type PendingReply {
   PendingReply(channel: Channel, reference: String)
 }
 
-/// Per-connection protocol state. Contains no host resources or app models.
+/// Opaque state for one protocol connection.
+///
+/// Create with `new` or reconstruct from a snapshot with `restore`, then
+/// advance with `step`.
 pub opaque type State {
   State(
     config: Config,
@@ -455,8 +541,15 @@ pub opaque type State {
   )
 }
 
-/// Default limits: 256 topic bytes, 64 event bytes, 1000 channels, 1024
-/// pending application operations and a 60-second heartbeat timeout.
+/// Returns the default protocol configuration.
+///
+/// Defaults:
+/// - `max_topic_bytes`: `256`
+/// - `max_event_bytes`: `64`
+/// - `max_channels`: `1000`
+/// - `max_pending`: `1024`
+/// - `heartbeat_timeout_milliseconds`: `60_000`
+/// - `topicless_events`: `False`
 pub fn config() -> Config {
   Config(256, 64, 1000, 1024, 60_000, False)
 }
@@ -512,9 +605,10 @@ pub fn with_limits(
   )
 }
 
-/// Set the topic byte limit without changing other settings.
+/// Sets the maximum UTF-8 byte length allowed for topic names.
 ///
-/// Uses the ranges and errors documented by `with_limits`.
+/// Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+/// `config`.
 pub fn with_max_topic_bytes(
   config: Config,
   max_topic_bytes max_topic_bytes: Int,
@@ -529,9 +623,10 @@ pub fn with_max_topic_bytes(
   )
 }
 
-/// Set the event byte limit without changing other settings.
+/// Sets the maximum UTF-8 byte length allowed for event names.
 ///
-/// Uses the ranges and errors documented by `with_limits`.
+/// Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+/// `config`.
 pub fn with_max_event_bytes(
   config: Config,
   max_event_bytes max_event_bytes: Int,
@@ -546,9 +641,10 @@ pub fn with_max_event_bytes(
   )
 }
 
-/// Set the channel limit without changing other settings.
+/// Sets the maximum number of concurrent channel memberships per connection.
 ///
-/// Uses the ranges and errors documented by `with_limits`.
+/// Accepts `1` through `9_007_199_254_740_991`. Preserves all other fields in
+/// `config`.
 pub fn with_max_channels(
   config: Config,
   max_channels max_channels: Int,
@@ -563,9 +659,12 @@ pub fn with_max_channels(
   )
 }
 
-/// Set the pending-operation limit without changing other settings.
+/// Sets the maximum combined number of pending joins and pending reply
+/// operations per connection.
 ///
-/// Uses the ranges and errors documented by `with_limits`.
+/// Accepts `1` through `9_007_199_254_740_991`. Exceeding this limit on an
+/// incoming join or replyable message disconnects the connection with
+/// `Fault("pending_capacity")`.
 pub fn with_max_pending(
   config: Config,
   max_pending max_pending: Int,
@@ -580,9 +679,10 @@ pub fn with_max_pending(
   )
 }
 
-/// Set the heartbeat timeout without changing other settings.
+/// Sets the heartbeat timeout duration in milliseconds.
 ///
-/// Uses the ranges and errors documented by `with_limits`.
+/// Accepts `1` through `9_007_199_254_740_990`. The connection expires when
+/// `now_milliseconds` reaches `last_heartbeat_milliseconds + timeout + 1`.
 pub fn with_heartbeat_timeout(
   config: Config,
   timeout_milliseconds timeout_milliseconds: Int,
@@ -597,12 +697,34 @@ pub fn with_heartbeat_timeout(
   )
 }
 
-/// Enable topicless application events only when exactly one channel is joined.
+/// Enables or disables resolving an empty `""` message topic to the sole
+/// established channel on a connection.
+///
+/// When enabled and the connection has exactly one established channel,
+/// `resolve_topic` maps `""` to that channel's topic. With zero or multiple
+/// established channels, `""` stays unresolved.
 pub fn with_topicless_events(config: Config, enabled: Bool) -> Config {
   Config(..config, topicless_events: enabled)
 }
 
-/// Start a connection. The host must issue a new unique epoch on reconnect.
+/// Creates a new protocol `State` for a connection identified by `epoch`.
+///
+/// `epoch` must be non-empty and at most 256 UTF-8 bytes; otherwise returns
+/// `Error(InvalidIdentity)`. `now_milliseconds` sets the initial heartbeat
+/// clock baseline and must leave room for the configured heartbeat deadline
+/// within the safe-integer range; otherwise returns `Error(InvalidClock)`.
+/// Negative monotonic clock origins are valid.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// let assert Ok(config) =
+///   beryl_protocol.config()
+///   |> beryl_protocol.with_heartbeat_timeout(30_000)
+/// let assert Ok(_state) = beryl_protocol.new(config, "conn-1", 1000)
+/// ```
 pub fn new(
   config: Config,
   epoch: String,
@@ -635,7 +757,24 @@ pub fn new(
   ))
 }
 
-/// Validate the syntax shared with beryl's public topic helper.
+/// Validates a concrete channel topic name.
+///
+/// Rejects empty strings (`EmptyTopic`), leading or trailing `":"` characters,
+/// and C0/DEL/C1 control characters (`U+0000`–`U+001F` and `U+007F`–`U+009F`).
+/// Does not check byte length or reserved `"beryl:"` prefixes; use
+/// `valid_topic` and `reserved_topic` for policy checks.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// beryl_protocol.validate_topic("room:lobby")
+/// // -> Ok("room:lobby")
+///
+/// beryl_protocol.validate_topic("")
+/// // -> Error(beryl_protocol.EmptyTopic)
+/// ```
 pub fn validate_topic(topic: String) -> Result(String, ValidationError) {
   use <- bool.guard(when: string.is_empty(topic), return: Error(EmptyTopic))
   use <- bool.guard(
@@ -649,7 +788,11 @@ pub fn validate_topic(topic: String) -> Result(String, ValidationError) {
   Ok(topic)
 }
 
-/// Validate pattern syntax without adding topic-only restrictions.
+/// Validates a topic pattern string such as `"room:*"` or `"*"`.
+///
+/// Rejects empty strings (`EmptyTopic`) and C0/DEL/C1 control characters
+/// (`U+0000`–`U+001F` and `U+007F`–`U+009F`). Leading or trailing colons are
+/// permitted in patterns.
 pub fn validate_pattern(pattern: String) -> Result(String, ValidationError) {
   use <- bool.guard(when: string.is_empty(pattern), return: Error(EmptyTopic))
   use <- bool.guard(
@@ -659,7 +802,11 @@ pub fn validate_pattern(pattern: String) -> Result(String, ValidationError) {
   Ok(pattern)
 }
 
-/// Validate event syntax without adding protocol-only restrictions.
+/// Validates a protocol event name.
+///
+/// Rejects empty strings and C0/DEL/C1 control characters (`U+0000`–`U+001F`
+/// and `U+007F`–`U+009F`). Allows `"phx_*"` names; use `valid_event` or
+/// `event_allowed` to reject reserved Phoenix events and enforce byte limits.
 pub fn validate_event(event: String) -> Result(String, ValidationError) {
   use <- bool.guard(
     when: string.is_empty(event),
@@ -672,30 +819,38 @@ pub fn validate_event(event: String) -> Result(String, ValidationError) {
   Ok(event)
 }
 
-/// Apply inbound topic byte and syntax limits.
+/// Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+/// does not exceed `config`'s `max_topic_bytes`.
 pub fn valid_topic(config: Config, topic: String) -> Bool {
   topic_allowed(topic, config.max_topic_bytes)
 }
 
 // nolint: unused_exports -- host API used by beryl's configuration
-/// Inbound topic check for hosts that keep limits in their own configuration.
+/// Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+/// is at most `max_bytes`.
 pub fn topic_allowed(topic: String, max_bytes: Int) -> Bool {
   string.byte_size(topic) <= max_bytes && result.is_ok(validate_topic(topic))
 }
 
 // nolint: unused_exports -- host API used by beryl's decoded dispatch
-/// Whether the topic is reserved for beryl's host machinery.
+/// Returns `True` if `topic` uses the reserved `"beryl:"` prefix.
+///
+/// Inbound client joins to reserved topics are rejected with
+/// `{"reason":"invalid_topic"}` before application dispatch.
 pub fn reserved_topic(topic: String) -> Bool {
   string.starts_with(topic, "beryl:")
 }
 
-/// Apply inbound application-event limits, including reserved `phx_` names.
+/// Returns `True` if `event` passes `validate_event`, does not start with
+/// `"phx_"`, and its UTF-8 byte length does not exceed `config`'s
+/// `max_event_bytes`.
 pub fn valid_event(config: Config, event: String) -> Bool {
   event_allowed(event, config.max_event_bytes)
 }
 
 // nolint: unused_exports -- host API used by beryl's configuration
-/// Inbound event check for hosts that keep limits in their own configuration.
+/// Returns `True` if `event` passes `validate_event`, does not start with
+/// `"phx_"`, and its UTF-8 byte length is at most `max_bytes`.
 pub fn event_allowed(event: String, max_bytes: Int) -> Bool {
   string.byte_size(event) <= max_bytes
   && !string.starts_with(event, "phx_")
@@ -721,17 +876,19 @@ fn safe_deadline(now_milliseconds: Int, timeout_milliseconds: Int) -> Bool {
 }
 
 // nolint: unused_exports -- host API for connection-scoped indexes
-/// The connection identity, for host-owned indexes.
+/// Returns the opaque `Connection` identity for `state`.
 pub fn connection(state: State) -> Connection {
   state.connection
 }
 
-/// The connection's teardown reason, once teardown begins.
+/// Returns the connection's close reason once `Disconnect` or a fatal fault
+/// begins closing it, or `None` while the connection is open.
 pub fn close_reason(state: State) -> Option(CloseReason) {
   state.closing
 }
 
-/// The next required timer instant. Expiry is strictly after the timeout.
+/// Returns the monotonic millisecond timestamp when the connection expires due
+/// to a missed heartbeat, or `None` once the connection is closing or closed.
 pub fn next_deadline(state: State) -> Option(Int) {
   case state.closing, state.closed {
     None, False ->
@@ -744,7 +901,11 @@ pub fn next_deadline(state: State) -> Option(Int) {
   }
 }
 
-/// Current established channel, excluding channels whose close has begun.
+/// Returns the active `Channel` for `topic` only when its membership is in the
+/// established phase.
+///
+/// Returns `Error(Nil)` if `topic` is authorizing, admitting, closing, or not
+/// joined.
 pub fn channel(state: State, topic: String) -> Result(Channel, Nil) {
   use membership <- result.try(dict.get(state.memberships, topic))
   case membership.phase {
@@ -753,13 +914,17 @@ pub fn channel(state: State, topic: String) -> Result(Channel, Nil) {
   }
 }
 
-/// Whether a new join can fit, accounting for same-topic replacement.
+/// Returns `True` if `topic` can start a join without exceeding `max_channels`.
+///
+/// Replacing an existing membership on `topic` is permitted even when the
+/// connection is already at `max_channels`.
 pub fn can_join(state: State, topic: String) -> Bool {
   dict.has_key(state.memberships, topic)
   || dict.size(state.memberships) < state.config.max_channels
 }
 
-/// Current channel's wire join reference. Missing references are not identities.
+/// Returns the client's wire `join_reference` for `topic` when the channel is
+/// established, or `None` otherwise.
 pub fn joined_reference(state: State, topic: String) -> Option(String) {
   case dict.get(state.memberships, topic) {
     Ok(Membership(phase: Established(_), join_reference:, ..)) -> join_reference
@@ -771,7 +936,9 @@ pub fn joined_reference(state: State, topic: String) -> Option(String) {
 }
 
 // nolint: unused_exports -- host API used by beryl's cleanup interpreter
-/// Wire reference for an instance, including one awaiting host cleanup.
+/// Returns the wire `join_reference` for any current membership on `topic`
+/// across all phases (authorizing, admitting, established, or closing), or
+/// `None` if `topic` has no membership or no join reference.
 pub fn instance_reference(state: State, topic: String) -> Option(String) {
   case dict.get(state.memberships, topic) {
     Ok(membership) -> membership.join_reference
@@ -780,7 +947,10 @@ pub fn instance_reference(state: State, topic: String) -> Option(String) {
 }
 
 // nolint: unused_exports -- host API used by beryl's effect interpreter
-/// A push-capable instance, including a draining worker.
+/// Returns the `Channel` for `topic` if `can_push` is `True` for it.
+///
+/// Succeeds for established channels and for closing channels configured with
+/// `DrainBeforeCleanup` until `DrainFinished` or `CleanupFinished` runs.
 pub fn push_channel(state: State, topic: String) -> Result(Channel, Nil) {
   use membership <- result.try(dict.get(state.memberships, topic))
   case can_push(state, membership.channel) {
@@ -789,7 +959,7 @@ pub fn push_channel(state: State, topic: String) -> Result(Channel, Nil) {
   }
 }
 
-/// Sorted established topics, used for host delivery-index reconstruction.
+/// Returns the sorted list of topics with established memberships.
 pub fn topics(state: State) -> List(String) {
   state.memberships
   |> dict.to_list
@@ -803,7 +973,12 @@ pub fn topics(state: State) -> List(String) {
 }
 
 // nolint: unused_exports -- host API used before per-channel rate admission
-/// Resolve an opt-in topicless event without guessing between channels.
+/// Resolves an empty `requested` topic to the sole established topic when
+/// `topicless_events` is enabled in `Config`.
+///
+/// Returns `requested` unchanged when `requested` is non-empty, when
+/// `topicless_events` is disabled, or when zero or more than one topic is
+/// established.
 pub fn resolve_topic(state: State, requested: String) -> String {
   use <- bool.guard(
     when: requested != "" || !state.config.topicless_events,
@@ -816,8 +991,10 @@ pub fn resolve_topic(state: State, requested: String) -> String {
 }
 
 // nolint: unused_exports -- host API used before per-channel rate admission
-/// Preserve Phoenix's omitted-reference behavior: only two differing supplied
-/// references prove that a frame belongs to an old channel instance.
+/// Returns `True` when `sent` has a join reference that does not match the
+/// current membership's `instance_reference` on `topic`.
+///
+/// An omitted (`None`) join reference is never considered stale.
 pub fn stale_join_reference(
   state: State,
   topic: String,
@@ -829,7 +1006,11 @@ pub fn stale_join_reference(
   }
 }
 
-/// Whether pushes/committed worker replies can still target this instance.
+/// Returns `True` if `Push` actions on `channel` are currently permitted.
+///
+/// Returns `True` while `channel` is established or while it is closing under
+/// `DrainBeforeCleanup` before `DrainFinished`. Returns `False` during
+/// authorization, admission, immediate-invalidation close, or after cleanup.
 pub fn can_push(state: State, channel: Channel) -> Bool {
   case membership_for_channel(state, channel) {
     Ok(membership) ->
@@ -843,7 +1024,8 @@ pub fn can_push(state: State, channel: Channel) -> Bool {
   }
 }
 
-/// Retrieve the outstanding authorization handle for a host callback.
+/// Returns the `(channel, operation)` pair for a topic currently awaiting join
+/// authorization, or `Error(Nil)` if `topic` is not in the authorizing phase.
 pub fn pending_join(
   state: State,
   topic: String,
@@ -855,7 +1037,10 @@ pub fn pending_join(
   }
 }
 
-/// Wire metadata for a host's join-handle wrapper, never for capability lookup.
+/// Returns `#(topic, join_reference, message_reference)` for a pending join
+/// `operation` while its membership is authorizing or admitting.
+///
+/// Returns `Error(Nil)` once the join completes, is rejected, or is superseded.
 pub fn join_wire_key(
   state: State,
   operation: Operation(JoinKind),
@@ -871,7 +1056,8 @@ pub fn join_wire_key(
   }
 }
 
-/// Retrieve the current generation-scoped cleanup barrier.
+/// Returns the pending cleanup `Operation(CleanupKind)` for `topic` while its
+/// membership is closing, or `Error(Nil)` otherwise.
 pub fn pending_cleanup(
   state: State,
   topic: String,
@@ -883,18 +1069,21 @@ pub fn pending_cleanup(
   }
 }
 
-/// Number of retained join/reply operations; host byte limits are independent.
+/// Returns the total count of pending joins (authorizing or admitting) plus
+/// in-flight reply capabilities currently tracked by `state`.
 pub fn pending_count(state: State) -> Int {
   state.pending_joins + dict.size(state.replies)
 }
 
-/// Whether a reply operation is still live.
+/// Returns `True` if `operation` still refers to an unanswered reply
+/// capability in `state`.
 pub fn reply_pending(state: State, operation: Operation(ReplyKind)) -> Bool {
   dict.has_key(state.replies, operation)
 }
 
-/// Wire metadata for a host's backwards-compatible public handle wrapper.
-/// These fields are not the operation's identity.
+/// Returns `#(topic, join_reference, Some(message_reference))` for an
+/// unanswered reply `operation`, or `Error(Nil)` if already answered,
+/// discarded, or invalidated by channel close.
 pub fn reply_wire_key(
   state: State,
   operation: Operation(ReplyKind),
@@ -904,7 +1093,50 @@ pub fn reply_wire_key(
   #(membership.topic, membership.join_reference, Some(reply.reference))
 }
 
-/// Apply one input without clock reads, IO, global state, or host callbacks.
+/// Advances the protocol state machine by one `input` at `now_milliseconds`.
+///
+/// Returns `Ok(#(next_state, actions))` on success. While the connection is
+/// not closed, the returned action list always ends with
+/// `Deadline(next_deadline(next_state))`. Once closed, `step` is a no-op and
+/// returns `Ok(#(state, []))`.
+///
+/// Returns `Error(InvalidClock)` if `now_milliseconds` cannot form a safe
+/// deadline or moves backward on a `Heartbeat` frame. Returns
+/// `Error(CounterExhausted)` if the channel or operation counter reaches the
+/// safe-integer ceiling.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+/// import gleam/dynamic
+/// import gleam/json
+/// import gleam/option.{Some}
+///
+/// let assert Ok(state) =
+///   beryl_protocol.new(beryl_protocol.config(), "conn-step", 1000)
+/// let join =
+///   beryl_protocol.Join(
+///     topic: "room:lobby",
+///     payload: dynamic.nil(),
+///     join_reference: Some("1"),
+///     reference: Some("1"),
+///   )
+/// let assert Ok(#(state, actions)) =
+///   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+/// let assert [beryl_protocol.DeliverJoin(_channel, op, _topic, _payload), ..] =
+///   actions
+/// let assert Ok(#(_state, _actions)) =
+///   beryl_protocol.step(
+///     state,
+///     beryl_protocol.AcceptJoin(
+///       op,
+///       json.object([]),
+///       beryl_protocol.InvalidateImmediately,
+///     ),
+///     1005,
+///   )
+/// ```
 pub fn step(
   state: State,
   input: Input,
@@ -1571,9 +1803,13 @@ type ExportedState {
   )
 }
 
-/// Export size-limited version-1 JSON, without callbacks, application payloads or
-/// clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
-/// string in the host attachment envelope.
+/// Serializes `state` into a version `1` JSON snapshot at `now_milliseconds`.
+///
+/// Records remaining heartbeat time relative to `now_milliseconds` so `restore`
+/// can rebase the deadline onto a new monotonic clock. Returns
+/// `Error(InvalidClock)` if `now_milliseconds` is out of range or precedes the
+/// last heartbeat, and `Error(SnapshotTooLarge)` if the JSON output exceeds
+/// 1 MiB (`1_048_576` bytes).
 pub fn export(state: State, now_milliseconds: Int) -> Result(String, Error) {
   use <- bool.guard(
     when: !safe_deadline(
@@ -1777,17 +2013,34 @@ fn state_decoder() -> decode.Decoder(ExportedState) {
   ))
 }
 
-/// Restore using elapsed wall-clock milliseconds validated by the host. A
-/// backward or unavailable wall clock must close/reconnect, not resume.
+/// Reconstructs a `State` and recovery `Action` list from a JSON snapshot.
 ///
-/// Check the size bound before decoding. Read the version before its layout:
-/// unsupported versions return `UnsupportedVersion`, while a missing or invalid
-/// version or malformed version-1 layout returns `InvalidSnapshot`.
+/// Subtracts `elapsed_milliseconds` from the snapshot's remaining heartbeat
+/// time and rebases the deadline onto `now_milliseconds`. Checks the 1 MiB size
+/// limit first (`SnapshotTooLarge`), then the clock (`InvalidClock`), then the
+/// schema version (`UnsupportedVersion`), and then full state invariants
+/// (`InvalidSnapshot`).
 ///
-/// Established channels without lost work retain their generation. Channels
-/// with unrecoverable authorization, replies or cleanup are invalidated and
-/// receive `phx_error`, requiring fresh authorization on rejoin. Counters never
-/// rewind. Rehydrate host authority before delivering another command.
+/// Established channels without in-flight replies survive intact with their
+/// original `Channel` identity and `CloseMode`. Channels that were authorizing,
+/// admitting, closing, or waiting on replies are dropped in sorted topic order
+/// with a `TerminalMessage` for `Fault("work_lost")`, while monotonic
+/// channel and operation counters are preserved. If the snapshot was already
+/// closed, replays `CloseConnection(reason)` and `Deadline(None)`. If the
+/// snapshot was mid-close, disconnects with `Fault("restore_during_close")`.
+/// Otherwise checks whether the rebased heartbeat deadline has already passed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// let assert Ok(initial) =
+///   beryl_protocol.new(beryl_protocol.config(), "conn-snap", 1000)
+/// let assert Ok(snapshot) = beryl_protocol.export(initial, 1500)
+/// let assert Ok(#(_restored, _actions)) =
+///   beryl_protocol.restore(snapshot, 200, 5000)
+/// ```
 pub fn restore(
   snapshot: String,
   elapsed_milliseconds: Int,

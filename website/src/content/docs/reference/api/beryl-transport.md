@@ -1,6 +1,6 @@
 ---
 title: "beryl/transport"
-description: "Transport SPI: the contract between beryl core and WebSocket transport implementations such as the `beryl_mist` and `beryl_ewe` packages."
+description: "Public transport SPI connecting WebSocket server adapters to a beryl runtime."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,14 +14,23 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Transport SPI: the contract between beryl core and WebSocket transport
- implementations such as the `beryl_mist` and `beryl_ewe` packages.
+Public transport SPI connecting WebSocket server adapters to a beryl
+ runtime.
 
  `beryl/transport/server` owns the shared admission, connection, rate,
  decode, and telemetry pipeline. This low-level SPI keeps only the hooks a
  transport implementation needs: connection-capacity permits, exact-owner
  atomic admission, disconnect, text/binary routing, the configured codec,
  and transport telemetry.
+
+ Most transports should use `beryl/transport/server`, which implements the
+ full upgrade, permit-binding, runtime-monitoring, outbound-budget, and
+ inbound-frame pipeline on top of these primitives.
+
+ Lower-level adapters using `admit_socket` directly must call `runtime_pid`
+ first, monitor the returned PID, refuse the connection on `Error(Nil)`,
+ pass that exact PID as `owner` to `admit_socket`, and close the socket
+ when the monitor fires `Down`.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -92,7 +101,7 @@ pub type FrameKind {
 }
 ```
 
-WebSocket data frame kinds.
+Kind of inbound WebSocket frame reported to `telemetry_frame_stop`.
 
 #### Constructors
 
@@ -126,7 +135,7 @@ pub type FrameOutcome {
 }
 ```
 
-Closed terminal outcomes for inbound frame processing.
+Disposition reported by `telemetry_frame_stop` for an inbound frame.
 
 #### Constructors
 
@@ -152,7 +161,7 @@ The frame exceeded the configured inbound byte limit.
 FrameRateLimited
 ```
 
-The per-connection frame-rate limiter dropped the frame.
+Frame was dropped by the per-connection frame rate limiter.
 
 ##### `FrameDecodeFailed`
 
@@ -244,7 +253,8 @@ pub type UpgradeOutcome {
 }
 ```
 
-Closed terminal outcomes for a matched WebSocket upgrade.
+Result reported by `telemetry_upgrade_stop` for a matched WebSocket
+ upgrade request.
 
 #### Constructors
 
@@ -262,7 +272,7 @@ The transport's handshake response completed without an HTTP error status.
 OriginRejected
 ```
 
-The request failed the configured origin policy.
+The request `Origin` header was rejected by `OriginPolicy`.
 
 ##### `VersionRejected`
 
@@ -270,7 +280,7 @@ The request failed the configured origin policy.
 VersionRejected
 ```
 
-The request specified an unsupported wire protocol version.
+The `vsn` query parameter specified an unsupported protocol version.
 
 ##### `AuthenticationRejected`
 
@@ -286,7 +296,7 @@ The configured `on_connect` callback rejected the connection.
 CapacityRejected
 ```
 
-Connection-slot admission failed, including connection-rate limits.
+Global or per-IP connection limits rejected the upgrade.
 
 ##### `ClientIpUnavailable`
 
@@ -294,7 +304,7 @@ Connection-slot admission failed, including connection-rate limits.
 ClientIpUnavailable
 ```
 
-An IP-dependent control was enabled without a trustworthy address.
+A required client IP could not be determined from the peer address.
 
 ##### `ClientIpExtractionFailed`
 
@@ -302,7 +312,7 @@ An IP-dependent control was enabled without a trustworthy address.
 ClientIpExtractionFailed
 ```
 
-The configured client-IP extractor failed.
+A custom `client_ip_extractor` failed or returned an empty/`"unknown"` IP.
 
 ##### `HandshakeFailed`
 
@@ -310,7 +320,8 @@ The configured client-IP extractor failed.
 HandshakeFailed
 ```
 
-The server returned an HTTP error response from the handshake.
+The WebSocket server returned an HTTP error status (`>= 400`) during the
+ handshake.
 
 ## Type aliases
 
@@ -322,7 +333,7 @@ The server returned an HTTP error response from the handshake.
 pub type Sockets = beryl.Sockets
 ```
 
-A runtime handle for transport implementations.
+Alias for `beryl.Sockets` re-exported for transport adapters.
 
 ## Functions
 
@@ -350,6 +361,21 @@ Try to acquire a configured connection slot for a transport.
  reserved cancellation work; configure it with
  `beryl.with_connection_queue_limits`. The call waits at most 100 ms after
  publication. Full or oversized requests fail without entering the mailbox.
+
+ #### Examples
+
+ ```gleam
+ import beryl/transport
+
+ let _slot = case transport.acquire_connection_slot(sockets, "192.0.2.10") {
+   Ok(permit) -> {
+     let _bound = transport.bind_connection_slot(permit)
+     transport.release_connection_slot(permit)
+     Ok(Nil)
+   }
+   Error(Nil) -> Error(Nil)
+ }
+ ```
 
 <div class="api-entry-anchor" id="api-function-active_codec" aria-hidden="true"></div>
 
@@ -387,6 +413,37 @@ Register a socket and its closer against the captured connection owner.
  restart cannot redirect it to the next runtime. On `Error`, this function
  closes the connection so its bound permit can be released.
 
+ #### Examples
+
+ ```gleam
+ import beryl/socket
+ import beryl/transport
+ import gleam/erlang/process
+ import gleam/option.{None}
+
+ let _admitted = case transport.runtime_pid(sockets) {
+   Ok(owner) -> {
+     let _monitor = process.monitor(owner)
+     transport.admit_socket(
+       sockets: sockets,
+       owner: owner,
+       socket_id: "sock-1",
+       send: fn(_text) { Ok(Nil) },
+       send_binary: fn(_bytes) { Ok(Nil) },
+       codec: None,
+       seed: socket.ConnectSeed(
+         path: "/socket/websocket",
+         query: [],
+         headers: [],
+         metadata: [],
+       ),
+       close: fn() { Nil },
+     )
+   }
+   Error(Nil) -> Error(Nil)
+ }
+ ```
+
 <div class="api-entry-anchor" id="api-function-bind_connection_slot" aria-hidden="true"></div>
 
 ### `bind_connection_slot`
@@ -412,7 +469,8 @@ Transfer an acquired connection slot to the calling connection process.
 pub fn max_inbound_frame_bytes(beryl.Sockets) -> Int
 ```
 
-Return the configured inbound frame size cap for transports.
+Returns the maximum inbound WebSocket frame size in bytes configured on
+ `sockets` (`0` means no size limit).
 
 <div class="api-entry-anchor" id="api-function-release_connection_slot" aria-hidden="true"></div>
 
@@ -422,7 +480,9 @@ Return the configured inbound frame size cap for transports.
 pub fn release_connection_slot(ConnectionPermit) -> Nil
 ```
 
-Release a connection slot acquired by a transport.
+Releases `permit` explicitly on disconnect or failed handshake.
+
+ Safe to call more than once or on a no-op permit.
 
 <div class="api-entry-anchor" id="api-function-route_binary" aria-hidden="true"></div>
 
@@ -542,7 +602,8 @@ pub fn telemetry_frame_stop(
 ) -> Nil
 ```
 
-Emit exactly one terminal inbound-frame event.
+Emits a transport inbound frame stop telemetry event when telemetry is
+ enabled on `context`.
 
 <div class="api-entry-anchor" id="api-function-telemetry_start" aria-hidden="true"></div>
 
@@ -552,9 +613,8 @@ Emit exactly one terminal inbound-frame event.
 pub fn telemetry_start(Telemetry) -> Int
 ```
 
-Start a timed transport operation.
-
- Returns zero when telemetry is disabled.
+Captures a monotonic start timestamp when telemetry is enabled on `context`,
+ or returns `0` when telemetry is disabled.
 
 <div class="api-entry-anchor" id="api-function-telemetry_upgrade_stop" aria-hidden="true"></div>
 
@@ -568,4 +628,5 @@ pub fn telemetry_upgrade_stop(
 ) -> Nil
 ```
 
-Emit exactly one terminal matched-upgrade event.
+Emits a transport upgrade stop telemetry event when telemetry is enabled on
+ `context`.

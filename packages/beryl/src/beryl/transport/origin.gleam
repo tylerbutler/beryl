@@ -1,4 +1,4 @@
-//// Origin and handshake-version checks for WebSocket upgrades.
+//// Origin policies and protocol-version checks for WebSocket upgrade requests.
 ////
 //// Pure string-level checks shared by beryl's WebSocket transports. They
 //// operate on header and query values, not on server-specific request
@@ -60,6 +60,27 @@ pub type OriginPolicy {
 /// Use `None` when a header is absent. `SameAuthority` and `AllowAll` admit a
 /// request without an `Origin` header because non-browser clients omit it.
 /// `AllowList` rejects the request because it requires an explicit match.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/origin
+/// import gleam/option.{None, Some}
+///
+/// origin.allowed(
+///   policy: origin.SameAuthority,
+///   origin: Some("https://chat.example.com"),
+///   host: Some("chat.example.com"),
+/// )
+/// // -> True
+///
+/// origin.allowed(
+///   policy: origin.AllowList(["https://app.example.com"]),
+///   origin: None,
+///   host: Some("app.example.com"),
+/// )
+/// // -> False
+/// ```
 pub fn allowed(
   policy policy: OriginPolicy,
   origin origin: Option(String),
@@ -125,6 +146,22 @@ fn origin_authority(origin: String) -> Result(String, Nil) {
 /// Accept a missing `vsn` or a value beginning with `2.`. Custom-codec clients
 /// must omit `vsn` unless they use that version form. Other values, such as
 /// the V1 object framing's `vsn=1.0.0`, are rejected with `403 Forbidden`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/origin
+/// import gleam/option.{None, Some}
+///
+/// origin.version_supported(version: Some("2.0.0"))
+/// // -> True
+///
+/// origin.version_supported(version: Some("1.0.0"))
+/// // -> False
+///
+/// origin.version_supported(version: None)
+/// // -> True
+/// ```
 pub fn version_supported(version version: Option(String)) -> Bool {
   case version {
     Some(version) -> string.starts_with(version, "2.")

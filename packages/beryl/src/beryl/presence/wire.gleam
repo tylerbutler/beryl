@@ -1,4 +1,8 @@
-//// Phoenix-compatible wire encoding for presence diffs.
+//// Phoenix wire JSON encoders for presence state snapshots and diffs.
+////
+//// Formats presence entries as `{"<key>": {"metas": [...]}}`, matching the
+//// payload shape expected by Phoenix Presence JavaScript and native clients
+//// for `presence_state` and `presence_diff` events.
 
 import beryl/presence.{type Diff, type PresenceEntry}
 import gleam/dict.{type Dict}
@@ -21,6 +25,23 @@ import gleam/result
 ///   "leaves": { "user:2": { "metas": [{ "status": "offline" }] } }
 /// }
 /// ```
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/presence
+/// import beryl/presence/wire as presence_wire
+/// import gleam/json
+///
+/// let joined =
+///   presence.PresenceEntry(
+///     session_id: "sock-1",
+///     key: "user:1",
+///     metadata: json.object([#("phx_ref", json.string("abc"))]),
+///   )
+/// let diff = presence.diff(joins: [#("room:lobby", [joined])], leaves: [])
+/// let _payload = presence_wire.encode_diff(diff, "room:lobby")
+/// ```
 pub fn encode_diff(diff: Diff, topic: String) -> json.Json {
   json.object([
     #("joins", encode_entries(presence.diff_joins(diff, topic))),
@@ -42,6 +63,23 @@ pub fn encode_diff(diff: Diff, topic: String) -> json.Json {
 /// Phoenix clients expect a `presence_state` event with this payload after
 /// they join a presence-enabled topic. Incremental `presence_diff` events
 /// follow it. Build the entry list with `presence.list`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/presence
+/// import beryl/presence/wire as presence_wire
+/// import gleam/json
+///
+/// let entries = [
+///   presence.PresenceEntry(
+///     session_id: "sock-1",
+///     key: "user:1",
+///     metadata: json.object([#("phx_ref", json.string("abc"))]),
+///   ),
+/// ]
+/// let _state_json = presence_wire.encode_state(entries)
+/// ```
 pub fn encode_state(entries: List(PresenceEntry)) -> json.Json {
   encode_entries(entries)
 }

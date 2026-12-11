@@ -1,6 +1,6 @@
 ---
 title: "beryl/socket"
-description: "Types for building app-side dispatch systems with `beryl.supervised`."
+description: "Typed socket events, effects, opaque reply/join references, and sender handles for beryl's app-dispatch runtime."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,13 +14,50 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Types for building app-side dispatch systems with `beryl.supervised`.
+Typed socket events, effects, opaque reply/join references, and sender
+ handles for beryl's app-dispatch runtime.
 
  With app-side dispatch the application owns routing: beryl delivers
  every wire event for a socket to one `update` function, and the
  function returns the next model plus a list of `Effect`s for beryl to
  apply. There are no channel modules, no registry, and no type erasure.
  Each socket has a single `model` and a single `message` type.
+
+ Applications implement `init(ConnectInfo(message))` and
+ `update(model, Input(message)) -> Next(model)` callbacks passed to
+ `beryl.supervised`. The runtime delivers `Input` events and applies the
+ returned `Effect` list as described in "Effect ordering guarantee" below.
+
+ ## Example
+
+ ```gleam
+ import beryl/socket
+ import gleam/json
+ import gleam/option.{None}
+
+ pub fn update(model: String, input: socket.Input(Nil)) -> socket.Next(String) {
+   case input {
+     socket.Join(topic: "room:lobby", reference: ref, ..) ->
+       socket.Next(model, [socket.AcceptJoin(ref, None)])
+     socket.Join(reference: ref, ..) ->
+       socket.Next(model, [
+         socket.RejectJoin(
+           ref,
+           json.object([#("reason", json.string("unauthorized"))]),
+         ),
+       ])
+     socket.Message(topic: topic, event: "shout", reference: ref, ..) ->
+       socket.Next(model, [
+         socket.BroadcastFrom(topic, "shout", json.object([#("from", json.string(model))])),
+         ..socket.reply_ok(ref, json.object([]))
+       ])
+     socket.Message(reference: ref, ..) ->
+       socket.Next(model, socket.discard_reply(ref))
+     socket.Binary(..) | socket.Closed(..) | socket.Info(_) ->
+       socket.Next(model, [])
+   }
+ }
+ ```
 
  ## Effect ordering guarantee
 
@@ -89,7 +126,8 @@ pub type ConnectInfo(a) {
 }
 ```
 
-Everything the app's `init` receives when a socket connects.
+Connection metadata passed to the application's `init` callback when a
+ socket is admitted.
 
 <div class="api-entry-anchor" id="api-type-connectseed" aria-hidden="true"></div>
 
@@ -200,7 +238,8 @@ RejectJoin(
 )
 ```
 
-Reject a pending join with an error payload.
+Rejects the pending join for `reference` with an `"error"` reply
+ containing `reason`.
 
 ##### `ReplyOk`
 
@@ -211,7 +250,7 @@ ReplyOk(
 )
 ```
 
-Reply successfully to a client message reference.
+Sends an `"ok"` reply with `payload` for `reference`.
 
 ##### `ReplyError`
 
@@ -273,7 +312,8 @@ BroadcastFrom(
 )
 ```
 
-Broadcast to every subscriber of a topic except this socket.
+Broadcasts `event` with `payload` to every subscriber on `topic` except
+ this socket.
 
 ##### `PresenceTrack`
 
@@ -391,7 +431,7 @@ pub type Input(a) {
 }
 ```
 
-Everything the runtime delivers to the app's `update` function.
+Typed events delivered to an app-dispatch socket's `update` callback.
 
 #### Constructors
 
@@ -420,8 +460,8 @@ Message(
 )
 ```
 
-A client message on a joined topic. `reference` is present for messages
- that expect a reply.
+Client sent an application event `event` with `payload` on an established
+ `topic`. `reference` is `Some` when the client included a reply reference.
 
 ##### `Binary`
 
@@ -505,7 +545,7 @@ Next(
 )
 ```
 
-Continue with the given model, applying the effects in order.
+Keep the socket running with `model` and execute `effects` in order.
 
 ##### `Stop`
 
@@ -579,7 +619,7 @@ Why a socket or topic is stopping.
 Normal
 ```
 
-Normal shutdown (client left or disconnected cleanly).
+Client left the topic or disconnected cleanly.
 
 ##### `Shutdown`
 
@@ -587,7 +627,8 @@ Normal shutdown (client left or disconnected cleanly).
 Shutdown
 ```
 
-Server-initiated shutdown (system stop, `KickTopic`).
+Runtime or application requested an orderly shutdown (for example
+ `KickTopic`, `beryl.stop`, or `Stop(Shutdown)`).
 
 ##### `HeartbeatTimeout`
 
@@ -595,7 +636,7 @@ Server-initiated shutdown (system stop, `KickTopic`).
 HeartbeatTimeout
 ```
 
-The client failed to send a heartbeat within the configured timeout.
+Client failed to send a heartbeat before the configured timeout elapsed.
 
 ##### `Errored`
 
@@ -668,6 +709,20 @@ Send a typed server-side message to a socket.
  reports an admission error if the socket is closed or its queue is full.
  `Ok` means admitted, not handled by the application's callback.
 
+ #### Examples
+
+ ```gleam
+ import beryl/socket
+
+ type AppMessage {
+   Refresh
+ }
+
+ fn request_refresh(sender: socket.Sender(AppMessage)) {
+   socket.notify(sender, Refresh)
+ }
+ ```
+
 <div class="api-entry-anchor" id="api-function-queue_snapshot" aria-hidden="true"></div>
 
 ### `queue_snapshot`
@@ -676,7 +731,8 @@ Send a typed server-side message to a socket.
 pub fn queue_snapshot(Sender(a)) -> Result(overload.Occupancy, overload.AdmissionError)
 ```
 
-Read socket queue accounting without waiting for its callback.
+Returns a point-in-time `overload.Occupancy` snapshot for the socket queue
+ targeted by `sender`.
 
 <div class="api-entry-anchor" id="api-function-reply_error" aria-hidden="true"></div>
 
@@ -709,3 +765,19 @@ Return a `ReplyOk` effect when the client requested a reply.
 
  `Message` inputs carry `Option(ReplyReference)`, while `ReplyOk` requires
  a `ReplyReference`. This helper returns no effects for `None`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/socket
+ import gleam/json
+ import gleam/list
+ import gleam/option.{type Option}
+
+ fn handle_ping(topic: String, reply: Option(socket.ReplyReference)) {
+   list.flatten([
+     [socket.Push(topic, "pong", json.object([]))],
+     socket.reply_ok(reply, json.object([#("status", json.string("ok"))])),
+   ])
+ }
+ ```

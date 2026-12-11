@@ -1,4 +1,5 @@
-//// Server-agnostic WebSocket transport infrastructure.
+//// Shared HTTP upgrade, WebSocket connection lifecycle, outbound budget, and
+//// inbound frame pipeline for beryl transport adapters.
 ////
 //// This module provides everything a WebSocket transport package needs that
 //// does not depend on a particular web server: transport configuration and
@@ -13,6 +14,16 @@
 //// IP extraction. All functions here are generic over the `gleam/http`
 //// request body type, so one config value works with any transport whose
 //// server exposes `gleam/http` requests.
+////
+//// A transport integrates in five steps:
+//// 1. Configure path, origin policy, `on_connect`, client IP extraction, and
+////    outbound limits with `default_config` and `with_*`.
+//// 2. Admit HTTP upgrades with `upgrade` (or `handler`).
+//// 3. Initialize each upgraded connection process with `connect_seed` and
+////    `init_connection`, selecting on the returned `Selector(SendRequest)`.
+//// 4. Forward inbound frames to `handle_text_frame` and `handle_binary_frame`,
+////    and report each outbound write result to `finish_outbound_write`.
+//// 5. Call `close_connection` when the WebSocket process closes.
 
 import beryl.{type Sockets}
 import beryl/internal
@@ -79,15 +90,17 @@ pub opaque type TransportConfig(body) {
   )
 }
 
-/// Errors returned from a transport `on_connect` callback.
+/// Error returned by an `on_connect` callback to refuse a WebSocket upgrade
+/// with HTTP `403`.
 pub type ConnectError {
-  /// Reject the WebSocket upgrade with `403 Forbidden`.
+  /// The upgrade request was rejected by application authentication or
+  /// authorization logic.
   ConnectRejected
 }
 
 /// Why a trustworthy client address could not be obtained.
 pub type ClientIpError {
-  /// No trustworthy address is available.
+  /// No client IP address was available for the connection.
   ClientIpUnavailable
   /// The configured extractor could not validate or resolve an address.
   ClientIpExtractionFailed
@@ -105,7 +118,8 @@ pub type OutboundConfigError {
   MaxOutboundBytesTooLarge
 }
 
-/// An unexpected error while forcibly closing a connection.
+/// Error returned by a transport's `force_close` callback when closing the
+/// underlying socket fails.
 pub type ForceCloseError {
   /// The transport could not force the underlying socket closed.
   ForceCloseFailed(
@@ -114,7 +128,8 @@ pub type ForceCloseError {
   )
 }
 
-/// An error from writing an outbound WebSocket frame.
+/// Error passed to `finish_outbound_write` when sending an outbound WebSocket
+/// frame fails.
 pub type WriteError {
   /// A safe description of the transport's write error.
   ///
@@ -137,6 +152,16 @@ pub type WriteError {
 /// Add `with_on_connect` to authenticate connections and/or seed connect
 /// metadata. Use `with_allowed_origins` to set an explicit allow-list. Use
 /// `with_allow_all_origins` to opt out of origin checking entirely.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/server
+///
+/// let _config =
+///   server.default_config("/socket/websocket")
+///   |> server.with_allowed_origins(["https://app.example.com"])
+/// ```
 pub fn default_config(path: String) -> TransportConfig(body) {
   TransportConfig(
     path: normalize_path(path),
@@ -168,6 +193,32 @@ fn normalize_path(path: String) -> String {
 ///
 /// `ConnectSeed.metadata` preserves callback order and duplicate keys.
 /// Transports never log metadata values.
+///
+/// ## Examples
+///
+/// Browsers cannot set custom headers on a WebSocket upgrade, so browser
+/// clients usually send a short-lived token in the query string. Verify it
+/// here and put only the derived identity in the metadata.
+///
+/// ```gleam
+/// import beryl/transport/server
+/// import gleam/http/request
+/// import gleam/list
+/// import gleam/result
+///
+/// let _authed_config =
+///   server.default_config("/socket/websocket")
+///   |> server.with_on_connect(fn(req) {
+///     let user_id =
+///       request.get_query(req)
+///       |> result.try(list.key_find(_, "token"))
+///       |> result.try(verify_token)
+///     case user_id {
+///       Ok(user_id) -> Ok([#("user_id", user_id)])
+///       Error(Nil) -> Error(server.ConnectRejected)
+///     }
+///   })
+/// ```
 pub fn with_on_connect(
   config: TransportConfig(body),
   callback: fn(Request(body)) -> Result(List(#(String, String)), ConnectError),
@@ -193,6 +244,38 @@ pub fn with_on_connect(
 /// outcome. It never falls back to the peer or an unidentified-client bucket.
 /// Without either control, address failure does not block admission; total
 /// connection ceilings still apply. Frame and message rate keys do not change.
+///
+/// ## Examples
+///
+/// This example trusts `X-Forwarded-For` only when the TCP peer is the
+/// operator's own proxy at `10.0.0.5`. It takes the last entry, which that
+/// proxy appended. Every other peer keeps its TCP address.
+///
+/// ```gleam
+/// import beryl/transport/server
+/// import gleam/http/request
+/// import gleam/list
+/// import gleam/string
+///
+/// let _proxied_config =
+///   server.default_config("/socket/websocket")
+///   |> server.with_client_ip_extractor(fn(req, peer) {
+///     case peer {
+///       Ok("10.0.0.5") ->
+///         case request.get_header(req, "x-forwarded-for") {
+///           Ok(forwarded) ->
+///             case list.last(string.split(forwarded, ",")) {
+///               // Parse and canonicalize the address before returning it.
+///               Ok(client) -> Ok(string.trim(client))
+///               Error(Nil) -> Error(server.ClientIpExtractionFailed)
+///             }
+///           Error(Nil) -> Error(server.ClientIpExtractionFailed)
+///         }
+///       Ok(ip) -> Ok(ip)
+///       Error(Nil) -> Error(server.ClientIpUnavailable)
+///     }
+///   })
+/// ```
 pub fn with_client_ip_extractor(
   config: TransportConfig(body),
   extract: fn(Request(body), Result(String, Nil)) ->
@@ -249,6 +332,16 @@ pub fn with_allow_all_origins(
 /// work reservations and lasts until a successful write, a write error, or
 /// connection close. It is not a total-memory cap: process heaps, WebSocket
 /// framing, and transport or kernel buffers are outside this budget.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/server
+///
+/// let assert Ok(_limited_config) =
+///   server.default_config("/socket/websocket")
+///   |> server.with_outbound_limits(max_frames: 512, max_bytes: 2_097_152)
+/// ```
 pub fn with_outbound_limits(
   config: TransportConfig(body),
   max_frames max_frames: Int,
@@ -606,23 +699,29 @@ fn retained_bytes(data: BitArray) -> Int
 /// not necessarily the frame's logical length. Pass it unchanged to
 /// `finish_outbound_write`.
 pub type SendRequest {
-  /// Write the supplied string as a WebSocket text frame.
+  /// Write a UTF-8 text WebSocket frame and pass `bytes` unchanged to
+  /// `finish_outbound_write` after writing.
   SendText(
+    /// Encoded UTF-8 text frame.
     String,
     /// The reserved retained-binary charge; pass unchanged to write completion.
     bytes: Int,
   )
-  /// Write the supplied bytes as a WebSocket binary frame.
+  /// Write a binary WebSocket frame and pass `bytes` unchanged to
+  /// `finish_outbound_write` after writing.
   SendBinary(
+    /// Encoded binary frame payload.
     BitArray,
     /// The reserved retained-binary charge; pass unchanged to write completion.
     bytes: Int,
   )
-  /// Runtime-initiated close (e.g. heartbeat eviction).
+  /// Close the WebSocket connection immediately.
   Close
 }
 
-/// State maintained per WebSocket connection.
+/// Opaque per-connection transport state held by the WebSocket process
+/// between `init_connection`, frame handlers, outbound writes, and
+/// `close_connection`.
 pub opaque type ConnectionState {
   ConnectionState(
     socket_id: String,
@@ -842,9 +941,10 @@ fn force_close_logged(
   }
 }
 
-/// Clean up a closed connection.
+/// Releases all transport resources for `state` when the WebSocket closes.
 ///
-/// Release the held connection slot and report the disconnect to the runtime.
+/// Cancels remaining outbound budget reservations, releases the connection
+/// permit, and notifies the runtime of the disconnect.
 pub fn close_connection(state: ConnectionState) -> Nil {
   outbound_budget.cancel(state.outbound_budget)
   transport.release_connection_slot(state.connection_permit)
@@ -885,7 +985,7 @@ pub fn finish_outbound_write(
 
 /// What a transport must do after it handles an inbound frame.
 pub type FrameDisposition {
-  /// Keep the connection open with the updated state.
+  /// Keep the WebSocket connection open with the updated `ConnectionState`.
   Continue(ConnectionState)
   /// Close the connection after a frame limit or transport write failure.
   Stop
@@ -951,9 +1051,13 @@ pub fn handle_text_frame(
   )
 }
 
-/// Check the size and rate of an inbound binary frame, then decode it in the
-/// connection process. A codec without a binary decoder keeps the raw
-/// `transport.route_binary` fan-out through the runtime.
+/// Validates, rate-limits, and routes an inbound binary WebSocket frame.
+///
+/// When the active codec defines a binary decoder, decodes `data` and routes
+/// it through `transport.route_decoded_binary` (logging and dropping decode
+/// failures). When no binary decoder is configured, routes raw `data` through
+/// `transport.route_binary`. Returns `Stop` on oversized frames or runtime
+/// admission rejection.
 pub fn handle_binary_frame(
   state: ConnectionState,
   data: BitArray,

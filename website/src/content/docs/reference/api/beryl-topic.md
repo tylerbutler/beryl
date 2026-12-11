@@ -1,6 +1,6 @@
 ---
 title: "beryl/topic"
-description: "Pattern matching for topic routing."
+description: "Topic pattern parsing, wildcard extraction, segment utilities, and topic/event validation for beryl channels."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,8 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Pattern matching for topic routing.
+Topic pattern parsing, wildcard extraction, segment utilities, and
+ topic/event validation for beryl channels.
 
  Topics are string identifiers that clients join (e.g., "room:lobby").
  Patterns route topics to channel handlers or to branches of the app's
@@ -63,7 +64,7 @@ pub type ExtractError {
 }
 ```
 
-Errors from extracting wildcard values from a topic pattern.
+Errors returned when extracting wildcards or a namespace from a topic.
 
 #### Constructors
 
@@ -73,7 +74,7 @@ Errors from extracting wildcard values from a topic pattern.
 NoWildcard
 ```
 
-The pattern has no wildcard to extract.
+The pattern contains no wildcard segment or suffix to extract.
 
 ##### `TopicMismatch`
 
@@ -81,7 +82,7 @@ The pattern has no wildcard to extract.
 TopicMismatch
 ```
 
-The topic does not match the pattern.
+The topic did not match the pattern.
 
 ##### `ExpectedOneWildcard`
 
@@ -89,7 +90,8 @@ The topic does not match the pattern.
 ExpectedOneWildcard(Int)
 ```
 
-`extract_id` expected exactly one wildcard value but found this many.
+`extract_id` matched a `SegmentWildcard` with more than one wildcard.
+ Contains the number of captured wildcard values.
 
 ##### `EmptyNamespace`
 
@@ -97,7 +99,7 @@ ExpectedOneWildcard(Int)
 EmptyNamespace
 ```
 
-`namespace` was called with an empty topic.
+The topic string was empty when extracting a namespace.
 
 <div class="api-entry-anchor" id="api-type-topicerror" aria-hidden="true"></div>
 
@@ -146,7 +148,7 @@ pub type TopicPattern {
 }
 ```
 
-A topic pattern for routing.
+Parsed representation of a topic pattern.
 
 #### Constructors
 
@@ -156,7 +158,7 @@ A topic pattern for routing.
 Exact(String)
 ```
 
-Exact match. `"room:lobby"` matches only `"room:lobby"`.
+Matches only the exact topic string.
 
 ##### `Wildcard`
 
@@ -164,8 +166,8 @@ Exact match. `"room:lobby"` matches only `"room:lobby"`.
 Wildcard(prefix: String)
 ```
 
-Wildcard suffix. `"room:*"` matches `"room:lobby"`, `"room:123"`,
- and other values with the same prefix.
+Matches any topic starting with `prefix` (for example `"room:*"` parses
+ to `Wildcard("room:")`, and `"*"` parses to `Wildcard("")`).
 
 ##### `SegmentWildcard`
 
@@ -173,8 +175,9 @@ Wildcard suffix. `"room:*"` matches `"room:lobby"`, `"room:123"`,
 SegmentWildcard(segments: List(String))
 ```
 
-Segment wildcard. `"document:*:ops"` matches topics with the same
- number of `":"` segments. `"*"` occupies one complete segment.
+Matches topics with the same number of `:`-delimited segments, where `"*"`
+ segments match any single segment (for example `"org:*:room"` or
+ `"org:*:*"`).
 
 ## Functions
 
@@ -189,18 +192,25 @@ pub fn extract_id(
 ) -> Result(String, ExtractError)
 ```
 
-Extract the wildcard part of a topic.
+Extracts the single wildcard value matched by `pattern` in `topic`.
 
- Returns `NoWildcard` if the pattern has no wildcard, including a manually
- constructed `SegmentWildcard` with no `"*"` segments.
+ For `Wildcard(prefix)`, returns the substring after `prefix`. For
+ `SegmentWildcard`, returns the captured segment when the pattern contains
+ exactly one `"*"` segment, `Error(NoWildcard)` when it contains none, or
+ `Error(ExpectedOneWildcard(count))` when it captures multiple values.
+ Returns `Error(NoWildcard)` for `Exact` patterns and `Error(TopicMismatch)`
+ when `topic` does not match.
 
  #### Examples
 
  ```gleam
- extract_id(Wildcard("room:"), "room:lobby") // -> Ok("lobby")
- extract_id(Wildcard("doc:"), "doc:abc:123") // -> Ok("abc:123")
- extract_id(SegmentWildcard(["doc", "*", "ops"]), "doc:abc:ops") // -> Ok("abc")
- extract_id(Exact("room:lobby"), "room:lobby") // -> Error(NoWildcard)
+ import beryl/topic
+
+ topic.extract_id(topic.parse_pattern("room:*"), "room:42")
+ // -> Ok("42")
+
+ topic.extract_id(topic.parse_pattern("org:*:room:*"), "org:acme:room:42")
+ // -> Error(topic.ExpectedOneWildcard(2))
  ```
 
 <div class="api-entry-anchor" id="api-function-extract_wildcards" aria-hidden="true"></div>
@@ -214,17 +224,23 @@ pub fn extract_wildcards(
 ) -> Result(List(String), ExtractError)
 ```
 
-Extract values captured by wildcard segments.
+Extracts all wildcard values matched by `pattern` in `topic`, in order.
 
- For a prefix wildcard, this function returns the suffix as one
- value. For segment wildcards, it returns each topic segment matched by
- `"*"`.
+ Returns `Ok([])` for a matching `Exact` pattern, `Ok([suffix])` for a
+ matching `Wildcard`, or the list of values corresponding to each `"*"`
+ segment for a matching `SegmentWildcard`. Returns `Error(TopicMismatch)`
+ when `topic` does not match.
 
  #### Examples
 
  ```gleam
- extract_wildcards(parse_pattern("document:*:*"), "document:tenant-a:doc-42")
- // -> Ok(["tenant-a", "doc-42"])
+ import beryl/topic
+
+ topic.extract_wildcards(
+   topic.parse_pattern("org:*:room:*"),
+   "org:acme:room:42",
+ )
+ // -> Ok(["acme", "42"])
  ```
 
 <div class="api-entry-anchor" id="api-function-from_segments" aria-hidden="true"></div>
@@ -235,7 +251,7 @@ Extract values captured by wildcard segments.
 pub fn from_segments(List(String)) -> String
 ```
 
-Build a topic from segments.
+Joins `parts` with `":"` to construct a topic string.
 
  #### Examples
 
@@ -255,17 +271,24 @@ pub fn matches(
 ) -> Bool
 ```
 
-Return whether a topic matches a pattern.
+Returns `True` if `topic` matches `pattern`.
+
+ `Wildcard` matches any suffix after its prefix, including additional `:`
+ segments. `SegmentWildcard` requires an exact segment count match.
 
  #### Examples
 
  ```gleam
- matches(Wildcard("room:"), "room:lobby") // -> True
- matches(Wildcard("room:"), "user:123") // -> False
- matches(Exact("room:lobby"), "room:lobby") // -> True
- matches(Exact("room:lobby"), "room:other") // -> False
- matches(parse_pattern("document:*:ops"), "document:tenant-a:ops") // -> True
- matches(parse_pattern("document:*:ops"), "document:tenant-a:view") // -> False
+ import beryl/topic
+
+ topic.matches(topic.parse_pattern("room:*"), "room:lobby")
+ // -> True
+
+ topic.matches(topic.parse_pattern("org:*:room"), "org:acme:room")
+ // -> True
+
+ topic.matches(topic.parse_pattern("org:*:room"), "org:acme:room:42")
+ // -> False
  ```
 
 <div class="api-entry-anchor" id="api-function-namespace" aria-hidden="true"></div>
@@ -276,13 +299,19 @@ Return whether a topic matches a pattern.
 pub fn namespace(String) -> Result(String, ExtractError)
 ```
 
-Return the first segment (namespace) of a topic.
+Returns the first `":"`-delimited segment of `topic`, or
+ `Error(EmptyNamespace)` when `topic` is empty.
 
  #### Examples
 
  ```gleam
- namespace("room:lobby") // -> Ok("room")
- namespace("") // -> Error(EmptyNamespace)
+ import beryl/topic
+
+ topic.namespace("room:lobby")
+ // -> Ok("room")
+
+ topic.namespace("")
+ // -> Error(topic.EmptyNamespace)
  ```
 
 <div class="api-entry-anchor" id="api-function-parse_pattern" aria-hidden="true"></div>
@@ -293,21 +322,29 @@ Return the first segment (namespace) of a topic.
 pub fn parse_pattern(String) -> TopicPattern
 ```
 
-Parse a pattern string into `TopicPattern`.
+Parses a topic pattern string into a `TopicPattern`.
 
- A single trailing `"*"` captures the remaining suffix. Otherwise, each
- `"*"` must occupy a complete colon-delimited segment. Unsupported mixed
- or partial wildcard patterns are exact literals, not parsing errors.
+ Rules:
+ - Patterns containing `"*"` as one or more whole `:`-delimited segments
+   (and no partial-segment `"*"` characters) become `SegmentWildcard` when
+   they either do not end with `"*"` or contain multiple `"*"` segments.
+ - Other patterns ending with a single trailing `"*"` become `Wildcard` with
+   the trailing `"*"` stripped.
+ - All remaining strings become `Exact`.
 
  #### Examples
 
  ```gleam
- parse_pattern("room:*") // -> Wildcard("room:")
- parse_pattern("room:lobby") // -> Exact("room:lobby")
- parse_pattern("document:*:ops") // -> SegmentWildcard(["document", "*", "ops"])
- parse_pattern("document:*:*") // -> SegmentWildcard(["document", "*", "*"])
- parse_pattern("document:tenant-a:*") // -> Wildcard("document:tenant-a:")
- parse_pattern("room:*:sub*") // -> Exact("room:*:sub*")
+ import beryl/topic
+
+ topic.parse_pattern("room:lobby")
+ // -> topic.Exact("room:lobby")
+
+ topic.parse_pattern("room:*")
+ // -> topic.Wildcard("room:")
+
+ topic.parse_pattern("org:*:room")
+ // -> topic.SegmentWildcard(["org", "*", "room"])
  ```
 
 <div class="api-entry-anchor" id="api-function-segments" aria-hidden="true"></div>
@@ -318,7 +355,7 @@ Parse a pattern string into `TopicPattern`.
 pub fn segments(String) -> List(String)
 ```
 
-Split a topic into segments at each `":"`.
+Splits `topic` on `":"` into its segment list.
 
  #### Examples
 
@@ -341,6 +378,18 @@ Validate a topic string.
  - not be empty;
  - not contain control characters (codepoints 0–31 or 127); and
  - not start or end with `":"`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/topic
+
+ topic.validate("room:lobby")
+ // -> Ok("room:lobby")
+
+ topic.validate("")
+ // -> Error(topic.EmptyTopic)
+ ```
 
 <div class="api-entry-anchor" id="api-function-validate_event" aria-hidden="true"></div>
 

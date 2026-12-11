@@ -1,11 +1,20 @@
-//// Transport SPI: the contract between beryl core and WebSocket transport
-//// implementations such as the `beryl_mist` and `beryl_ewe` packages.
+//// Public transport SPI connecting WebSocket server adapters to a beryl
+//// runtime.
 ////
 //// `beryl/transport/server` owns the shared admission, connection, rate,
 //// decode, and telemetry pipeline. This low-level SPI keeps only the hooks a
 //// transport implementation needs: connection-capacity permits, exact-owner
 //// atomic admission, disconnect, text/binary routing, the configured codec,
 //// and transport telemetry.
+////
+//// Most transports should use `beryl/transport/server`, which implements the
+//// full upgrade, permit-binding, runtime-monitoring, outbound-budget, and
+//// inbound-frame pipeline on top of these primitives.
+////
+//// Lower-level adapters using `admit_socket` directly must call `runtime_pid`
+//// first, monitor the returned PID, refuse the connection on `Error(Nil)`,
+//// pass that exact PID as `owner` to `admit_socket`, and close the socket
+//// when the monitor fires `Down`.
 
 import beryl
 import beryl/connection_limit
@@ -19,7 +28,7 @@ import gleam/erlang/process
 import gleam/option.{type Option}
 import gleam/result
 
-/// A runtime handle for transport implementations.
+/// Alias for `beryl.Sockets` re-exported for transport adapters.
 pub type Sockets =
   beryl.Sockets
 
@@ -47,6 +56,21 @@ pub opaque type ConnectionPermit {
 /// reserved cancellation work; configure it with
 /// `beryl.with_connection_queue_limits`. The call waits at most 100 ms after
 /// publication. Full or oversized requests fail without entering the mailbox.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport
+///
+/// let _slot = case transport.acquire_connection_slot(sockets, "192.0.2.10") {
+///   Ok(permit) -> {
+///     let _bound = transport.bind_connection_slot(permit)
+///     transport.release_connection_slot(permit)
+///     Ok(Nil)
+///   }
+///   Error(Nil) -> Error(Nil)
+/// }
+/// ```
 pub fn acquire_connection_slot(
   sockets: Sockets,
   ip: String,
@@ -74,12 +98,15 @@ pub fn bind_connection_slot(permit: ConnectionPermit) -> Result(Nil, Nil) {
   connection_limit.bind_optional(permit.inner)
 }
 
-/// Release a connection slot acquired by a transport.
+/// Releases `permit` explicitly on disconnect or failed handshake.
+///
+/// Safe to call more than once or on a no-op permit.
 pub fn release_connection_slot(permit: ConnectionPermit) -> Nil {
   connection_limit.release_optional(permit.inner)
 }
 
-/// Return the configured inbound frame size cap for transports.
+/// Returns the maximum inbound WebSocket frame size in bytes configured on
+/// `sockets` (`0` means no size limit).
 pub fn max_inbound_frame_bytes(sockets: Sockets) -> Int {
   beryl.configured_max_inbound_frame_bytes(sockets)
 }
@@ -99,27 +126,29 @@ pub type TelemetryTransport {
   Custom
 }
 
-/// Closed terminal outcomes for a matched WebSocket upgrade.
+/// Result reported by `telemetry_upgrade_stop` for a matched WebSocket
+/// upgrade request.
 pub type UpgradeOutcome {
   /// The transport's handshake response completed without an HTTP error status.
   UpgradeSucceeded
-  /// The request failed the configured origin policy.
+  /// The request `Origin` header was rejected by `OriginPolicy`.
   OriginRejected
-  /// The request specified an unsupported wire protocol version.
+  /// The `vsn` query parameter specified an unsupported protocol version.
   VersionRejected
   /// The configured `on_connect` callback rejected the connection.
   AuthenticationRejected
-  /// Connection-slot admission failed, including connection-rate limits.
+  /// Global or per-IP connection limits rejected the upgrade.
   CapacityRejected
-  /// An IP-dependent control was enabled without a trustworthy address.
+  /// A required client IP could not be determined from the peer address.
   ClientIpUnavailable
-  /// The configured client-IP extractor failed.
+  /// A custom `client_ip_extractor` failed or returned an empty/`"unknown"` IP.
   ClientIpExtractionFailed
-  /// The server returned an HTTP error response from the handshake.
+  /// The WebSocket server returned an HTTP error status (`>= 400`) during the
+  /// handshake.
   HandshakeFailed
 }
 
-/// WebSocket data frame kinds.
+/// Kind of inbound WebSocket frame reported to `telemetry_frame_stop`.
 pub type FrameKind {
   /// A WebSocket text data frame.
   TextFrame
@@ -127,13 +156,13 @@ pub type FrameKind {
   BinaryFrame
 }
 
-/// Closed terminal outcomes for inbound frame processing.
+/// Disposition reported by `telemetry_frame_stop` for an inbound frame.
 pub type FrameOutcome {
   /// The runtime admitted the frame's decoded message or raw binary data.
   FrameRouted
   /// The frame exceeded the configured inbound byte limit.
   FrameOversized
-  /// The per-connection frame-rate limiter dropped the frame.
+  /// Frame was dropped by the per-connection frame rate limiter.
   FrameRateLimited
   /// The active codec could not decode the frame.
   FrameDecodeFailed
@@ -167,15 +196,15 @@ pub fn telemetry(sockets: Sockets, transport: TelemetryTransport) -> Telemetry {
   )
 }
 
-/// Start a timed transport operation.
-///
-/// Returns zero when telemetry is disabled.
+/// Captures a monotonic start timestamp when telemetry is enabled on `context`,
+/// or returns `0` when telemetry is disabled.
 pub fn telemetry_start(context: Telemetry) -> Int {
   use <- bool.guard(when: !context.enabled, return: 0)
   telemetry.start_time()
 }
 
-/// Emit exactly one terminal matched-upgrade event.
+/// Emits a transport upgrade stop telemetry event when telemetry is enabled on
+/// `context`.
 pub fn telemetry_upgrade_stop(
   context: Telemetry,
   started_at: Int,
@@ -201,7 +230,8 @@ pub fn telemetry_upgrade_stop(
   )
 }
 
-/// Emit exactly one terminal inbound-frame event.
+/// Emits a transport inbound frame stop telemetry event when telemetry is
+/// enabled on `context`.
 pub fn telemetry_frame_stop(
   context: Telemetry,
   started_at: Int,
@@ -311,6 +341,37 @@ pub fn runtime_pid(sockets: Sockets) -> Result(process.Pid, Nil) {
 /// succeeds only if that runtime instance processes the registration. A
 /// restart cannot redirect it to the next runtime. On `Error`, this function
 /// closes the connection so its bound permit can be released.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+/// import beryl/transport
+/// import gleam/erlang/process
+/// import gleam/option.{None}
+///
+/// let _admitted = case transport.runtime_pid(sockets) {
+///   Ok(owner) -> {
+///     let _monitor = process.monitor(owner)
+///     transport.admit_socket(
+///       sockets: sockets,
+///       owner: owner,
+///       socket_id: "sock-1",
+///       send: fn(_text) { Ok(Nil) },
+///       send_binary: fn(_bytes) { Ok(Nil) },
+///       codec: None,
+///       seed: socket.ConnectSeed(
+///         path: "/socket/websocket",
+///         query: [],
+///         headers: [],
+///         metadata: [],
+///       ),
+///       close: fn() { Nil },
+///     )
+///   }
+///   Error(Nil) -> Error(Nil)
+/// }
+/// ```
 pub fn admit_socket(
   sockets sockets: Sockets,
   owner owner: process.Pid,

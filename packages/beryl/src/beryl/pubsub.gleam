@@ -1,4 +1,11 @@
-//// Distributed PubSub with Erlang `pg`
+//// Distributed topic-based PubSub backed by Erlang OTP `pg` process groups.
+////
+//// Start a PubSub scope with `start(default_config())` or
+//// `start(config_with_scope("my_scope"))`, create a process-bound
+//// `Subscriber` with `subscriber`, subscribe with `join`/`leave`, receive
+//// messages through a `process.Selector` with `selecting`, and publish with
+//// `broadcast`, `broadcast_from`, `broadcast_from_socket`, or
+//// `local_broadcast`.
 ////
 //// This module provides topic-based PubSub backed by Erlang's built-in `pg`
 //// module. Subscribers are tracked by process group, so messages are
@@ -57,23 +64,22 @@
 //// recorded its intent; failure does not roll it back. Retrying is idempotent.
 //// See `start` for startup conflicts and loss of the membership registry.
 ////
-//// ## Quick start
+//// ## Example
 ////
 //// ```gleam
-//// let assert Ok(pubsub_handle) = pubsub.start(pubsub.default_config())
+//// import beryl/pubsub
+//// import gleam/erlang/process
 ////
-//// // Sending: broadcast to all subscribers of a topic
-//// pubsub.broadcast(pubsub_handle, "room:lobby", "new_msg", "hello")
+//// let assert Ok(bus) = pubsub.start(pubsub.default_config())
+//// let sub = pubsub.subscriber(bus)
+//// let assert Ok(Nil) = pubsub.join(sub, "room:lobby")
 ////
-//// // Receiving: create a `subscriber`, join topics, and fold its
-//// // `selecting` into an actor's own `Selector`. `RemoteBroadcast` here is
-//// // the actor's own message constructor that wraps a `pubsub.Message`.
-//// let subscriber = pubsub.subscriber(pubsub_handle)
-//// pubsub.join(subscriber, "room:lobby")
 //// let selector =
 ////   process.new_selector()
-////   |> process.select(subject)
-////   |> pubsub.selecting(subscriber, RemoteBroadcast)
+////   |> pubsub.selecting(sub, fn(message) { message })
+////
+//// let assert Ok(Nil) = pubsub.broadcast(bus, "room:lobby", "hello", "world")
+//// let _received = process.selector_receive(selector, 1000)
 //// ```
 
 import beryl/error
@@ -92,13 +98,13 @@ import gleam/result
 pub type PubsubError {
   /// The node-owned scope could not start or attach; retains the native failure.
   StartupFailed(error.OperationFailure)
-  /// A call to the scope's membership registry failed.
+  /// A synchronous call to the local membership registry actor failed.
   MembershipCallFailed(error.CallError)
-  /// The scope has not finished restoring live local memberships.
+  /// The `pg` scope restarted and is currently replaying memberships.
   ScopeRecovering
   /// An operation on the scope's `pg` process failed; retains the native failure.
   PgUnavailable(error.OperationFailure)
-  /// The requested subscriber owner belongs to another BEAM node.
+  /// The subscriber's owner PID does not live on the local BEAM node.
   OwnerNotLocal
 }
 
@@ -156,7 +162,7 @@ pub type Message(payload) {
 pub type PubsubFrom {
   /// The broadcast came from the system and has no sender PID.
   System
-  /// The broadcast came from a specific process.
+  /// Broadcast originated from `Pid`, which was excluded from delivery.
   FromPid(Pid)
   /// The broadcast came from a process and must exclude a socket ID.
   FromSocket(Pid, String)
@@ -168,6 +174,7 @@ pub type PubsubFrom {
 /// scope representation can evolve without exposing record fields.
 pub opaque type PubsubConfig {
   PubsubConfig(
+    // Erlang `pg` scope atom used for group isolation and message tagging.
     /// The pg scope name. Different scopes are isolated and may use different
     /// payload types.
     scope: atom.Atom,
@@ -220,7 +227,7 @@ fn unsafe_coerce_to_message(value: Dynamic) -> Message(payload) {
 
 // ── Public API ──────────────────────────────────────────────────────────────
 
-/// Create a default PubSub configuration with scope `beryl_pubsub`.
+/// Returns a `PubsubConfig` using the default `"beryl_pubsub"` `pg` scope.
 pub fn default_config() -> PubsubConfig {
   PubsubConfig(scope: atom.create("beryl_pubsub"))
 }
@@ -277,6 +284,14 @@ pub fn config_with_scope(name: String) -> PubsubConfig {
 /// instance, so every use of that scope must choose the same payload type.
 /// These calls do not create isolated instances or check payload compatibility.
 /// Use distinct, fixed scopes for incompatible types, as in the module example.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/pubsub
+///
+/// let assert Ok(_bus) = pubsub.start(pubsub.config_with_scope("app_pubsub"))
+/// ```
 pub fn start(config: PubsubConfig) -> Result(Pubsub(payload), PubsubError) {
   use registry <- result.try(
     ffi_start_pg_scope(config.scope) |> result.map_error(StartupFailed),
@@ -301,7 +316,8 @@ pub opaque type Subscriber(payload) {
   Subscriber(scope: atom.Atom, registry: pubsub_membership.Registry, owner: Pid)
 }
 
-/// A router's coalesced membership state.
+/// Asynchronous membership handle used internally by runtime processes that
+/// apply desired topic subscriptions without blocking on registry calls.
 @internal
 pub opaque type AsyncSubscriber(payload) {
   AsyncSubscriber(
@@ -310,13 +326,14 @@ pub opaque type AsyncSubscriber(payload) {
   )
 }
 
-/// Create a router-owned subscriber with coalesced membership publication.
+/// Creates an `AsyncSubscriber` bound to the calling process with a fresh
+/// membership intent generation.
 @internal
 pub fn async_subscriber(instance: Pubsub(payload)) -> AsyncSubscriber(payload) {
   AsyncSubscriber(subscriber(instance), pubsub_membership.new_intent())
 }
 
-/// Select messages for a router's asynchronous subscriber.
+/// Adds `subscriber`'s PubSub message pattern to `selector`.
 @internal
 pub fn selecting_async(
   selector: Selector(message),
@@ -422,13 +439,20 @@ pub fn leave_async(
 /// one process. All subscribers for the same scope must use the same payload
 /// type.
 ///
+/// ## Examples
+///
 /// ```gleam
-/// let subscriber = pubsub.subscriber(pubsub_handle)
-/// pubsub.join(subscriber, "room:lobby")
+/// import beryl/pubsub
+/// import gleam/erlang/process
+///
+/// let assert Ok(bus) = pubsub.start(pubsub.default_config())
+/// let sub = pubsub.subscriber(bus)
+/// let assert Ok(Nil) = pubsub.join(sub, "room:lobby")
+///
 /// let selector =
 ///   process.new_selector()
-///   |> process.select(subject)
-///   |> pubsub.selecting(subscriber, RemoteBroadcast)
+///   |> pubsub.selecting(sub, fn(message) { message.event })
+/// let _next_event = process.selector_receive(selector, 1000)
 /// ```
 pub fn selecting(
   selector: Selector(message),
@@ -461,7 +485,18 @@ pub fn broadcast(
   Ok(Nil)
 }
 
-/// Broadcast a message to all subscribers except a specific PID.
+/// Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
+/// the cluster except `from`, tagging `from` as `FromPid(from)`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/pubsub
+/// import gleam/erlang/process
+///
+/// let assert Ok(Nil) =
+///   pubsub.broadcast_from(bus, process.self(), "room:lobby", "typing", "alice")
+/// ```
 pub fn broadcast_from(
   pubsub_instance: Pubsub(payload),
   from: Pid,
@@ -496,9 +531,9 @@ pub fn send_to(
   )
 }
 
-/// Broadcast a message to all subscribers except a process.
-///
-/// Preserve a socket ID that receiving runtimes must exclude locally.
+/// Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
+/// the cluster except `from`, tagging `from` as
+/// `FromSocket(from, except_socket_id)`.
 pub fn broadcast_from_socket(
   pubsub_instance: Pubsub(payload),
   from: Pid,
@@ -521,7 +556,8 @@ pub fn broadcast_from_socket(
   Ok(Nil)
 }
 
-/// Broadcast a message only to subscribers on the current node.
+/// Broadcasts `event` with `payload` to subscribers of `topic` on the local
+/// BEAM node only, tagging `from` as `System`.
 pub fn local_broadcast(
   pubsub_instance: Pubsub(payload),
   topic: String,
@@ -537,7 +573,8 @@ pub fn local_broadcast(
   Ok(Nil)
 }
 
-/// Broadcast to other local subscribers using the unchanged scoped wire tuple.
+/// Broadcasts `event` with `payload` to subscribers of `topic` on the local
+/// BEAM node except `from`, tagging `from` as `FromPid(from)`.
 @internal
 pub fn local_broadcast_from(
   pubsub_instance: Pubsub(payload),
@@ -568,7 +605,7 @@ pub fn subscribers(
   members(pubsub_instance, topic, False)
 }
 
-/// Return the number of topic subscribers on all nodes.
+/// Returns the count of cluster-wide `pg` subscribers for `topic`.
 pub fn subscriber_count(
   pubsub_instance: Pubsub(payload),
   topic: String,
