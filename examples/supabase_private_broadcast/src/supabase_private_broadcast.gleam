@@ -19,18 +19,9 @@ import gleam/result
 import gleam/string
 import supabase_private_broadcast/broadcast
 
-type Tenant {
-  Amber
-  Indigo
-}
-
-/// Running fixture with an ephemeral loopback listener and fixed tenant scopes.
+/// Running fixture with an ephemeral loopback listener and app-owned PubSub.
 pub type Fixture {
-  Fixture(
-    port: Int,
-    amber: pubsub.Pubsub(json.Json),
-    indigo: pubsub.Pubsub(json.Json),
-  )
+  Fixture(port: Int, bus: pubsub.Pubsub(json.Json))
 }
 
 /// Errors from starting the fixture.
@@ -55,29 +46,24 @@ pub fn main() -> Nil {
   process.sleep_forever()
 }
 
-/// Start a linked supervisor for both tenant runtimes and the Ewe listener.
+/// Start a linked supervisor for the shared runtime and the Ewe listener.
 pub fn start() -> Result(Fixture, StartError) {
-  use amber <- result.try(
-    pubsub.config_with_scope("supabase_private_broadcast_amber")
+  use bus <- result.try(
+    pubsub.config_with_scope("supabase_private_broadcast_app")
     |> pubsub.start
     |> result.map_error(PubsubStartFailed),
   )
-  use indigo <- result.try(
-    pubsub.config_with_scope("supabase_private_broadcast_indigo")
-    |> pubsub.start
-    |> result.map_error(PubsubStartFailed),
-  )
-  let tenant_system = fn(scope) {
+  use #(sockets, app) <- result.try(
     beryl.config(wire.phoenix_codec())
-    |> beryl.with_pubsub(scope)
-    |> channel.supervised(handlers: [broadcast.handler()])
-    |> result.map_error(ChannelConfigurationFailed)
-  }
-  use #(amber_sockets, amber_spec) <- result.try(tenant_system(amber))
-  use #(indigo_sockets, indigo_spec) <- result.try(tenant_system(indigo))
+    |> beryl.with_max_connections(16)
+    |> beryl.with_max_inbound_frame_bytes(16_384)
+    |> beryl.with_frame_rate(per_second: 10, burst: 16)
+    |> channel.supervised(handlers: [broadcast.handler(bus)])
+    |> result.map_error(ChannelConfigurationFailed),
+  )
   let address = process.new_subject()
   let listener =
-    fn(request) { handle_request(request, amber_sockets, indigo_sockets) }
+    fn(request) { handle_request(request, sockets) }
     |> ewe.new
     |> ewe.listening_random
     |> ewe.bind(to: "127.0.0.1")
@@ -85,14 +71,13 @@ pub fn start() -> Result(Fixture, StartError) {
     |> ewe.supervised
   use root <- result.try(
     static_supervisor.new(static_supervisor.RestForOne)
-    |> static_supervisor.add(amber_spec)
-    |> static_supervisor.add(indigo_spec)
+    |> static_supervisor.add(app)
     |> static_supervisor.add(listener)
     |> static_supervisor.start
     |> result.map_error(SupervisorStartFailed),
   )
   case process.receive(address, 1000) {
-    Ok(ewe.TcpSocketAddress(_, port)) -> Ok(Fixture(port:, amber:, indigo:))
+    Ok(ewe.TcpSocketAddress(_, port)) -> Ok(Fixture(port:, bus:))
     Ok(ewe.UnixSocketAddress(_)) | Error(Nil) -> {
       process.unlink(root.pid)
       process.send_abnormal_exit(root.pid, atom.create("shutdown"))
@@ -103,8 +88,7 @@ pub fn start() -> Result(Fixture, StartError) {
 
 fn handle_request(
   request: request.Request(ewe.Connection),
-  amber: beryl.Sockets,
-  indigo: beryl.Sockets,
+  sockets: beryl.Sockets,
 ) -> response.Response(ewe.Body) {
   case request.path == socket_path && server.is_websocket_request(request) {
     False -> empty_response(404)
@@ -112,13 +96,11 @@ fn handle_request(
       case authenticate(request) {
         Error(Nil) -> empty_response(403)
         Ok(#(tenant, principal)) -> {
-          let sockets = case tenant {
-            Amber -> amber
-            Indigo -> indigo
-          }
           let config =
             server.default_config(socket_path)
-            |> server.with_on_connect(fn(_) { Ok([#("principal", principal)]) })
+            |> server.with_on_connect(fn(_) {
+              Ok([#("tenant", tenant), #("principal", principal)])
+            })
           beryl_ewe.upgrade(request, sockets, config, fn() {
             empty_response(404)
           })
@@ -129,7 +111,7 @@ fn handle_request(
 
 fn authenticate(
   request: request.Request(ewe.Connection),
-) -> Result(#(Tenant, String), Nil) {
+) -> Result(#(String, String), Nil) {
   let credentials =
     list.filter_map(request.headers, fn(header) {
       let #(key, value) = header
@@ -139,10 +121,10 @@ fn authenticate(
       }
     })
   case credentials {
-    ["Bearer demo-amber-writer"] -> Ok(#(Amber, "writer"))
-    ["Bearer demo-amber-reader"] -> Ok(#(Amber, "reader"))
-    ["Bearer demo-amber-write-only"] -> Ok(#(Amber, "write-only"))
-    ["Bearer demo-indigo-writer"] -> Ok(#(Indigo, "writer"))
+    ["Bearer demo-amber-writer"] -> Ok(#("amber", "writer"))
+    ["Bearer demo-amber-reader"] -> Ok(#("amber", "reader"))
+    ["Bearer demo-amber-write-only"] -> Ok(#("amber", "write-only"))
+    ["Bearer demo-indigo-writer"] -> Ok(#("indigo", "writer"))
     _ -> Error(Nil)
   }
 }

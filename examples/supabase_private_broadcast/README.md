@@ -35,20 +35,31 @@ no reply with `ack: false`. A client without read permission cannot join.
 
 Run `just test supabase_private_broadcast` from the repository root. The
 Gluegun fixture opens real Ewe WebSockets and checks both directions of tenant
-isolation, scoped PubSub fan-out, permissions, replies, and sender exclusion.
+isolation, app PubSub fan-out, permissions, replies, sender exclusion, and
+subscription cleanup after leave and disconnect.
 
 ## Where tenant routing happens
 
-The application checks the fixture header before upgrade and selects a beryl
-runtime. It passes the verified principal in transport metadata. The channel
-uses that metadata for read and write policy. A join or Broadcast message
-cannot select a tenant. Both runtimes register the unchanged `realtime:updates`
-topic, with a distinct, fixed PubSub scope for each runtime.
+Both tenants use one beryl runtime and join `realtime:updates`. The application
+checks the fixture header before upgrade and passes the verified tenant and
+principal in transport metadata. The channel uses that metadata to check read
+and write permissions. A join or Broadcast message cannot select a tenant.
 
-Channel broadcast actions target the joined wire topic. They do not expose a
-separate subscription key for a shared runtime. This example uses two
-preconfigured partitions; it does not create a PubSub scope atom for each
-tenant added at runtime. The fixture credentials are only for local use.
+After the read check, a relay for that join subscribes to an internal topic
+such as `private:amber:realtime:updates` on one app-owned PubSub scope. A writer
+publishes to that topic. With `self: false`, PubSub excludes only the sender's
+relay, not other connections with the same principal. Each receiving relay
+uses `channel.notify`; the channel handles the message with `channel.on_info`
+and uses `channel.push` to send on the original wire topic. The relay monitors
+its channel worker and exits when the worker stops. PubSub removes the relay's
+subscription when it exits.
+
+Ordinary channel broadcast actions use the joined wire topic and are not
+tenant-scoped in this shared runtime. Use the app route for private events.
+The relay and fixture credentials are for local use. PubSub fan-out is
+best-effort: the example limits client traffic, but raw PubSub messages can
+queue in a relay mailbox before channel admission. If the scope's membership
+registry is replaced, restart the fixture to obtain a new PubSub handle.
 
 ## Upstream and compatibility
 

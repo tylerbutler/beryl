@@ -1,11 +1,17 @@
 import beryl/channel
+import beryl/overload
+import beryl/pubsub
 import beryl/wire
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
+import gleam/erlang/process
+import gleam/io
 import gleam/json
+import gleam/otp/actor
 import gleam/result
+import gleam/string
 
-/// The external topic is identical in both tenant runtimes.
+/// Both tenants use this same topic on the wire.
 pub const topic = "realtime:updates"
 
 type Preferences {
@@ -21,42 +27,114 @@ type Permissions {
 }
 
 type State {
-  State(can_write: Bool, preferences: Preferences)
+  State(
+    can_write: Bool,
+    preferences: Preferences,
+    route: String,
+    relay: process.Pid,
+  )
 }
 
-/// Register the private fixture channel on one tenant's runtime.
-pub fn handler() -> channel.Handler {
+type RelayMessage {
+  WorkerDown
+  Broadcast(pubsub.Message(json.Json))
+}
+
+/// Register the shared channel with a separate application PubSub scope.
+pub fn handler(bus: pubsub.Pubsub(json.Json)) -> channel.Handler {
   channel.handler(topic, fn(context) {
-    case
-      permissions(context.seed.metadata),
-      decode.run(context.payload, join_config_decoder())
-    {
-      Permissions(read: True, write: can_write),
-        Ok(JoinConfig(True, preferences))
-      ->
-        channel.accept(State(can_write, preferences))
-        |> channel.on_message(on_message)
-      Permissions(read: False, ..), _ ->
-        channel.reject(json.object([#("reason", json.string("unauthorized"))]))
-      Permissions(read: True, ..), Ok(JoinConfig(False, _)) ->
-        channel.reject(
-          json.object([#("reason", json.string("private_required"))]),
-        )
-      Permissions(read: True, ..), Error(_) ->
-        channel.reject(
-          json.object([#("reason", json.string("invalid_config"))]),
-        )
+    case context.seed.metadata {
+      [#("tenant", tenant), #("principal", principal)] ->
+        join(bus, context, tenant, permissions(principal))
+      _ -> reject_join("unauthorized")
     }
   })
 }
 
-fn permissions(metadata: List(#(String, String))) -> Permissions {
-  case metadata {
-    [#("principal", "writer")] -> Permissions(read: True, write: True)
-    [#("principal", "reader")] -> Permissions(read: True, write: False)
-    [#("principal", "write-only")] -> Permissions(read: False, write: True)
+fn permissions(principal: String) -> Permissions {
+  case principal {
+    "writer" -> Permissions(read: True, write: True)
+    "reader" -> Permissions(read: True, write: False)
+    "write-only" -> Permissions(read: False, write: True)
     _ -> Permissions(read: False, write: False)
   }
+}
+
+fn join(
+  bus: pubsub.Pubsub(json.Json),
+  context: channel.JoinContext(pubsub.Message(json.Json)),
+  tenant: String,
+  permissions: Permissions,
+) -> channel.JoinResult(State, pubsub.Message(json.Json)) {
+  case permissions, decode.run(context.payload, join_config_decoder()) {
+    Permissions(read: False, ..), _ -> reject_join("unauthorized")
+    Permissions(read: True, ..), Ok(JoinConfig(False, _)) ->
+      reject_join("private_required")
+    Permissions(read: True, ..), Error(_) -> reject_join("invalid_config")
+    Permissions(read: True, write: can_write), Ok(JoinConfig(True, preferences))
+    -> {
+      let route = "private:" <> tenant <> ":" <> context.topic
+      case start_relay(bus, route, context.self) {
+        Ok(relay) ->
+          channel.accept(State(can_write:, preferences:, route:, relay:))
+          |> channel.on_message(fn(state, message) {
+            on_message(bus, state, message)
+          })
+          |> channel.on_info(fn(state, message: pubsub.Message(json.Json)) {
+            channel.next(state, [channel.push(message.event, message.payload)])
+          })
+        Error(error) -> {
+          io.println_error(
+            "Private Broadcast subscription failed: " <> string.inspect(error),
+          )
+          reject_join("broadcast_unavailable")
+        }
+      }
+    }
+  }
+}
+
+fn reject_join(reason: String) -> channel.JoinResult(State, info) {
+  channel.reject(json.object([#("reason", json.string(reason))]))
+}
+
+fn start_relay(
+  bus: pubsub.Pubsub(json.Json),
+  route: String,
+  sender: channel.Sender(pubsub.Message(json.Json)),
+) -> Result(process.Pid, actor.StartError) {
+  let worker = process.self()
+  actor.new_with_initialiser(1000, fn(_) {
+    let monitor = process.monitor(worker)
+    let subscriber = pubsub.subscriber(bus)
+    use Nil <- result.try(
+      pubsub.join(subscriber, route) |> result.map_error(pubsub.describe_error),
+    )
+    let selector =
+      process.new_selector()
+      |> process.select_specific_monitor(monitor, fn(_) { WorkerDown })
+      |> pubsub.selecting(subscriber, Broadcast)
+    Ok(actor.initialised(False) |> actor.selecting(selector))
+  })
+  |> actor.on_message(fn(dropping, message) {
+    case message {
+      WorkerDown -> actor.stop()
+      Broadcast(message) ->
+        case channel.notify(sender, message), dropping {
+          Ok(Nil), _ -> actor.continue(False)
+          Error(overload.Closed), _ -> actor.stop()
+          Error(_), True -> actor.continue(True)
+          Error(error), False -> {
+            io.println_error(
+              "Private Broadcast push not queued: " <> overload.describe(error),
+            )
+            actor.continue(True)
+          }
+        }
+    }
+  })
+  |> actor.start
+  |> result.map(fn(relay) { relay.pid })
 }
 
 fn join_config_decoder() -> decode.Decoder(JoinConfig) {
@@ -78,27 +156,47 @@ fn join_config_decoder() -> decode.Decoder(JoinConfig) {
   decode.success(parsed)
 }
 
-fn on_message(state: State, message: channel.Message) -> channel.Next(State) {
-  let actions = case message.event, state.can_write {
-    "broadcast", False -> [reject_send(state, message, "unauthorized")]
+fn on_message(
+  bus: pubsub.Pubsub(json.Json),
+  state: State,
+  message: channel.Message,
+) -> channel.Next(State) {
+  let action = case message.event, state.can_write {
+    "broadcast", False -> reject_send(state, message, "unauthorized")
     "broadcast", True ->
       case broadcast_payload(message.payload) {
-        Error(Nil) -> [reject_send(state, message, "invalid_broadcast")]
-        Ok(payload) -> {
-          let fan_out = case state.preferences.include_sender {
-            True -> channel.broadcast("broadcast", payload)
-            False -> channel.broadcast_from("broadcast", payload)
+        Error(Nil) -> reject_send(state, message, "invalid_broadcast")
+        Ok(payload) ->
+          case publish(bus, state, payload) {
+            Ok(Nil) ->
+              case state.preferences.ack {
+                True -> channel.reply_ok(message.reply, json.object([]))
+                False -> channel.discard_reply(message.reply)
+              }
+            Error(error) -> {
+              io.println_error(
+                "Private Broadcast publish failed: "
+                <> pubsub.describe_error(error),
+              )
+              reject_send(state, message, "broadcast_unavailable")
+            }
           }
-          let reply = case state.preferences.ack {
-            True -> channel.reply_ok(message.reply, json.object([]))
-            False -> channel.discard_reply(message.reply)
-          }
-          [fan_out, reply]
-        }
       }
-    _, _ -> [reject_send(state, message, "unsupported_event")]
+    _, _ -> reject_send(state, message, "unsupported_event")
   }
-  channel.next(state, actions)
+  channel.next(state, [action])
+}
+
+fn publish(
+  bus: pubsub.Pubsub(json.Json),
+  state: State,
+  payload: json.Json,
+) -> Result(Nil, pubsub.PubsubError) {
+  case state.preferences.include_sender {
+    True -> pubsub.broadcast(bus, state.route, "broadcast", payload)
+    False ->
+      pubsub.broadcast_from(bus, state.relay, state.route, "broadcast", payload)
+  }
 }
 
 fn reject_send(

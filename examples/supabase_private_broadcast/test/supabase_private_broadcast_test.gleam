@@ -18,6 +18,10 @@ import supabase_private_broadcast.{type Fixture}
 import supabase_private_broadcast/broadcast
 import unitest
 
+const amber_route = "private:amber:realtime:updates"
+
+const indigo_route = "private:indigo:realtime:updates"
+
 pub fn main() -> Nil {
   unitest.main()
 }
@@ -33,8 +37,10 @@ pub fn identical_wire_topics_keep_each_tenants_broadcasts_private_test() -> Nil 
   join(amber_peer, "amber-peer", private_config(True))
   join(indigo_sender, "indigo-sender", config(ack: False, include_sender: True))
   join(indigo_peer, "indigo-peer", private_config(True))
-  wait_for_membership(fixture.amber, 100)
-  wait_for_membership(fixture.indigo, 100)
+  pubsub.subscriber_count(fixture.bus, amber_route)
+  |> should.equal(Ok(2))
+  pubsub.subscriber_count(fixture.bus, indigo_route)
+  |> should.equal(Ok(2))
 
   let amber_message = envelope("amber-send")
   let spoofed =
@@ -57,27 +63,16 @@ pub fn identical_wire_topics_keep_each_tenants_broadcasts_private_test() -> Nil 
   publish(amber_peer, "amber-peer", "send-default", default_message)
   expect_broadcast(amber_sender, default_message)
 
-  // Exercise the PubSub boundary independently of runtime-local fan-out.
-  let amber_scope_message = envelope("amber-pubsub")
-  let indigo_scope_message = envelope("indigo-pubsub")
-  pubsub.broadcast(
-    fixture.amber,
-    broadcast.topic,
-    "broadcast",
-    amber_scope_message,
-  )
-  |> should.equal(Ok(Nil))
-  pubsub.broadcast(
-    fixture.indigo,
-    broadcast.topic,
-    "broadcast",
-    indigo_scope_message,
-  )
-  |> should.equal(Ok(Nil))
-  expect_broadcast(amber_sender, amber_scope_message)
-  expect_broadcast(amber_peer, amber_scope_message)
-  expect_broadcast(indigo_sender, indigo_scope_message)
-  expect_broadcast(indigo_peer, indigo_scope_message)
+  // Only the private routes have app subscribers, not the wire topic.
+  publish_to_bus(fixture, broadcast.topic, envelope("wire-topic"))
+  let amber_bus_message = envelope("amber-pubsub")
+  let indigo_bus_message = envelope("indigo-pubsub")
+  publish_to_bus(fixture, amber_route, amber_bus_message)
+  publish_to_bus(fixture, indigo_route, indigo_bus_message)
+  expect_broadcast(amber_sender, amber_bus_message)
+  expect_broadcast(amber_peer, amber_bus_message)
+  expect_broadcast(indigo_sender, indigo_bus_message)
+  expect_broadcast(indigo_peer, indigo_bus_message)
 
   [amber_sender, amber_peer, indigo_sender, indigo_peer]
   |> list.each(expect_live_and_quiet)
@@ -120,6 +115,8 @@ pub fn private_join_and_publish_require_independent_grants_test() -> Nil {
     "error",
     reason("unauthorized"),
   )
+  pubsub.subscriber_count(fixture.bus, amber_route)
+  |> should.equal(Ok(0))
 
   join(writer, "writer", config(ack: True, include_sender: False))
   join(reader, "reader", config(ack: True, include_sender: True))
@@ -148,11 +145,43 @@ pub fn private_join_and_publish_require_independent_grants_test() -> Nil {
   close_all([writer, reader, silent_reader, write_only])
 }
 
+pub fn leave_and_disconnect_release_the_app_subscription_test() -> Nil {
+  use fixture <- with_fixture
+  let client = connect(fixture, "demo-amber-writer")
+  join(client, "first", private_config(True))
+  pubsub.subscriber_count(fixture.bus, amber_route)
+  |> should.equal(Ok(1))
+
+  websocket.send_text(
+    client,
+    "[\"first\",null,\"realtime:updates\",\"phx_leave\",{}]",
+  )
+  |> should.equal(Ok(Nil))
+  let left = receive(client)
+  codec.inbound_topic(left) |> should.equal(broadcast.topic)
+  codec.inbound_join_reference(left) |> should.equal(Some("first"))
+  codec.inbound_kind(left) |> should.equal(codec.Event("phx_close"))
+  wait_for_no_subscribers(fixture.bus, amber_route, 100)
+  publish_to_bus(fixture, amber_route, envelope("after-leave"))
+
+  join(client, "second", private_config(True))
+  let fresh = envelope("second-join")
+  publish_to_bus(fixture, amber_route, fresh)
+  expect_broadcast(client, fresh)
+  expect_live_and_quiet(client)
+
+  close_all([client])
+  wait_for_no_subscribers(fixture.bus, amber_route, 100)
+}
+
 fn with_fixture(run: fn(Fixture) -> Nil) -> Nil {
   let done = process.new_subject()
   let owner =
     process.spawn_unlinked(fn() {
       let assert Ok(fixture) = supabase_private_broadcast.start()
+      // The fixed scope can still be removing relays from the previous case.
+      wait_for_no_subscribers(fixture.bus, amber_route, 100)
+      wait_for_no_subscribers(fixture.bus, indigo_route, 100)
       run(fixture)
       process.send(done, Nil)
       process.sleep_forever()
@@ -259,6 +288,11 @@ fn publish(
   send(client, Some(join_ref), reference, broadcast.topic, "broadcast", payload)
 }
 
+fn publish_to_bus(fixture: Fixture, topic: String, payload: json.Json) -> Nil {
+  pubsub.broadcast(fixture.bus, topic, "broadcast", payload)
+  |> should.equal(Ok(Nil))
+}
+
 fn config(ack ack: Bool, include_sender include_sender: Bool) -> json.Json {
   json.object([
     #(
@@ -353,16 +387,18 @@ fn expect_live_and_quiet(client: websocket.Socket) -> Nil {
   websocket.receive_app_frame(client) |> should.equal(Error(error.Timeout))
 }
 
-fn wait_for_membership(scope: pubsub.Pubsub(json.Json), attempts: Int) -> Nil {
-  case pubsub.subscriber_count(scope, broadcast.topic) {
-    Ok(1) -> Nil
-    Ok(0) if attempts > 0 -> {
+fn wait_for_no_subscribers(
+  bus: pubsub.Pubsub(json.Json),
+  route: String,
+  attempts: Int,
+) -> Nil {
+  case pubsub.subscriber_count(bus, route) {
+    Ok(0) -> Nil
+    Ok(_) if attempts > 0 -> {
       process.sleep(10)
-      wait_for_membership(scope, attempts - 1)
+      wait_for_no_subscribers(bus, route, attempts - 1)
     }
     other ->
-      panic as {
-        "expected one router subscriber, got " <> string.inspect(other)
-      }
+      panic as { "expected no subscribers, got " <> string.inspect(other) }
   }
 }
