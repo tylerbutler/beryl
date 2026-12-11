@@ -148,15 +148,19 @@ pub fn private_join_and_publish_require_independent_grants_test() -> Nil {
 pub fn leave_and_disconnect_release_the_app_subscription_test() -> Nil {
   use fixture <- with_fixture
   let client = connect(fixture, "demo-amber-writer")
-  join(client, "first", private_config(True))
+  join(client, "first", config(ack: True, include_sender: True))
   pubsub.subscriber_count(fixture.bus, amber_route)
   |> should.equal(Ok(1))
 
+  let last = envelope("before-leave")
+  publish(client, "first", "last-send", last)
   websocket.send_text(
     client,
     "[\"first\",null,\"realtime:updates\",\"phx_leave\",{}]",
   )
   |> should.equal(Ok(Nil))
+  expect_broadcast(client, last)
+  expect_reply(client, "first", "last-send", "ok", json.object([]))
   let left = receive(client)
   codec.inbound_topic(left) |> should.equal(broadcast.topic)
   codec.inbound_join_reference(left) |> should.equal(Some("first"))

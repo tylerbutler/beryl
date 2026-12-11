@@ -36,7 +36,9 @@ no reply with `ack: false`. A client without read permission cannot join.
 Run `just test supabase_private_broadcast` from the repository root. The
 Gluegun fixture opens real Ewe WebSockets and checks both directions of tenant
 isolation, app PubSub fan-out, permissions, replies, sender exclusion, and
-subscription cleanup after leave and disconnect.
+subscription cleanup after leave and disconnect. It also checks that a sender
+that publishes and immediately leaves gets its own copy before the reply
+when `self` and `ack` are both enabled.
 
 ## Where tenant routing happens
 
@@ -47,8 +49,9 @@ and write permissions. A join or Broadcast message cannot select a tenant.
 
 After the read check, a relay for that join subscribes to an internal topic
 such as `private:amber:realtime:updates` on one app-owned PubSub scope. A writer
-publishes to that topic. With `self: false`, PubSub excludes only the sender's
-relay, not other connections with the same principal. Each receiving relay
+publishes to that topic and excludes only the sender's relay, not other
+connections with the same principal. With `self: true`, the sending channel
+pushes its own copy before the optional reply. Each receiving relay
 uses `channel.notify`; the channel handles the message with `channel.on_info`
 and uses `channel.push` to send on the original wire topic. The relay monitors
 its channel worker and exits when the worker stops. PubSub removes the relay's

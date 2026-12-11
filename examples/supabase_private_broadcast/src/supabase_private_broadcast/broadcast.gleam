@@ -161,42 +161,43 @@ fn on_message(
   state: State,
   message: channel.Message,
 ) -> channel.Next(State) {
-  let action = case message.event, state.can_write {
-    "broadcast", False -> reject_send(state, message, "unauthorized")
+  let actions = case message.event, state.can_write {
+    "broadcast", False -> [reject_send(state, message, "unauthorized")]
     "broadcast", True ->
       case broadcast_payload(message.payload) {
-        Error(Nil) -> reject_send(state, message, "invalid_broadcast")
+        Error(Nil) -> [reject_send(state, message, "invalid_broadcast")]
         Ok(payload) ->
-          case publish(bus, state, payload) {
-            Ok(Nil) ->
-              case state.preferences.ack {
+          case
+            pubsub.broadcast_from(
+              bus,
+              state.relay,
+              state.route,
+              "broadcast",
+              payload,
+            )
+          {
+            Ok(Nil) -> {
+              let reply = case state.preferences.ack {
                 True -> channel.reply_ok(message.reply, json.object([]))
                 False -> channel.discard_reply(message.reply)
               }
+              case state.preferences.include_sender {
+                True -> [channel.push("broadcast", payload), reply]
+                False -> [reply]
+              }
+            }
             Error(error) -> {
               io.println_error(
                 "Private Broadcast publish failed: "
                 <> pubsub.describe_error(error),
               )
-              reject_send(state, message, "broadcast_unavailable")
+              [reject_send(state, message, "broadcast_unavailable")]
             }
           }
       }
-    _, _ -> reject_send(state, message, "unsupported_event")
+    _, _ -> [reject_send(state, message, "unsupported_event")]
   }
-  channel.next(state, [action])
-}
-
-fn publish(
-  bus: pubsub.Pubsub(json.Json),
-  state: State,
-  payload: json.Json,
-) -> Result(Nil, pubsub.PubsubError) {
-  case state.preferences.include_sender {
-    True -> pubsub.broadcast(bus, state.route, "broadcast", payload)
-    False ->
-      pubsub.broadcast_from(bus, state.relay, state.route, "broadcast", payload)
-  }
+  channel.next(state, actions)
 }
 
 fn reject_send(
