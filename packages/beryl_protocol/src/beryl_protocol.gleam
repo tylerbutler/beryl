@@ -24,6 +24,40 @@
 //// payloads capped at 1 MiB (`1_048_576` bytes). On restore, channels that
 //// were not established or that had pending replies close with
 //// `Fault("work_lost")` while monotonic identity counters are preserved.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl_protocol
+//// import gleam/dynamic
+//// import gleam/json
+//// import gleam/option.{Some}
+////
+//// let assert Ok(state) =
+////   beryl_protocol.new(beryl_protocol.config(), "conn-1", 1000)
+//// let join =
+////   beryl_protocol.Join(
+////     topic: "room:lobby",
+////     payload: dynamic.nil(),
+////     join_reference: Some("1"),
+////     reference: Some("1"),
+////   )
+////
+//// let assert Ok(#(state, [beryl_protocol.DeliverJoin(_, join_op, _, _), ..])) =
+////   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+//// let assert Ok(#(state, [beryl_protocol.AdmitJoin(_, admit_op, _), ..])) =
+////   beryl_protocol.step(
+////     state,
+////     beryl_protocol.AcceptJoin(
+////       join_op,
+////       json.object([]),
+////       beryl_protocol.InvalidateImmediately,
+////     ),
+////     1005,
+////   )
+//// let assert Ok(#(_state, _actions)) =
+////   beryl_protocol.step(state, beryl_protocol.AdmissionFinished(admit_op, True), 1010)
+//// ```
 
 import gleam/bool
 import gleam/dict.{type Dict}
@@ -642,6 +676,17 @@ pub fn with_topicless_events(config: Config, enabled: Bool) -> Config {
 /// clock baseline and must leave room for the configured heartbeat deadline
 /// within the safe-integer range; otherwise returns `Error(InvalidClock)`.
 /// Negative monotonic clock origins are valid.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// let assert Ok(config) =
+///   beryl_protocol.config()
+///   |> beryl_protocol.with_heartbeat_timeout(30_000)
+/// let assert Ok(_state) = beryl_protocol.new(config, "conn-1", 1000)
+/// ```
 pub fn new(
   config: Config,
   epoch: String,
@@ -680,6 +725,18 @@ pub fn new(
 /// and C0/DEL/C1 control characters (`U+0000`–`U+001F` and `U+007F`–`U+009F`).
 /// Does not check byte length or reserved `"beryl:"` prefixes; use
 /// `valid_topic` and `reserved_topic` for policy checks.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// beryl_protocol.validate_topic("room:lobby")
+/// // -> Ok("room:lobby")
+///
+/// beryl_protocol.validate_topic("")
+/// // -> Error(beryl_protocol.EmptyTopic)
+/// ```
 pub fn validate_topic(topic: String) -> Result(String, ValidationError) {
   use <- bool.guard(when: string.is_empty(topic), return: Error(EmptyTopic))
   use <- bool.guard(
@@ -1009,6 +1066,40 @@ pub fn reply_wire_key(
 /// deadline or moves backward on a `Heartbeat` frame. Returns
 /// `Error(CounterExhausted)` if the channel or operation counter reaches the
 /// safe-integer ceiling.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+/// import gleam/dynamic
+/// import gleam/json
+/// import gleam/option.{Some}
+///
+/// let assert Ok(state) =
+///   beryl_protocol.new(beryl_protocol.config(), "conn-step", 1000)
+/// let join =
+///   beryl_protocol.Join(
+///     topic: "room:lobby",
+///     payload: dynamic.nil(),
+///     join_reference: Some("1"),
+///     reference: Some("1"),
+///   )
+/// let assert Ok(#(state, actions)) =
+///   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+/// let _ = case actions {
+///   [beryl_protocol.DeliverJoin(_channel, op, _topic, _payload), ..] ->
+///     beryl_protocol.step(
+///       state,
+///       beryl_protocol.AcceptJoin(
+///         op,
+///         json.object([]),
+///         beryl_protocol.InvalidateImmediately,
+///       ),
+///       1005,
+///     )
+///   _ -> Ok(#(state, []))
+/// }
+/// ```
 pub fn step(
   state: State,
   input: Input,
@@ -1901,6 +1992,18 @@ fn state_decoder() -> decode.Decoder(ExportedState) {
 /// closed, replays `CloseConnection(reason)` and `Deadline(None)`. If the
 /// snapshot was mid-close, disconnects with `Fault("restore_during_close")`.
 /// Otherwise checks whether the rebased heartbeat deadline has already passed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// let assert Ok(initial) =
+///   beryl_protocol.new(beryl_protocol.config(), "conn-snap", 1000)
+/// let assert Ok(snapshot) = beryl_protocol.export(initial, 1500)
+/// let assert Ok(#(_restored, _actions)) =
+///   beryl_protocol.restore(snapshot, 200, 5000)
+/// ```
 pub fn restore(
   snapshot: String,
   elapsed_milliseconds: Int,

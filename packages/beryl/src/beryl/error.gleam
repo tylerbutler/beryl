@@ -37,6 +37,15 @@ pub type OperationFailure
 pub fn describe_operation_failure(failure: OperationFailure) -> String
 
 /// Formats a `CallError` as a human-readable string.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/error
+///
+/// error.describe_call_error(error.CallTimedOut)
+/// // -> "actor call timed out"
+/// ```
 pub fn describe_call_error(error: CallError) -> String {
   case error {
     CallUnavailable -> "actor unavailable"
@@ -62,6 +71,17 @@ type StartFailureReason {
 }
 
 /// Formats a `StartFailure` as a human-readable string.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/error
+/// import gleam/otp/actor
+///
+/// error.from_actor_start_error(actor.InitTimeout)
+/// |> error.describe_start_failure()
+/// // -> "actor init timed out"
+/// ```
 pub fn describe_start_failure(failure: StartFailure) -> String {
   case failure.reason {
     StartTimedOut -> "actor init timed out"

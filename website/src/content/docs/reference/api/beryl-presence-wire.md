@@ -47,6 +47,23 @@ Encodes the joins and leaves for `topic` in `diff` as a Phoenix
  `presence_diff` JSON object:
  `{"joins": {key: {"metas": [...]}}, "leaves": {key: {"metas": [...]}}}`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/presence/wire as presence_wire
+ import gleam/json
+
+ let joined =
+   presence.PresenceEntry(
+     session_id: "sock-1",
+     key: "user:1",
+     metadata: json.object([#("phx_ref", json.string("abc"))]),
+   )
+ let diff = presence.diff(joins: [#("room:lobby", [joined])], leaves: [])
+ let _payload = presence_wire.encode_diff(diff, "room:lobby")
+ ```
+
 <div class="api-entry-anchor" id="api-function-encode_state" aria-hidden="true"></div>
 
 ### `encode_state`
@@ -60,3 +77,20 @@ Encodes a list of `PresenceEntry` values as a Phoenix `presence_state` JSON
 
  Entries sharing a `key` are grouped into that key's `"metas"` array in
  input order.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/presence/wire as presence_wire
+ import gleam/json
+
+ let entries = [
+   presence.PresenceEntry(
+     session_id: "sock-1",
+     key: "user:1",
+     metadata: json.object([#("phx_ref", json.string("abc"))]),
+   ),
+ ]
+ let _state_json = presence_wire.encode_state(entries)
+ ```

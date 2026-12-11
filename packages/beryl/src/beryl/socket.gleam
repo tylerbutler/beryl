@@ -5,6 +5,37 @@
 //// `update(model, Input(message)) -> Next(model)` callbacks passed to
 //// `beryl.supervised`. The runtime delivers `Input` events and executes the
 //// returned `Effect` list in order.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl/socket
+//// import gleam/json
+//// import gleam/option.{None}
+////
+//// pub fn update(model: String, input: socket.Input(Nil)) -> socket.Next(String) {
+////   case input {
+////     socket.Join(topic: "room:lobby", reference: ref, ..) ->
+////       socket.Next(model, [socket.AcceptJoin(ref, None)])
+////     socket.Join(reference: ref, ..) ->
+////       socket.Next(model, [
+////         socket.RejectJoin(
+////           ref,
+////           json.object([#("reason", json.string("unauthorized"))]),
+////         ),
+////       ])
+////     socket.Message(topic: topic, event: "shout", reference: ref, ..) ->
+////       socket.Next(model, [
+////         socket.BroadcastFrom(topic, "shout", json.object([#("from", json.string(model))])),
+////         ..socket.reply_ok(ref, json.object([]))
+////       ])
+////     socket.Message(reference: ref, ..) ->
+////       socket.Next(model, socket.discard_reply(ref))
+////     socket.Binary(..) | socket.Closed(..) | socket.Info(_) ->
+////       socket.Next(model, [])
+////   }
+//// }
+//// ```
 
 import beryl/overload.{type AdmissionError}
 import beryl/presence.{type PresenceEntry}
@@ -183,6 +214,22 @@ pub type Effect {
 
 /// Convenience helper returning `[ReplyOk(ref, payload)]` when `reference` is
 /// `Some(ref)`, or `[]` when `None`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+/// import gleam/json
+/// import gleam/list
+/// import gleam/option.{type Option}
+///
+/// fn handle_ping(topic: String, reply: Option(socket.ReplyReference)) {
+///   list.flatten([
+///     [socket.Push(topic, "pong", json.object([]))],
+///     socket.reply_ok(reply, json.object([#("status", json.string("ok"))])),
+///   ])
+/// }
+/// ```
 pub fn reply_ok(
   reference: Option(ReplyReference),
   payload: Json,
@@ -266,6 +313,20 @@ pub fn queue_snapshot(
 ///
 /// Returns `Error(AdmissionError)` if the socket is closed, unavailable, or
 /// its queue is overloaded.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+///
+/// type AppMessage {
+///   Refresh
+/// }
+///
+/// fn request_refresh(sender: socket.Sender(AppMessage)) {
+///   socket.notify(sender, Refresh)
+/// }
+/// ```
 pub fn notify(
   sender: Sender(message),
   message: message,

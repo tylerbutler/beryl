@@ -287,6 +287,15 @@ pub fn describe(AdmissionError) -> String
 
 Formats an `AdmissionError` as a short human-readable message.
 
+ #### Examples
+
+ ```gleam
+ import beryl/overload
+
+ overload.describe(overload.Overloaded(overload.RouterQueue))
+ // -> "work queue full"
+ ```
+
 <div class="api-entry-anchor" id="api-function-limits" aria-hidden="true"></div>
 
 ### `limits`
@@ -302,6 +311,20 @@ Validates and constructs positive queue capacity `Limits`.
 
  Returns `Error(InvalidItemLimit)` when `items <= 0`, or
  `Error(InvalidByteLimit)` when `bytes <= 0`.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/overload
+ import beryl/wire
+
+ let assert Ok(router_limits) =
+   overload.limits(items: 512, bytes: 4_194_304)
+ let _app_config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_router_queue_limits(router_limits)
+ ```
 
 <div class="api-entry-anchor" id="api-function-max_bytes" aria-hidden="true"></div>
 

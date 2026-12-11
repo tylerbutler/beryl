@@ -29,6 +29,38 @@ Typed ETS tables, heirs, and ownership transfers for the Erlang runtime.
  it, `set_heir` or `give_away` to transfer ownership, and `select_transfers`
  to receive validated `ETS-TRANSFER` messages in a process selector.
 
+ ## Examples
+
+ Creating a table, writing an entry, and reading it back:
+
+ ```gleam
+ import beryl_heirloom
+
+ let assert Ok(table) =
+   beryl_heirloom.new("session_cache", beryl_heirloom.Set)
+   |> beryl_heirloom.with_access(beryl_heirloom.Protected)
+   |> beryl_heirloom.with_read_concurrency(True)
+   |> beryl_heirloom.create()
+
+ let assert Ok(Nil) = beryl_heirloom.insert(table, "user:1", "alice")
+ let assert Ok(_value) = beryl_heirloom.lookup(table, "user:1")
+ let assert Ok(Nil) = beryl_heirloom.delete(table)
+ ```
+
+ Receiving a transferred table in a process selector:
+
+ ```gleam
+ import beryl_heirloom
+ import gleam/dynamic/decode
+ import gleam/erlang/process
+
+ let selector =
+   process.new_selector()
+   |> beryl_heirloom.select_transfers(decode.string, fn(transfer) { transfer })
+
+ let _received = process.selector_receive(selector, 1000)
+ ```
+
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#types">Types</a>

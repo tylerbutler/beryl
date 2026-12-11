@@ -25,6 +25,27 @@ pub type OriginPolicy {
 ///
 /// Under `SameAuthority`, rejects origins with non-`http`/`https` schemes,
 /// empty authorities, or authorities containing `@`, `/`, `?`, or `#`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/origin
+/// import gleam/option.{None, Some}
+///
+/// origin.allowed(
+///   policy: origin.SameAuthority,
+///   origin: Some("https://chat.example.com"),
+///   host: Some("chat.example.com"),
+/// )
+/// // -> True
+///
+/// origin.allowed(
+///   policy: origin.AllowList(["https://app.example.com"]),
+///   origin: None,
+///   host: Some("app.example.com"),
+/// )
+/// // -> False
+/// ```
 pub fn allowed(
   policy policy: OriginPolicy,
   origin origin: Option(String),
@@ -77,6 +98,22 @@ fn origin_authority(origin: String) -> Result(String, Nil) {
 
 /// Returns `True` when the Phoenix wire protocol `vsn` query parameter is
 /// omitted (`None`) or starts with `"2."`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/origin
+/// import gleam/option.{None, Some}
+///
+/// origin.version_supported(version: Some("2.0.0"))
+/// // -> True
+///
+/// origin.version_supported(version: Some("1.0.0"))
+/// // -> False
+///
+/// origin.version_supported(version: None)
+/// // -> True
+/// ```
 pub fn version_supported(version version: Option(String)) -> Bool {
   case version {
     Some(version) -> string.starts_with(version, "2.")

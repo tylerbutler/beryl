@@ -136,6 +136,21 @@ pub fn get(beryl.Sockets) -> Result(Snapshot, SnapshotError)
 Fetches a point-in-time `Snapshot` of connection and topic counts from
  `sockets`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/snapshot
+
+ let _counts = case snapshot.get(sockets) {
+   Ok(current) -> #(
+     snapshot.connected_sockets(current),
+     snapshot.joined_socket_topic_pairs(current),
+     snapshot.active_topics(current),
+   )
+   Error(_) -> #(0, 0, 0)
+ }
+ ```
+
 <div class="api-entry-anchor" id="api-function-joined_socket_topic_pairs" aria-hidden="true"></div>
 
 ### `joined_socket_topic_pairs`
@@ -157,3 +172,14 @@ pub fn queue(beryl.Sockets) -> Result(overload.Occupancy, overload.AdmissionErro
 
 Returns a point-in-time `overload.Occupancy` snapshot of the runtime's
  router work queue.
+
+ #### Examples
+
+ ```gleam
+ import beryl/snapshot
+
+ let _queue_usage = case snapshot.queue(sockets) {
+   Ok(occupancy) -> #(occupancy.items, occupancy.max_items)
+   Error(_) -> #(0, 0)
+ }
+ ```

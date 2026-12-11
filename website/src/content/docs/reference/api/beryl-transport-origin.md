@@ -99,6 +99,27 @@ Evaluates whether an upgrade request with `origin` and `host` headers is
  Under `SameAuthority`, rejects origins with non-`http`/`https` schemes,
  empty authorities, or authorities containing `@`, `/`, `?`, or `#`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/transport/origin
+ import gleam/option.{None, Some}
+
+ origin.allowed(
+   policy: origin.SameAuthority,
+   origin: Some("https://chat.example.com"),
+   host: Some("chat.example.com"),
+ )
+ // -> True
+
+ origin.allowed(
+   policy: origin.AllowList(["https://app.example.com"]),
+   origin: None,
+   host: Some("app.example.com"),
+ )
+ // -> False
+ ```
+
 <div class="api-entry-anchor" id="api-function-version_supported" aria-hidden="true"></div>
 
 ### `version_supported`
@@ -109,3 +130,19 @@ pub fn version_supported(version: option.Option(String)) -> Bool
 
 Returns `True` when the Phoenix wire protocol `vsn` query parameter is
  omitted (`None`) or starts with `"2."`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/transport/origin
+ import gleam/option.{None, Some}
+
+ origin.version_supported(version: Some("2.0.0"))
+ // -> True
+
+ origin.version_supported(version: Some("1.0.0"))
+ // -> False
+
+ origin.version_supported(version: None)
+ // -> True
+ ```

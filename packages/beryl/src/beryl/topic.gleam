@@ -32,6 +32,21 @@ pub type TopicPattern {
 /// - Other patterns ending with a single trailing `"*"` become `Wildcard` with
 ///   the trailing `"*"` stripped.
 /// - All remaining strings become `Exact`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/topic
+///
+/// topic.parse_pattern("room:lobby")
+/// // -> topic.Exact("room:lobby")
+///
+/// topic.parse_pattern("room:*")
+/// // -> topic.Wildcard("room:")
+///
+/// topic.parse_pattern("org:*:room")
+/// // -> topic.SegmentWildcard(["org", "*", "room"])
+/// ```
 pub fn parse_pattern(pattern: String) -> TopicPattern {
   use <- bool.guard(
     when: should_parse_segment_wildcard(pattern),
@@ -49,6 +64,21 @@ pub fn parse_pattern(pattern: String) -> TopicPattern {
 ///
 /// `Wildcard` matches any suffix after its prefix, including additional `:`
 /// segments. `SegmentWildcard` requires an exact segment count match.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/topic
+///
+/// topic.matches(topic.parse_pattern("room:*"), "room:lobby")
+/// // -> True
+///
+/// topic.matches(topic.parse_pattern("org:*:room"), "org:acme:room")
+/// // -> True
+///
+/// topic.matches(topic.parse_pattern("org:*:room"), "org:acme:room:42")
+/// // -> False
+/// ```
 pub fn matches(pattern: TopicPattern, topic: String) -> Bool {
   case pattern {
     Exact(exact_topic) -> exact_topic == topic
@@ -115,6 +145,18 @@ pub type ExtractError {
 /// `Error(ExpectedOneWildcard(count))` when it captures multiple values.
 /// Returns `Error(NoWildcard)` for `Exact` patterns and `Error(TopicMismatch)`
 /// when `topic` does not match.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/topic
+///
+/// topic.extract_id(topic.parse_pattern("room:*"), "room:42")
+/// // -> Ok("42")
+///
+/// topic.extract_id(topic.parse_pattern("org:*:room:*"), "org:acme:room:42")
+/// // -> Error(topic.ExpectedOneWildcard(2))
+/// ```
 pub fn extract_id(
   pattern: TopicPattern,
   topic: String,
@@ -147,6 +189,18 @@ pub fn extract_id(
 /// matching `Wildcard`, or the list of values corresponding to each `"*"`
 /// segment for a matching `SegmentWildcard`. Returns `Error(TopicMismatch)`
 /// when `topic` does not match.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/topic
+///
+/// topic.extract_wildcards(
+///   topic.parse_pattern("org:*:room:*"),
+///   "org:acme:room:42",
+/// )
+/// // -> Ok(["acme", "42"])
+/// ```
 pub fn extract_wildcards(
   pattern: TopicPattern,
   topic: String,
@@ -195,6 +249,18 @@ pub fn segments(topic: String) -> List(String) {
 
 /// Returns the first `":"`-delimited segment of `topic`, or
 /// `Error(EmptyNamespace)` when `topic` is empty.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/topic
+///
+/// topic.namespace("room:lobby")
+/// // -> Ok("room")
+///
+/// topic.namespace("")
+/// // -> Error(topic.EmptyNamespace)
+/// ```
 pub fn namespace(topic: String) -> Result(String, ExtractError) {
   use <- bool.guard(when: string.is_empty(topic), return: Error(EmptyNamespace))
   topic
@@ -212,6 +278,18 @@ pub fn from_segments(parts: List(String)) -> String {
 ///
 /// Rejects empty strings, leading or trailing `":"` characters, and C0/DEL/C1
 /// control characters.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/topic
+///
+/// topic.validate("room:lobby")
+/// // -> Ok("room:lobby")
+///
+/// topic.validate("")
+/// // -> Error(topic.EmptyTopic)
+/// ```
 pub fn validate(topic: String) -> Result(String, TopicError) {
   beryl_protocol.validate_topic(topic)
   |> result.map_error(validation_error)

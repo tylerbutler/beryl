@@ -317,6 +317,21 @@ pub fn apply_decode_text(
 
 Decodes a text WebSocket frame with `codec`'s text decoder.
 
+ #### Examples
+
+ ```gleam
+ import beryl/wire
+ import beryl/wire/codec
+
+ let assert Ok(decoded) =
+   codec.apply_decode_text(
+     wire.phoenix_codec(),
+     text: "[null,\"1\",\"phoenix\",\"heartbeat\",{}]",
+   )
+ codec.inbound_kind(decoded)
+ // -> codec.Heartbeat
+ ```
+
 <div class="api-entry-anchor" id="api-function-apply_encode_close" aria-hidden="true"></div>
 
 ### `apply_encode_close`
@@ -497,6 +512,36 @@ Creates a `Codec` with the required text decoder and reply, push, and
  Binary decoding, channel close frames, channel error frames, and topicless
  event resolution default to disabled until enabled with the `with_*`
  builders.
+
+ #### Examples
+
+ ```gleam
+ import beryl/wire/codec
+ import gleam/dynamic
+ import gleam/json
+ import gleam/option.{None}
+
+ let _custom_codec =
+   codec.new(
+     decode_text: fn(text) {
+       Ok(codec.inbound(
+         join_reference: None,
+         reference: None,
+         topic: "",
+         kind: codec.Event("message"),
+         payload: dynamic.string(text),
+       ))
+     },
+     encode_reply: fn(_join_ref, _ref, _topic, _status, response) {
+       Ok(codec.TextFrame(json.to_string(response)))
+     },
+     encode_push: fn(_topic, _event, payload) {
+       Ok(codec.TextFrame(json.to_string(payload)))
+     },
+     encode_heartbeat_reply: fn(_ref) { Ok(codec.TextFrame("pong")) },
+   )
+   |> codec.with_topicless_events()
+ ```
 
 <div class="api-entry-anchor" id="api-function-uses_topicless_events" aria-hidden="true"></div>
 

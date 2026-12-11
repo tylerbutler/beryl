@@ -94,6 +94,20 @@ pub opaque type Limits {
 ///
 /// Returns `Error(InvalidItemLimit)` when `items <= 0`, or
 /// `Error(InvalidByteLimit)` when `bytes <= 0`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl
+/// import beryl/overload
+/// import beryl/wire
+///
+/// let assert Ok(router_limits) =
+///   overload.limits(items: 512, bytes: 4_194_304)
+/// let _app_config =
+///   beryl.config(wire.phoenix_codec())
+///   |> beryl.with_router_queue_limits(router_limits)
+/// ```
 pub fn limits(
   items items: Int,
   bytes bytes: Int,
@@ -134,6 +148,15 @@ pub fn max_bytes(limits: Limits) -> Int {
 }
 
 /// Formats an `AdmissionError` as a short human-readable message.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/overload
+///
+/// overload.describe(overload.Overloaded(overload.RouterQueue))
+/// // -> "work queue full"
+/// ```
 pub fn describe(error: AdmissionError) -> String {
   case error {
     Unavailable -> "owner unavailable"

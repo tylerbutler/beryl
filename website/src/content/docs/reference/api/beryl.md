@@ -24,6 +24,66 @@ Core configuration, supervision, and broadcasting entry point for `beryl`.
  `beryl_mist`, or `beryl/transport/server`) and to `broadcast`,
  `broadcast_from`, `broadcast_presence_diff`, or `stop`.
 
+ ## Quick start
+
+ ```gleam
+ import beryl
+ import beryl/socket
+ import beryl/wire
+ import gleam/json
+ import gleam/option.{None}
+ import gleam/otp/static_supervisor
+
+ pub fn main() -> Nil {
+   let config = beryl.config(wire.phoenix_codec())
+   let assert Ok(#(sockets, beryl_spec)) =
+     beryl.supervised(
+       config,
+       init: fn(_connect_info) { #(Nil, []) },
+       update: fn(model, event) {
+         case event {
+           socket.Join(reference:, ..) ->
+             socket.Next(model, [socket.AcceptJoin(reference, None)])
+           socket.Message(topic:, event:, payload:, reference:) ->
+             case wire.dynamic_to_json(payload) {
+               Ok(payload) -> {
+                 let effects = [
+                   socket.Broadcast(topic, event, payload),
+                   ..socket.reply_ok(reference, json.object([]))
+                 ]
+                 socket.Next(model, effects)
+               }
+               Error(Nil) ->
+                 socket.Next(
+                   model,
+                   socket.reply_error(
+                     reference,
+                     json.object([#("reason", json.string("invalid payload"))]),
+                   ),
+                 )
+             }
+           socket.Binary(..) | socket.Info(_) | socket.Closed(..) ->
+             socket.Next(model, [])
+         }
+       },
+     )
+
+   let assert Ok(_supervisor) =
+     static_supervisor.new(static_supervisor.OneForOne)
+     |> static_supervisor.add(beryl_spec)
+     |> static_supervisor.start()
+
+   let _ =
+     beryl.broadcast(
+       sockets,
+       "room:lobby",
+       "announcement",
+       json.object([#("status", json.string("ready"))]),
+     )
+   Nil
+ }
+ ```
+
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#types">Types</a>
@@ -345,6 +405,21 @@ Broadcasts `event` with `payload` to every socket joined to `topic_name`,
  Returns `Error(overload.AdmissionError)` if the runtime router queue is
  unavailable or overloaded.
 
+ #### Examples
+
+ ```gleam
+ import beryl
+ import gleam/json
+
+ let _ =
+   beryl.broadcast(
+     sockets,
+     "room:lobby",
+     "announcement",
+     json.object([#("text", json.string("Server restarting soon"))]),
+   )
+ ```
+
 <div class="api-entry-anchor" id="api-function-broadcast_from" aria-hidden="true"></div>
 
 ### `broadcast_from`
@@ -364,6 +439,22 @@ Broadcasts `event` with `payload` to every socket joined to `topic_name`
 
  Returns `Error(overload.AdmissionError)` if the runtime router queue is
  unavailable or overloaded.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import gleam/json
+
+ let _ =
+   beryl.broadcast_from(
+     sockets,
+     sender_socket_id,
+     "room:lobby",
+     "typing",
+     json.object([#("user", json.string("alice"))]),
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-broadcast_presence_diff" aria-hidden="true"></div>
 
@@ -407,6 +498,21 @@ Creates a `Config` using the required wire `codec` (for example
  - Queue limits: `overload.shared_limits()` for router,
    `overload.socket_limits()` for sockets, `overload.worker_limits()` for
    connection limiter, topic workers, and effects
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_heartbeat(timeout_milliseconds: 30_000)
+   |> beryl.with_max_connections(max_connections: 5000)
+   |> beryl.with_frame_rate(per_second: 50, burst: 100)
+   |> beryl.with_message_rate(per_second: 30, burst: 60)
+   |> beryl.with_join_rate(per_second: 5, burst: 10)
+ ```
 
 <div class="api-entry-anchor" id="api-function-logging_config" aria-hidden="true"></div>
 
@@ -459,6 +565,50 @@ Validates `config` and builds a supervised app-dispatch runtime returning
  `ChildSpecification` to your application supervisor before accepting
  transport connections.
 
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/socket
+ import beryl/wire
+ import gleam/json
+ import gleam/option.{None}
+ import gleam/otp/static_supervisor
+
+ let config = beryl.config(wire.phoenix_codec())
+ let assert Ok(#(sockets, beryl_spec)) =
+   beryl.supervised(
+     config,
+     init: fn(_info) { #(Nil, []) },
+     update: fn(model, input) {
+       case input {
+         socket.Join(topic: "room:lobby", reference: ref, ..) ->
+           socket.Next(model, [socket.AcceptJoin(ref, None)])
+         socket.Join(reference: ref, ..) ->
+           socket.Next(model, [
+             socket.RejectJoin(
+               ref,
+               json.object([#("reason", json.string("unknown topic"))]),
+             ),
+           ])
+         socket.Message(topic: topic, event: "ping", reference: ref, ..) ->
+           socket.Next(model, [
+             socket.Push(topic, "pong", json.object([])),
+             ..socket.reply_ok(ref, json.object([]))
+           ])
+         socket.Message(reference: ref, ..) ->
+           socket.Next(model, socket.discard_reply(ref))
+         socket.Binary(..) | socket.Closed(..) | socket.Info(_) ->
+           socket.Next(model, [])
+       }
+     },
+   )
+ let _started =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(beryl_spec)
+   |> static_supervisor.start()
+ ```
+
 <div class="api-entry-anchor" id="api-function-validate_config" aria-hidden="true"></div>
 
 ### `validate_config`
@@ -469,6 +619,25 @@ pub fn validate_config(Config) -> Result(Nil, ConfigError)
 
 Validates all limits, protocol settings, rate limits, and topic patterns in
  `config`.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let valid =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_heartbeat(timeout_milliseconds: 30_000)
+   |> beryl.validate_config
+ // -> Ok(Nil)
+
+ let invalid =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_heartbeat(timeout_milliseconds: 1)
+   |> beryl.validate_config
+ // -> Error(beryl.HeartbeatTimeoutTooLow(2))
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_channel_rate" aria-hidden="true"></div>
 
@@ -818,6 +987,19 @@ Appends a per-socket message rate override for topics matching `pattern`.
  Setting `rate <= 0` explicitly disables channel rate limiting for topics
  matching `pattern`. Patterns are evaluated in registration order and
  validated by `validate_config`.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_channel_rate(per_second: 10, burst: 20)
+   |> beryl.with_topic_rate(pattern: "cursor:*", per_second: 60, burst: 120)
+   |> beryl.with_topic_rate(pattern: "admin:*", per_second: 0, burst: 0)
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_worker_queue_limits" aria-hidden="true"></div>
 

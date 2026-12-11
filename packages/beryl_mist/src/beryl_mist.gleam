@@ -5,6 +5,32 @@
 //// and outbound write accounting to `beryl/transport/server`. Closes the
 //// underlying Glisten socket on runtime-initiated force close and extracts
 //// peer IP addresses from `mist.get_connection_info`.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl
+//// import beryl/transport/server
+//// import beryl_mist
+//// import gleam/bytes_tree
+//// import gleam/http/response
+//// import mist
+////
+//// pub fn start(sockets: beryl.Sockets) -> Nil {
+////   let config = server.default_config("/socket/websocket")
+////   let fallback = fn(_req) {
+////     response.new(404)
+////     |> response.set_body(mist.Bytes(bytes_tree.new()))
+////   }
+////
+////   let assert Ok(_server) =
+////     beryl_mist.handler(sockets, config, fallback)
+////     |> mist.new()
+////     |> mist.port(4000)
+////     |> mist.start()
+////   Nil
+//// }
+//// ```
 
 import beryl/transport.{type Sockets}
 import beryl/transport/server.{type ConnectionState, type SendRequest}
@@ -25,6 +51,28 @@ import mist.{type Connection, type ResponseData, type WebsocketConnection}
 /// `config`. Returns an empty HTTP error response (`mist.Bytes` with an empty
 /// body) when origin, protocol version, client IP, connection limit, or
 /// `on_connect` checks reject the upgrade.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/server
+/// import beryl_mist
+/// import gleam/bytes_tree
+/// import gleam/http/response
+/// import mist
+///
+/// let _route = fn(req) {
+///   beryl_mist.upgrade(
+///     req,
+///     sockets,
+///     server.default_config("/socket/websocket"),
+///     fn() {
+///       response.new(404)
+///       |> response.set_body(mist.Bytes(bytes_tree.new()))
+///     },
+///   )
+/// }
+/// ```
 pub fn upgrade(
   request: Request(Connection),
   sockets: Sockets,
@@ -68,6 +116,28 @@ fn request_ip(request: Request(Connection)) -> Result(String, Nil) {
 ///
 /// Requests whose path does not match `config` also fall through to
 /// `http_fallback`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/transport/server
+/// import beryl_mist
+/// import gleam/bytes_tree
+/// import gleam/http/response
+/// import mist
+///
+/// let transport_config = server.default_config("/socket/websocket")
+/// let http_fallback = fn(_req) {
+///   response.new(404)
+///   |> response.set_body(mist.Bytes(bytes_tree.new()))
+/// }
+///
+/// let assert Ok(_started) =
+///   beryl_mist.handler(sockets, transport_config, http_fallback)
+///   |> mist.new()
+///   |> mist.port(4000)
+///   |> mist.start()
+/// ```
 pub fn handler(
   sockets: Sockets,
   config: server.TransportConfig(Connection),

@@ -8,6 +8,39 @@
 //// `on_terminate` so closing channels can broadcast or untrack presence,
 //// while replies, direct pushes, and presence tracks are only permitted while
 //// active.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl
+//// import beryl/channel
+//// import beryl/wire
+//// import gleam/json
+////
+//// let room =
+////   channel.handler("room:*", fn(join) {
+////     case join.parameters {
+////       [room_id] ->
+////         channel.accept(room_id)
+////         |> channel.on_message(fn(id, message) {
+////           case message.event {
+////             "ping" ->
+////               channel.next(id, [
+////                 channel.reply_ok(
+////                   message.reply,
+////                   json.object([#("room", json.string(id))]),
+////                 ),
+////               ])
+////             _ -> channel.next(id, [channel.discard_reply(message.reply)])
+////           }
+////         })
+////       _ -> channel.reject(json.object([#("reason", json.string("invalid room"))]))
+////     }
+////   })
+////
+//// let assert Ok(#(_sockets, _spec)) =
+////   channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [room])
+//// ```
 
 import beryl
 import beryl/overload
@@ -46,6 +79,28 @@ pub type ChildSpecificationError {
 /// Handlers are matched in list order against each client join topic; the
 /// first matching pattern handles the join, and unmatched topics are rejected
 /// with `{"reason": "unmatched topic"}`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl
+/// import beryl/channel
+/// import beryl/wire
+/// import gleam/otp/static_supervisor
+///
+/// let lobby = channel.handler("room:lobby", fn(_join) { channel.accept(Nil) })
+/// let rooms = channel.handler("room:*", fn(_join) { channel.accept(Nil) })
+///
+/// let assert Ok(#(_sockets, beryl_spec)) =
+///   channel.supervised(
+///     beryl.config(wire.phoenix_codec()),
+///     handlers: [lobby, rooms],
+///   )
+/// let _started =
+///   static_supervisor.new(static_supervisor.OneForOne)
+///   |> static_supervisor.add(beryl_spec)
+///   |> static_supervisor.start()
+/// ```
 pub fn supervised(
   config: beryl.Config,
   handlers handlers: List(Handler),
@@ -124,6 +179,20 @@ pub fn queue_snapshot(
 ///
 /// Returns `Error(overload.AdmissionError)` if the channel worker is closed,
 /// unavailable, or overloaded.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/channel
+///
+/// type RoomInfo {
+///   Tick(Int)
+/// }
+///
+/// fn send_tick(sender: channel.Sender(RoomInfo), count: Int) {
+///   channel.notify(sender, Tick(count))
+/// }
+/// ```
 pub fn notify(
   sender: Sender(info),
   message: info,
@@ -438,6 +507,52 @@ pub fn on_message(
 /// Calls `decode(message.event, message.payload)` for each inbound message,
 /// forwarding `Ok(command)` to `handle` and `Error(error)` to `on_error`.
 /// No-op when `result` is rejected.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/channel
+/// import gleam/dynamic/decode
+/// import gleam/json
+/// import gleam/result
+///
+/// type ChatCommand {
+///   PostMessage(body: String)
+/// }
+///
+/// fn decode_chat(event, payload) {
+///   case event {
+///     "post" ->
+///       decode.run(payload, decode.at(["body"], decode.string))
+///       |> result.map(PostMessage)
+///       |> result.replace_error("expected string body")
+///     _ -> Error("unknown event")
+///   }
+/// }
+///
+/// let _handler =
+///   channel.handler("room:*", fn(_join) {
+///     channel.accept(Nil)
+///     |> channel.on_decoded_message(
+///       decode: decode_chat,
+///       handle: fn(state, command, reply) {
+///         let PostMessage(body) = command
+///         channel.next(state, [
+///           channel.broadcast("post", json.object([#("body", json.string(body))])),
+///           channel.reply_ok(reply, json.object([])),
+///         ])
+///       },
+///       on_error: fn(state, reason, reply) {
+///         channel.next(state, [
+///           channel.reply_error(
+///             reply,
+///             json.object([#("reason", json.string(reason))]),
+///           ),
+///         ])
+///       },
+///     )
+///   })
+/// ```
 pub fn on_decoded_message(
   result: JoinResult(state, info),
   decode decode: fn(String, dynamic.Dynamic) -> Result(command, error),
@@ -470,6 +585,40 @@ pub fn on_info(
 /// Subscribes this joined topic worker to `presence.Event` updates (`Snapshot`
 /// followed by incremental `Changed` batches) from the runtime's configured
 /// `Presence` actor. No-op when `result` is rejected.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/channel
+/// import beryl/presence
+/// import beryl/presence/wire as presence_wire
+///
+/// let _presence_handler =
+///   channel.handler("room:*", fn(join) {
+///     channel.accept(join.topic)
+///     |> channel.on_presence(fn(topic_name, event) {
+///       case event {
+///         presence.Snapshot(entries) ->
+///           channel.next(topic_name, [
+///             channel.push("presence_state", presence_wire.encode_state(entries)),
+///           ])
+///         presence.Changed(joins, leaves) -> {
+///           let diff =
+///             presence.diff(
+///               joins: [#(topic_name, joins)],
+///               leaves: [#(topic_name, leaves)],
+///             )
+///           channel.next(topic_name, [
+///             channel.push(
+///               "presence_diff",
+///               presence_wire.encode_diff(diff, topic_name),
+///             ),
+///           ])
+///         }
+///       }
+///     })
+///   })
+/// ```
 pub fn on_presence(
   result: JoinResult(state, info),
   handle: fn(state, presence.Event) -> Next(state),
@@ -490,6 +639,26 @@ pub fn on_presence(
 /// Only `Action(Closing)` actions (`broadcast`, `broadcast_from`,
 /// `presence_untrack`, `broadcast_presence`) may be returned. No-op when
 /// `result` is rejected.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/channel
+/// import gleam/json
+///
+/// let _leaving_handler =
+///   channel.handler("room:*", fn(join) {
+///     channel.accept(join.socket_id)
+///     |> channel.on_terminate(fn(socket_id, _reason) {
+///       [
+///         channel.broadcast_from(
+///           "member_left",
+///           json.object([#("socket_id", json.string(socket_id))]),
+///         ),
+///       ]
+///     })
+///   })
+/// ```
 pub fn on_terminate(
   result: JoinResult(state, info),
   handle: fn(state, socket.StopReason) -> List(Action(Closing)),
@@ -549,6 +718,22 @@ pub fn with_actions(
 /// Convenience helper appending `presence_track(key, metadata)` and
 /// `push_presence("presence_state", presence_wire.encode_state)` to `result`'s
 /// startup actions. No-op when `result` is rejected.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/channel
+/// import gleam/json
+///
+/// let _tracked_handler =
+///   channel.handler("room:*", fn(join) {
+///     channel.accept(Nil)
+///     |> channel.with_presence(
+///       key: join.socket_id,
+///       metadata: json.object([#("online", json.bool(True))]),
+///     )
+///   })
+/// ```
 pub fn with_presence(
   result: JoinResult(state, info),
   key key: String,
@@ -585,6 +770,26 @@ pub opaque type Handler {
 /// callback producing a `JoinResult(state, info)`.
 ///
 /// Pattern syntax and uniqueness are validated when passed to `supervised`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/channel
+/// import gleam/json
+///
+/// let _room_handler =
+///   channel.handler("room:*", fn(join) {
+///     case join.parameters {
+///       [room_id] ->
+///         channel.accept(room_id)
+///         |> channel.with_reply(json.object([#("room", json.string(room_id))]))
+///       _ ->
+///         channel.reject(
+///           json.object([#("reason", json.string("invalid topic"))]),
+///         )
+///     }
+///   })
+/// ```
 pub fn handler(
   pattern: String,
   join: fn(JoinContext(info)) -> JoinResult(state, info),

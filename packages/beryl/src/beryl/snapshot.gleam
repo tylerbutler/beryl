@@ -5,6 +5,17 @@ import beryl/overload
 
 /// Returns a point-in-time `overload.Occupancy` snapshot of the runtime's
 /// router work queue.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/snapshot
+///
+/// let _queue_usage = case snapshot.queue(sockets) {
+///   Ok(occupancy) -> #(occupancy.items, occupancy.max_items)
+///   Error(_) -> #(0, 0)
+/// }
+/// ```
 pub fn queue(
   sockets: beryl.Sockets,
 ) -> Result(overload.Occupancy, overload.AdmissionError) {
@@ -39,6 +50,21 @@ pub type SnapshotError {
 
 /// Fetches a point-in-time `Snapshot` of connection and topic counts from
 /// `sockets`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/snapshot
+///
+/// let _counts = case snapshot.get(sockets) {
+///   Ok(current) -> #(
+///     snapshot.connected_sockets(current),
+///     snapshot.joined_socket_topic_pairs(current),
+///     snapshot.active_topics(current),
+///   )
+///   Error(_) -> #(0, 0, 0)
+/// }
+/// ```
 pub fn get(sockets: beryl.Sockets) -> Result(Snapshot, SnapshotError) {
   case beryl.app_dispatch(sockets).stats() {
     Error(beryl.StatsRuntimeUnavailable) -> Error(RuntimeUnavailable)

@@ -24,6 +24,36 @@ Named channel groups for fanning out broadcasts across sets of topics.
  `Groups` handles are bound to the BEAM node where they were created; calls
  made from another node return `Error(GroupCallFailed(CallUnavailable))`.
 
+ ## Example
+
+ ```gleam
+ import beryl
+ import beryl/group
+ import gleam/json
+ import gleam/otp/static_supervisor
+
+ pub fn announce(sockets: beryl.Sockets) -> Nil {
+   let #(groups, groups_spec) = group.supervised()
+   let assert Ok(_sup) =
+     static_supervisor.new(static_supervisor.OneForOne)
+     |> static_supervisor.add(groups_spec)
+     |> static_supervisor.start()
+
+   let assert Ok(Nil) = group.create(groups, "public")
+   let assert Ok(Nil) = group.add(groups, "public", "room:general")
+   let assert Ok(Nil) = group.add(groups, "public", "room:random")
+   let _ =
+     group.broadcast(
+       groups,
+       sockets,
+       "public",
+       "announcement",
+       json.object([#("text", json.string("Welcome"))]),
+     )
+   Nil
+ }
+ ```
+
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#types">Types</a>
@@ -210,6 +240,24 @@ Broadcasts `event` with `payload` to every topic in `group_name` through
  `Error(BroadcastRejected(..))` reporting how many topics were admitted and
  which topics remain.
 
+ #### Examples
+
+ ```gleam
+ import beryl/group
+ import gleam/json
+
+ let assert Ok(Nil) = group.create(groups, "alerts")
+ let assert Ok(Nil) = group.add(groups, "alerts", "room:ops")
+ let _ =
+   group.broadcast(
+     groups,
+     sockets,
+     "alerts",
+     "notice",
+     json.object([#("severity", json.string("high"))]),
+   )
+ ```
+
 <div class="api-entry-anchor" id="api-function-create" aria-hidden="true"></div>
 
 ### `create`
@@ -287,6 +335,19 @@ pub fn supervised() -> #(Groups, supervision.ChildSpecification(process.Subject(
 
 Builds a `Groups` handle and OTP worker child specification using
  `default_config()`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/group
+ import gleam/otp/static_supervisor
+
+ let #(groups, groups_spec) = group.supervised()
+ let _started =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(groups_spec)
+   |> static_supervisor.start()
+ ```
 
 <div class="api-entry-anchor" id="api-function-supervised_with_config" aria-hidden="true"></div>
 

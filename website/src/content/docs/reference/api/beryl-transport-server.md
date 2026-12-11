@@ -389,6 +389,16 @@ Returns the default `TransportConfig` for WebSocket upgrades on `path`.
  - `max_outbound_frames`: `256`
  - `max_outbound_bytes`: `1_048_576` (1 MiB)
 
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+
+ let _config =
+   server.default_config("/socket/websocket")
+   |> server.with_allowed_origins(["https://app.example.com"])
+ ```
+
 <div class="api-entry-anchor" id="api-function-finish_outbound_write" aria-hidden="true"></div>
 
 ### `finish_outbound_write`
@@ -574,6 +584,23 @@ Configures a custom client IP extractor for per-IP connection limiting.
  Returning `Ok("")` or `Ok("unknown")` is treated as
  `Error(ClientIpExtractionFailed)`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+ import gleam/http/request
+
+ let _proxied_config =
+   server.default_config("/socket/websocket")
+   |> server.with_client_ip_extractor(fn(req, peer) {
+     case request.get_header(req, "x-forwarded-for"), peer {
+       Ok(forwarded), _ -> Ok(forwarded)
+       Error(Nil), Ok(ip) -> Ok(ip)
+       Error(Nil), Error(Nil) -> Error(server.ClientIpUnavailable)
+     }
+   })
+ ```
+
 <div class="api-entry-anchor" id="api-function-with_on_connect" aria-hidden="true"></div>
 
 ### `with_on_connect`
@@ -592,6 +619,22 @@ Configures an authentication/authorization callback executed during
  Key/value pairs returned in `Ok(metadata)` become `ConnectSeed.metadata` in
  the socket's `ConnectInfo`. Returning `Error(ConnectRejected)` releases the
  acquired connection permit and rejects the upgrade with HTTP `403`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+ import gleam/http/request
+
+ let _authed_config =
+   server.default_config("/socket/websocket")
+   |> server.with_on_connect(fn(req) {
+     case request.get_header(req, "authorization") {
+       Ok(token) -> Ok([#("token", token)])
+       Error(Nil) -> Error(server.ConnectRejected)
+     }
+   })
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_outbound_limits" aria-hidden="true"></div>
 
@@ -613,3 +656,13 @@ Validates and sets per-connection outbound queue limits on `config`.
 
  When a connection exceeds either limit, `beryl` force-closes the socket to
  protect memory against stalled clients.
+
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+
+ let assert Ok(_limited_config) =
+   server.default_config("/socket/websocket")
+   |> server.with_outbound_limits(max_frames: 512, max_bytes: 2_097_152)
+ ```

@@ -27,6 +27,28 @@ CRDT-backed distributed presence tracking with lock-free ETS reads and
  query an actor-owned ETS table directly and fail with `Error(Nil)` if the
  actor stops or if the handle is used from another node.
 
+ ## Example
+
+ ```gleam
+ import beryl
+ import beryl/presence
+ import beryl/wire
+ import gleam/otp/static_supervisor
+
+ let #(presence_handle, presence_spec) =
+   presence.default_config("node_a")
+   |> presence.supervised
+
+ let _beryl_config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_presence_handle(presence: presence_handle)
+
+ let _started =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(presence_spec)
+   |> static_supervisor.start()
+ ```
+
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#types">Types</a>
@@ -350,6 +372,19 @@ Returns the default `Config` for a presence replica named `replica`.
  - `queue_limits`: `overload.shared_limits()`
  - `telemetry`: `False`
 
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/pubsub
+
+ let config =
+   presence.default_config("node_a")
+   |> presence.with_pubsub(pubsub.default_config())
+   |> presence.with_broadcast_interval(2000)
+   |> presence.with_on_diff(fn(_diff) { Nil })
+ ```
+
 <div class="api-entry-anchor" id="api-function-diff" aria-hidden="true"></div>
 
 ### `diff`
@@ -449,6 +484,16 @@ Returns all visible `PresenceEntry` records for `topic` by reading the
  Returns `Ok([])` when no entries exist for `topic`, or `Error(Nil)` if the
  presence actor has stopped or `presence` belongs to another BEAM node.
 
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/presence/wire as presence_wire
+
+ let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
+ let _payload = presence_wire.encode_state(entries)
+ ```
+
 <div class="api-entry-anchor" id="api-function-queue_snapshot" aria-hidden="true"></div>
 
 ### `queue_snapshot`
@@ -470,6 +515,22 @@ pub fn supervised(Config) -> #(Presence, supervision.ChildSpecification(process.
 
 Creates a `Presence` handle and a `supervision.ChildSpecification` to run
  the presence actor under an OTP supervisor.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import gleam/otp/static_supervisor
+
+ let #(presence_handle, presence_spec) =
+   presence.default_config("node_a")
+   |> presence.supervised
+
+ let _started =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(presence_spec)
+   |> static_supervisor.start()
+ ```
 
 <div class="api-entry-anchor" id="api-function-track" aria-hidden="true"></div>
 
@@ -495,6 +556,22 @@ Tracks a new presence entry for `(topic, key, session_id)` with `metadata`
 
  Publishes the updated ETS read model before replying, so an immediate
  `list`, `get_by_key`, or `count` call observes the tracked entry.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import gleam/json
+
+ let assert Ok(ref) =
+   presence.track(
+     presence_handle,
+     "room:lobby",
+     "user:42",
+     "session-1",
+     json.object([#("status", json.string("online"))]),
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-untrack" aria-hidden="true"></div>
 
@@ -545,6 +622,20 @@ Replaces the metadata of an existing public `reference` in one leave/join
  without an intermediate missing-entry state. Returns
  `Error(UnknownReference(reference))` if `reference` is unknown or owned by
  the runtime rather than `track`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import gleam/json
+
+ let assert Ok(_updated_ref) =
+   presence.update(
+     presence_handle,
+     ref,
+     json.object([#("status", json.string("away"))]),
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_broadcast_interval" aria-hidden="true"></div>
 

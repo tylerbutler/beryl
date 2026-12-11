@@ -342,6 +342,21 @@ Acquires a connection slot for `ip` against `sockets`'s configured per-IP
  configured connection limit is exhausted. When no limiter is configured,
  returns `Ok` with a no-op permit.
 
+ #### Examples
+
+ ```gleam
+ import beryl/transport
+
+ let _slot = case transport.acquire_connection_slot(sockets, "192.0.2.10") {
+   Ok(permit) -> {
+     let _bound = transport.bind_connection_slot(permit)
+     transport.release_connection_slot(permit)
+     Ok(Nil)
+   }
+   Error(Nil) -> Error(Nil)
+ }
+ ```
+
 <div class="api-entry-anchor" id="api-function-active_codec" aria-hidden="true"></div>
 
 ### `active_codec`
@@ -376,6 +391,37 @@ Registers a new WebSocket connection with `sockets` against the exact
  `runtime_pid` was read, admission fails instead of attaching to the
  replacement runtime. On rejection, invokes `close()` and returns
  `Error(Nil)`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/socket
+ import beryl/transport
+ import gleam/erlang/process
+ import gleam/option.{None}
+
+ let _admitted = case transport.runtime_pid(sockets) {
+   Ok(owner) -> {
+     let _monitor = process.monitor(owner)
+     transport.admit_socket(
+       sockets: sockets,
+       owner: owner,
+       socket_id: "sock-1",
+       send: fn(_text) { Ok(Nil) },
+       send_binary: fn(_bytes) { Ok(Nil) },
+       codec: None,
+       seed: socket.ConnectSeed(
+         path: "/socket/websocket",
+         query: [],
+         headers: [],
+         metadata: [],
+       ),
+       close: fn() { Nil },
+     )
+   }
+   Error(Nil) -> Error(Nil)
+ }
+ ```
 
 <div class="api-entry-anchor" id="api-function-bind_connection_slot" aria-hidden="true"></div>
 

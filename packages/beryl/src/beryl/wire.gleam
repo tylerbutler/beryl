@@ -35,6 +35,15 @@ const max_decode_error_length = 256
 /// frames (`decode_binary_message`), and encodes replies (`reply_json`),
 /// pushes (`push`), heartbeat replies (`heartbeat_reply`), channel closes
 /// (`channel_close`), and channel errors (`channel_error`).
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl
+/// import beryl/wire
+///
+/// let _app_config = beryl.config(wire.phoenix_codec())
+/// ```
 pub fn phoenix_codec() -> Codec {
   codec.new(
     decode_text: decode_message,
@@ -64,6 +73,22 @@ pub fn phoenix_codec() -> Codec {
 /// Rejects payloads nested deeper than 64 container levels with
 /// `InvalidFormat("JSON nesting depth exceeded")`. Truncates formatted decode
 /// error messages to at most 256 characters.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/wire
+/// import beryl/wire/codec
+///
+/// let assert Ok(inbound) =
+///   wire.decode_message("[\"1\",\"2\",\"room:lobby\",\"phx_join\",{}]")
+///
+/// codec.inbound_topic(inbound)
+/// // -> "room:lobby"
+///
+/// codec.inbound_kind(inbound)
+/// // -> codec.Join
+/// ```
 pub fn decode_message(json_string: String) -> Result(Inbound, DecodeError) {
   case json.parse(from: json_string, using: decode.dynamic) {
     Ok(value) -> decode_inbound_value(value)
@@ -376,6 +401,16 @@ pub fn reply_json(
 
 /// Encodes a server-push Phoenix V2 JSON text frame:
 /// `[null, null, topic, event, payload]`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/wire
+/// import gleam/json
+///
+/// let _frame =
+///   wire.push("room:lobby", "new_msg", json.object([#("body", json.string("hi"))]))
+/// ```
 pub fn push(topic: String, event: String, payload: json.Json) -> Frame {
   TextFrame(
     json.to_string(
@@ -624,6 +659,19 @@ pub fn binary_reply(
 ///
 /// Fails with `MetadataTooLong` if `topic` or `event` exceeds 255 UTF-8 bytes,
 /// or `PayloadNotByteAligned` if `payload` is not byte-aligned.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/wire
+///
+/// let assert Ok(_frame) =
+///   wire.binary_broadcast(
+///     topic: "room:lobby",
+///     event: "chunk",
+///     payload: <<1, 2, 3>>,
+///   )
+/// ```
 pub fn binary_broadcast(
   topic topic: String,
   event event: String,

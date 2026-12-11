@@ -136,6 +136,15 @@ pub fn describe_call_error(CallError) -> String
 
 Formats a `CallError` as a human-readable string.
 
+ #### Examples
+
+ ```gleam
+ import beryl/error
+
+ error.describe_call_error(error.CallTimedOut)
+ // -> "actor call timed out"
+ ```
+
 <div class="api-entry-anchor" id="api-function-describe_operation_failure" aria-hidden="true"></div>
 
 ### `describe_operation_failure`
@@ -158,6 +167,17 @@ pub fn describe_start_failure(StartFailure) -> String
 ```
 
 Formats a `StartFailure` as a human-readable string.
+
+ #### Examples
+
+ ```gleam
+ import beryl/error
+ import gleam/otp/actor
+
+ error.from_actor_start_error(actor.InitTimeout)
+ |> error.describe_start_failure()
+ // -> "actor init timed out"
+ ```
 
 <div class="api-entry-anchor" id="api-function-from_actor_start_error" aria-hidden="true"></div>
 

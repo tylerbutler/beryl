@@ -10,6 +10,24 @@
 //// Broadcasts are delivered between BEAM nodes as a raw 5-element tuple
 //// `{scope, topic, event, payload, from}` so remote members in the same `pg`
 //// scope receive messages directly.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl/pubsub
+//// import gleam/erlang/process
+////
+//// let assert Ok(bus) = pubsub.start(pubsub.default_config())
+//// let sub = pubsub.subscriber(bus)
+//// let assert Ok(Nil) = pubsub.join(sub, "room:lobby")
+////
+//// let selector =
+////   process.new_selector()
+////   |> pubsub.selecting(sub, fn(message) { message })
+////
+//// let assert Ok(Nil) = pubsub.broadcast(bus, "room:lobby", "hello", "world")
+//// let _received = process.selector_receive(selector, 1000)
+//// ```
 
 import beryl/error
 import beryl/pubsub_membership
@@ -131,6 +149,14 @@ pub fn config_with_scope(name: String) -> PubsubConfig {
 
 /// Starts (or attaches to) the supervised `pg` scope configured in `config`
 /// and waits until its membership registry is ready.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/pubsub
+///
+/// let assert Ok(_bus) = pubsub.start(pubsub.config_with_scope("app_pubsub"))
+/// ```
 pub fn start(config: PubsubConfig) -> Result(Pubsub(payload), PubsubError) {
   use registry <- result.try(
     ffi_start_pg_scope(config.scope) |> result.map_error(StartupFailed),
@@ -234,6 +260,22 @@ pub fn leave_async(
 
 /// Extends `selector` to receive PubSub `Message(payload)` records for
 /// `subscriber`'s scope and map them with `transform`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/pubsub
+/// import gleam/erlang/process
+///
+/// let assert Ok(bus) = pubsub.start(pubsub.default_config())
+/// let sub = pubsub.subscriber(bus)
+/// let assert Ok(Nil) = pubsub.join(sub, "room:lobby")
+///
+/// let selector =
+///   process.new_selector()
+///   |> pubsub.selecting(sub, fn(message) { message.event })
+/// let _next_event = process.selector_receive(selector, 1000)
+/// ```
 pub fn selecting(
   selector: Selector(message),
   subscriber: Subscriber(payload),
@@ -263,6 +305,16 @@ pub fn broadcast(
 
 /// Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
 /// the cluster except `from`, tagging `from` as `FromPid(from)`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/pubsub
+/// import gleam/erlang/process
+///
+/// let _ =
+///   pubsub.broadcast_from(bus, process.self(), "room:lobby", "typing", "alice")
+/// ```
 pub fn broadcast_from(
   pubsub_instance: Pubsub(payload),
   from: Pid,

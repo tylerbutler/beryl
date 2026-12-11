@@ -28,6 +28,31 @@ WebSocket transport adapter connecting Ewe servers to `beryl`.
  Peer IP extraction supports TCP sockets and returns `Error(Nil)` for Unix
  domain sockets.
 
+ ## Example
+
+ ```gleam
+ import beryl
+ import beryl/transport/server
+ import beryl_ewe
+ import ewe
+ import gleam/http/response
+
+ pub fn start(sockets: beryl.Sockets) -> Nil {
+   let config = server.default_config("/socket/websocket")
+   let fallback = fn(_req) {
+     response.new(404)
+     |> response.set_body(ewe.Empty)
+   }
+
+   let assert Ok(_server) =
+     beryl_ewe.handler(sockets, config, fallback)
+     |> ewe.new()
+     |> ewe.listening(on: 4000)
+     |> ewe.start()
+   Nil
+ }
+ ```
+
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
@@ -59,6 +84,27 @@ Builds an Ewe request handler that routes WebSocket upgrade and HTTP/2
  Requests whose path does not match `config` also fall through to
  `http_fallback`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+ import beryl_ewe
+ import ewe
+ import gleam/http/response
+
+ let transport_config = server.default_config("/socket/websocket")
+ let http_fallback = fn(_req) {
+   response.new(404)
+   |> response.set_body(ewe.Empty)
+ }
+
+ let assert Ok(_started) =
+   beryl_ewe.handler(sockets, transport_config, http_fallback)
+   |> ewe.new()
+   |> ewe.listening(on: 4000)
+   |> ewe.start()
+ ```
+
 <div class="api-entry-anchor" id="api-function-upgrade" aria-hidden="true"></div>
 
 ### `upgrade`
@@ -83,3 +129,24 @@ Attempts to upgrade `request` into a `beryl` WebSocket connection on
  For HTTP/2 `CONNECT` requests that omit the `host` header, populates `host`
  from `request.host` (and `request.port` when present) before delegating to
  `beryl/transport/server.upgrade`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+ import beryl_ewe
+ import ewe
+ import gleam/http/response
+
+ let _route = fn(req) {
+   beryl_ewe.upgrade(
+     req,
+     sockets,
+     server.default_config("/socket/websocket"),
+     fn() {
+       response.new(404)
+       |> response.set_body(ewe.Empty)
+     },
+   )
+ }
+ ```

@@ -27,6 +27,24 @@ Distributed topic-based PubSub backed by Erlang OTP `pg` process groups.
  `{scope, topic, event, payload, from}` so remote members in the same `pg`
  scope receive messages directly.
 
+ ## Example
+
+ ```gleam
+ import beryl/pubsub
+ import gleam/erlang/process
+
+ let assert Ok(bus) = pubsub.start(pubsub.default_config())
+ let sub = pubsub.subscriber(bus)
+ let assert Ok(Nil) = pubsub.join(sub, "room:lobby")
+
+ let selector =
+   process.new_selector()
+   |> pubsub.selecting(sub, fn(message) { message })
+
+ let assert Ok(Nil) = pubsub.broadcast(bus, "room:lobby", "hello", "world")
+ let _received = process.selector_receive(selector, 1000)
+ ```
+
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#types">Types</a>
@@ -251,6 +269,16 @@ pub fn broadcast_from(
 Broadcasts `event` with `payload` to all `pg` subscribers of `topic` across
  the cluster except `from`, tagging `from` as `FromPid(from)`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/pubsub
+ import gleam/erlang/process
+
+ let _ =
+   pubsub.broadcast_from(bus, process.self(), "room:lobby", "typing", "alice")
+ ```
+
 <div class="api-entry-anchor" id="api-function-broadcast_from_socket" aria-hidden="true"></div>
 
 ### `broadcast_from_socket`
@@ -362,6 +390,22 @@ pub fn selecting(
 Extends `selector` to receive PubSub `Message(payload)` records for
  `subscriber`'s scope and map them with `transform`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/pubsub
+ import gleam/erlang/process
+
+ let assert Ok(bus) = pubsub.start(pubsub.default_config())
+ let sub = pubsub.subscriber(bus)
+ let assert Ok(Nil) = pubsub.join(sub, "room:lobby")
+
+ let selector =
+   process.new_selector()
+   |> pubsub.selecting(sub, fn(message) { message.event })
+ let _next_event = process.selector_receive(selector, 1000)
+ ```
+
 <div class="api-entry-anchor" id="api-function-start" aria-hidden="true"></div>
 
 ### `start`
@@ -372,6 +416,14 @@ pub fn start(PubsubConfig) -> Result(Pubsub(a), PubsubError)
 
 Starts (or attaches to) the supervised `pg` scope configured in `config`
  and waits until its membership registry is ready.
+
+ #### Examples
+
+ ```gleam
+ import beryl/pubsub
+
+ let assert Ok(_bus) = pubsub.start(pubsub.config_with_scope("app_pubsub"))
+ ```
 
 <div class="api-entry-anchor" id="api-function-subscriber" aria-hidden="true"></div>
 

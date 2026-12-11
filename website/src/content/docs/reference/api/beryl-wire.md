@@ -111,6 +111,19 @@ Encodes a Phoenix V2 server binary broadcast frame (kind byte `2`):
  Fails with `MetadataTooLong` if `topic` or `event` exceeds 255 UTF-8 bytes,
  or `PayloadNotByteAligned` if `payload` is not byte-aligned.
 
+ #### Examples
+
+ ```gleam
+ import beryl/wire
+
+ let assert Ok(_frame) =
+   wire.binary_broadcast(
+     topic: "room:lobby",
+     event: "chunk",
+     payload: <<1, 2, 3>>,
+   )
+ ```
+
 <div class="api-entry-anchor" id="api-function-binary_encode_error_to_encode_error" aria-hidden="true"></div>
 
 ### `binary_encode_error_to_encode_error`
@@ -225,6 +238,22 @@ Decodes a Phoenix V2 JSON text frame into an `Inbound` message.
  `InvalidFormat("JSON nesting depth exceeded")`. Truncates formatted decode
  error messages to at most 256 characters.
 
+ #### Examples
+
+ ```gleam
+ import beryl/wire
+ import beryl/wire/codec
+
+ let assert Ok(inbound) =
+   wire.decode_message("[\"1\",\"2\",\"room:lobby\",\"phx_join\",{}]")
+
+ codec.inbound_topic(inbound)
+ // -> "room:lobby"
+
+ codec.inbound_kind(inbound)
+ // -> codec.Join
+ ```
+
 <div class="api-entry-anchor" id="api-function-dynamic_to_json" aria-hidden="true"></div>
 
 ### `dynamic_to_json`
@@ -292,6 +321,15 @@ Returns the built-in Phoenix V2 `Codec`.
  pushes (`push`), heartbeat replies (`heartbeat_reply`), channel closes
  (`channel_close`), and channel errors (`channel_error`).
 
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let _app_config = beryl.config(wire.phoenix_codec())
+ ```
+
 <div class="api-entry-anchor" id="api-function-push" aria-hidden="true"></div>
 
 ### `push`
@@ -306,6 +344,16 @@ pub fn push(
 
 Encodes a server-push Phoenix V2 JSON text frame:
  `[null, null, topic, event, payload]`.
+
+ #### Examples
+
+ ```gleam
+ import beryl/wire
+ import gleam/json
+
+ let _frame =
+   wire.push("room:lobby", "new_msg", json.object([#("body", json.string("hi"))]))
+ ```
 
 <div class="api-entry-anchor" id="api-function-reply_json" aria-hidden="true"></div>
 
