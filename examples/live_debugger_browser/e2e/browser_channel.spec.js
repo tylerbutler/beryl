@@ -14,11 +14,17 @@ function observePushes(page) {
   return pushes;
 }
 
-async function openBrowser(page, socketID) {
-  await page.goto(`/${socketID}`);
+async function openBrowser(page, socketID, path = `/${socketID}`) {
+  await page.goto(path);
   const status = page.locator("#status");
   await expect(status).toHaveText(`Joined client:${socketID}`);
   return { socket_id: socketID, window_id: await status.getAttribute("data-window-id") };
+}
+
+async function readReceipts(request) {
+  const response = await request.get("/debugger/receipts");
+  expect(response.ok()).toBe(true);
+  return response.json();
 }
 
 test("bridges browser receipts and pushes only to the matching root", async ({
@@ -31,16 +37,22 @@ test("bridges browser receipts and pushes only to the matching root", async ({
     const peer = await peerContext.newPage();
     const firstPushes = observePushes(page);
     const secondPushes = observePushes(peer);
+    const before = await readReceipts(request);
+    await page.addInitScript(() => { window.name = "\u00e9".repeat(33); });
     const receipts = await Promise.all([
-      openBrowser(page, "browser-a"),
+      openBrowser(page, "browser-a", "/browser-a/"),
       openBrowser(peer, "browser-b"),
     ]);
+    expect(receipts[0].window_id).toMatch(/^[0-9a-f-]{36}$/);
 
     await expect.poll(async () => {
-      const response = await request.get("/debugger/receipts");
-      expect(response.ok()).toBe(true);
-      const seen = await response.json();
-      return seen.sort((a, b) => a.route.localeCompare(b.route) || a.socket_id.localeCompare(b.socket_id));
+      const seen = await readReceipts(request);
+      return seen.map((receipt) => {
+        const previous = before.find(({ route, socket_id }) =>
+          route === receipt.route && socket_id === receipt.socket_id
+        );
+        return { ...receipt, count: receipt.count - (previous?.count ?? 0) };
+      }).sort((a, b) => a.route.localeCompare(b.route) || a.socket_id.localeCompare(b.socket_id));
     }).toEqual([
       { ...receipts[0], route: "client:browser-a:receive", count: 1 },
       { ...receipts[1], route: "client:browser-b:receive", count: 1 },
