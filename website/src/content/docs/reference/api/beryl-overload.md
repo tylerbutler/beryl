@@ -1,6 +1,6 @@
 ---
 title: "beryl/overload"
-description: "Admission limits for local beryl work."
+description: "Work-queue boundaries, admission errors, occupancy snapshots, and capacity limits for overload protection across beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,8 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Admission limits for local beryl work.
+Work-queue boundaries, admission errors, occupancy snapshots, and capacity
+ limits for overload protection across beryl.
 
  Counts include queued and executing work. Accounted payload bytes are not
  a measurement of BEAM heap memory. Typed messages, closures, application
@@ -61,7 +62,41 @@ pub type AdmissionError {
 }
 ```
 
-Work was not admitted, or a callback's complete result was rejected.
+Errors returned when work cannot be admitted into a queue or boundary.
+
+#### Constructors
+
+##### `Unavailable`
+
+```gleam
+Unavailable
+```
+
+The owning process or queue handle is not running or is on another node.
+
+##### `Closed`
+
+```gleam
+Closed
+```
+
+The target queue or channel has been closed.
+
+##### `Overloaded`
+
+```gleam
+Overloaded(boundary: Boundary)
+```
+
+The queue reached its item or byte limit.
+
+##### `ItemTooLarge`
+
+```gleam
+ItemTooLarge(boundary: Boundary)
+```
+
+A single work item exceeded the queue's maximum byte limit.
 
 <div class="api-entry-anchor" id="api-type-boundary" aria-hidden="true"></div>
 
@@ -78,7 +113,58 @@ pub type Boundary {
 }
 ```
 
-A local admission boundary. These values are also telemetry labels.
+Identifies which queue or batch boundary rejected work or reported
+ occupancy.
+
+#### Constructors
+
+##### `RouterQueue`
+
+```gleam
+RouterQueue
+```
+
+Work awaiting or executing runtime routing.
+
+##### `SocketQueue`
+
+```gleam
+SocketQueue
+```
+
+Work retained for one socket, including suspended work and reports.
+
+##### `WorkerQueue`
+
+```gleam
+WorkerQueue
+```
+
+Input retained for a topic worker.
+
+##### `PresenceQueue`
+
+```gleam
+PresenceQueue
+```
+
+Presence mutations awaiting or executing application.
+
+##### `ConnectionQueue`
+
+```gleam
+ConnectionQueue
+```
+
+Connection admission work, including reserved cancellation work.
+
+##### `CallbackBatch`
+
+```gleam
+CallbackBatch
+```
+
+The complete set of effects returned by one application callback.
 
 <div class="api-entry-anchor" id="api-type-callerror" aria-hidden="true"></div>
 
@@ -89,12 +175,24 @@ pub type CallError {
   AdmissionRejected(AdmissionError)
   RequestTimedOut
   OwnerUnavailable
+  RequestInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
-A bounded request failed before admission or while awaiting completion.
+A time-limited request failed before admission or while awaiting completion.
+
+ Exhaustive matches must include `RequestInvalidTimeout`. Internal callers
+ with fixed valid timeouts must still preserve this error when forwarding it.
 
 #### Constructors
+
+##### `AdmissionRejected`
+
+```gleam
+AdmissionRejected(AdmissionError)
+```
+
+The request could not be admitted to the target queue.
 
 ##### `RequestTimedOut`
 
@@ -102,7 +200,23 @@ A bounded request failed before admission or while awaiting completion.
 RequestTimedOut
 ```
 
-A timeout does not prove that the operation was not applied.
+The request was admitted, but no reply arrived before the timeout elapsed.
+
+##### `OwnerUnavailable`
+
+```gleam
+OwnerUnavailable
+```
+
+The owning process exited or became unreachable while handling the call.
+
+##### `RequestInvalidTimeout`
+
+```gleam
+RequestInvalidTimeout(timeout_milliseconds: Int)
+```
+
+A public call timeout is outside 1..4_294_967_295 ms. No work was admitted.
 
 <div class="api-entry-anchor" id="api-type-limiterror" aria-hidden="true"></div>
 
@@ -117,6 +231,24 @@ pub type LimitError {
 
 A queue limit must be positive.
 
+#### Constructors
+
+##### `InvalidItemLimit`
+
+```gleam
+InvalidItemLimit
+```
+
+The item limit was zero or negative.
+
+##### `InvalidByteLimit`
+
+```gleam
+InvalidByteLimit
+```
+
+The byte limit was zero or negative.
+
 <div class="api-entry-anchor" id="api-type-limits" aria-hidden="true"></div>
 
 ### `Limits`
@@ -125,7 +257,7 @@ A queue limit must be positive.
 pub type Limits
 ```
 
-Positive count and accounted-payload limits.
+Validated positive item and byte capacity limits for a work queue.
 
 <div class="api-entry-anchor" id="api-type-occupancy" aria-hidden="true"></div>
 
@@ -143,7 +275,7 @@ pub type Occupancy {
     high_bytes: Int,
     rejected: Int,
     cancelled: Int,
-    oldest_age_ms: Int
+    oldest_age_milliseconds: Int
   )
 }
 ```
@@ -151,6 +283,27 @@ pub type Occupancy {
 Owner-independent accounting. Bytes exclude opaque function environments.
  `cancelled` counts removed pending work and reclaimed abandoned reservations.
  Age is in milliseconds.
+
+#### Constructors
+
+##### `Occupancy`
+
+```gleam
+Occupancy(
+  boundary: Boundary,
+  items: Int,
+  bytes: Int,
+  max_items: Int,
+  max_bytes: Int,
+  high_items: Int,
+  high_bytes: Int,
+  rejected: Int,
+  cancelled: Int,
+  oldest_age_milliseconds: Int
+)
+```
+
+A snapshot of current counts and cumulative queue statistics.
 
 ## Functions
 
@@ -162,7 +315,16 @@ Owner-independent accounting. Bytes exclude opaque function environments.
 pub fn describe(AdmissionError) -> String
 ```
 
-Describe an admission failure without including application data.
+Formats an `AdmissionError` as a short human-readable message.
+
+ #### Examples
+
+ ```gleam
+ import beryl/overload
+
+ overload.describe(overload.Overloaded(overload.RouterQueue))
+ // -> "work queue full"
+ ```
 
 <div class="api-entry-anchor" id="api-function-limits" aria-hidden="true"></div>
 
@@ -175,7 +337,24 @@ pub fn limits(
 ) -> Result(Limits, LimitError)
 ```
 
-Construct finite limits. Zero does not disable queue admission.
+Validates and constructs positive queue capacity `Limits`.
+
+ Returns `Error(InvalidItemLimit)` when `items <= 0`, or
+ `Error(InvalidByteLimit)` when `bytes <= 0`.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/overload
+ import beryl/wire
+
+ let assert Ok(router_limits) =
+   overload.limits(items: 512, bytes: 4_194_304)
+ let _app_config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_router_queue_limits(router_limits)
+ ```
 
 <div class="api-entry-anchor" id="api-function-max_bytes" aria-hidden="true"></div>
 
@@ -185,7 +364,7 @@ Construct finite limits. Zero does not disable queue admission.
 pub fn max_bytes(Limits) -> Int
 ```
 
-Maximum accounted payload bytes.
+Returns the maximum byte total in `limits`.
 
 <div class="api-entry-anchor" id="api-function-max_items" aria-hidden="true"></div>
 
@@ -195,7 +374,7 @@ Maximum accounted payload bytes.
 pub fn max_items(Limits) -> Int
 ```
 
-Maximum outstanding items.
+Returns the maximum item count in `limits`.
 
 <div class="api-entry-anchor" id="api-function-shared_limits" aria-hidden="true"></div>
 
@@ -205,7 +384,8 @@ Maximum outstanding items.
 pub fn shared_limits() -> Limits
 ```
 
-Default router or presence mutation limits.
+Returns the default limits for shared queues such as the router and
+ presence queues: `4096` items and `33_554_432` bytes (32 MiB).
 
 <div class="api-entry-anchor" id="api-function-socket_limits" aria-hidden="true"></div>
 
@@ -215,7 +395,8 @@ Default router or presence mutation limits.
 pub fn socket_limits() -> Limits
 ```
 
-Default socket limits, including suspended work and pending reports.
+Returns the default limits for per-socket queues: `1024` items and
+ `8_388_608` bytes (8 MiB).
 
 <div class="api-entry-anchor" id="api-function-worker_limits" aria-hidden="true"></div>
 
@@ -225,4 +406,5 @@ Default socket limits, including suspended work and pending reports.
 pub fn worker_limits() -> Limits
 ```
 
-Default topic-worker input limits.
+Returns the default limits for channel worker queues: `256` items and
+ `8_388_608` bytes (8 MiB).

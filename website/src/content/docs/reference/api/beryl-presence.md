@@ -1,6 +1,6 @@
 ---
 title: "beryl/presence"
-description: "Distributed presence tracking with a CRDT"
+description: "CRDT-backed distributed presence tracking with lock-free ETS reads and `pg`-based PubSub replication."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,18 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Distributed presence tracking with a CRDT
+CRDT-backed distributed presence tracking with lock-free ETS reads and
+ `pg`-based PubSub replication.
+
+ Start a presence actor under supervision with `supervised` and pass the
+ returned `Presence` handle to `beryl.with_presence_handle` (for declarative
+ `PresenceTrack`/`PresenceUntrack` socket effects and `beryl/channel`
+ `on_presence` observers) or call `track`, `update`, `untrack`,
+ `untrack_all`, `list`, `get_by_key`, and `count` directly.
+
+ `Presence` handles are bound to the BEAM node that created them: reads
+ query an actor-owned ETS table directly and fail with `Error(Nil)` if the
+ actor stops or if the handle is used from another node.
 
  This module wraps the pure `lattice_presence/presence_state` CRDT in an
  OTP actor that:
@@ -51,25 +62,23 @@ Distributed presence tracking with a CRDT
  ## Example
 
  ```gleam
- let assert Ok(pubsub_handle) = pubsub.start(pubsub.default_config())
- let config =
-   presence.default_config("node1")
-   |> presence.with_pubsub(pubsub_handle)
-   |> presence.with_broadcast_interval(1500)
- let #(presence_handle, presence_specification) = presence.child_spec(config)
- let assert Ok(_root) =
+ import beryl
+ import beryl/presence
+ import beryl/wire
+ import gleam/otp/static_supervisor
+
+ let #(presence_handle, presence_spec) =
+   presence.default_config("node_a")
+   |> presence.supervised
+
+ let _beryl_config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_presence_handle(presence: presence_handle)
+
+ let assert Ok(_supervisor) =
    static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(presence_specification)
+   |> static_supervisor.add(presence_spec)
    |> static_supervisor.start()
- let ref =
-   presence.track(
-     presence_handle,
-     "room:lobby",
-     "user:1",
-     "socket-1",
-     meta,
-   )
- let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
  ```
 
 <nav class="api-symbol-index" aria-label="Module contents">
@@ -90,7 +99,6 @@ Distributed presence tracking with a CRDT
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
   <ul>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
 <li><a href="#api-function-count"><code>count</code></a></li>
 <li><a href="#api-function-default_config"><code>default_config</code></a></li>
 <li><a href="#api-function-diff"><code>diff</code></a></li>
@@ -101,6 +109,7 @@ Distributed presence tracking with a CRDT
 <li><a href="#api-function-get_by_key"><code>get_by_key</code></a></li>
 <li><a href="#api-function-list"><code>list</code></a></li>
 <li><a href="#api-function-queue_snapshot"><code>queue_snapshot</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
 <li><a href="#api-function-track"><code>track</code></a></li>
 <li><a href="#api-function-untrack"><code>untrack</code></a></li>
 <li><a href="#api-function-untrack_all"><code>untrack_all</code></a></li>
@@ -138,10 +147,11 @@ Configuration for starting presence.
 pub type Diff
 ```
 
-An opaque diff representing presence joins and leaves grouped by topic.
+Opaque set of presence joins and leaves grouped by topic, tagged with a
+ `DiffScope`.
 
- beryl passes this value to `Config.on_diff`.
- `beryl.broadcast_presence_diff` preserves its delivery scope automatically.
+ Delivered to `with_on_diff` callbacks and accepted by
+ `beryl.broadcast_presence_diff` and `beryl/presence/wire.encode_diff`.
 
 <div class="api-entry-anchor" id="api-type-diffscope" aria-hidden="true"></div>
 
@@ -154,7 +164,8 @@ pub type DiffScope {
 }
 ```
 
-The audience for a presence diff.
+Broadcast scope for a `Diff`, indicating whether connected peers on remote
+ nodes still need to receive the change.
 
 #### Constructors
 
@@ -164,8 +175,8 @@ The audience for a presence diff.
 Cluster
 ```
 
-Application mutations and explicitly constructed diffs may be broadcast
- to the cluster.
+Change originated locally (or via `diff`); broadcast across the cluster
+ when PubSub is configured.
 
 ##### `LocalNode`
 
@@ -197,6 +208,27 @@ One topic's presence stream, delivered by `channel.on_presence`.
  changes merged from other nodes. Apply leaves before joins; a metadata
  update contains both the old entry's leave and the new entry's join.
 
+#### Constructors
+
+##### `Snapshot`
+
+```gleam
+Snapshot(entries: List(PresenceEntry))
+```
+
+Initial full list of visible entries for the subscribed topic.
+
+##### `Changed`
+
+```gleam
+Changed(
+  joins: List(PresenceEntry),
+  leaves: List(PresenceEntry)
+)
+```
+
+Incremental batch of entries that joined or left the subscribed topic.
+
 <div class="api-entry-anchor" id="api-type-message" aria-hidden="true"></div>
 
 ### `Message`
@@ -205,7 +237,7 @@ One topic's presence stream, delivered by `channel.on_presence`.
 pub type Message
 ```
 
-Messages that the presence actor handles.
+Opaque actor message type for a supervised `Presence` worker.
 
 <div class="api-entry-anchor" id="api-type-presence" aria-hidden="true"></div>
 
@@ -221,14 +253,33 @@ A running Presence instance.
  the runtime representation. It contains the actor's stable registered
  subject and the name of its actor-owned ETS read model.
 
+ #### Mutation errors
+
+ Synchronous mutations return `overload.CallError` values:
+
+ - `AdmissionRejected(reason)` when queue lookup or admission fails. The
+   reason is `Unavailable`, `Closed`, `Overloaded(boundary)`, or
+   `ItemTooLarge(boundary)`.
+ - `RequestTimedOut` when the actor does not reply within the configured
+   timeout. Pending work is cancelled, but a running mutation may complete.
+ - `OwnerUnavailable` when the queue owner exits while the caller waits.
+ - `RequestInvalidTimeout(value)` when the configured timeout is outside
+   1..4_294_967_295 ms. No request is constructed or admitted.
+
+ An actor that is already unavailable can cause
+ `AdmissionRejected(Unavailable)` during queue lookup.
+ `track` wraps call errors in `TrackRequestFailed`, and `update` wraps them
+ in `RequestFailed`. `untrack` and `untrack_all` return call errors directly.
+ `track` and `update` also return their documented mutation-specific errors.
+
  #### Node affinity
 
  The stable registered subject and ETS read model are resolved on the
- caller's node. Keep a `Presence` handle on the node where its child
- specification runs. From another BEAM node, synchronous mutations
- (`track`, `update`, `untrack`, and `untrack_all`) cannot reach the owning
- actor and return typed call errors, while `list`, `get_by_key`, and `count`
- return `Error(Nil)` because the read model is unavailable. Use PubSub
+ caller's node, after checking the handle's origin. Keep a `Presence` handle
+ on the node where its child specification runs. From another BEAM node,
+ synchronous mutations (`track`, `update`, `untrack`, and `untrack_all`)
+ return typed unavailable errors. Reads (`list`, `get_by_key`, and `count`)
+ return `Error(Nil)` without reading a local namesake. Use PubSub
  replication (`with_pubsub`) to share presence state across nodes instead of
  moving the handle itself.
 
@@ -241,15 +292,18 @@ pub type PresenceEntry {
   PresenceEntry(
     session_id: String,
     key: String,
-    meta: json.Json
+    metadata: json.Json
   )
 }
 ```
 
-A presence entry returned from queries and diff accessors.
+A single tracked presence record on a topic.
 
- This type is transparent. Callers can inspect query results and construct
- entries for `diff`.
+ - `session_id`: identifier for the owning session or socket.
+ - `key`: logical presence key (such as a user ID); multiple sessions can
+   share a key.
+ - `metadata`: JSON metadata stored for this entry; when tracked as a JSON
+   object, beryl injects a unique `"phx_ref"` string field.
 
 <div class="api-entry-anchor" id="api-type-presencetrackerror" aria-hidden="true"></div>
 
@@ -259,6 +313,7 @@ A presence entry returned from queries and diff accessors.
 pub type PresenceTrackError {
   TrackRequestFailed(overload.CallError)
   TrackInvalidCrdtState
+  TrackInvalidMetadata
 }
 ```
 
@@ -272,7 +327,7 @@ Errors from tracking a presence.
 TrackRequestFailed(overload.CallError)
 ```
 
-Admission failed, the actor exited, or the request timed out.
+The timeout was invalid, admission failed, the actor exited, or the request timed out.
 
 ##### `TrackInvalidCrdtState`
 
@@ -280,7 +335,15 @@ Admission failed, the actor exited, or the request timed out.
 TrackInvalidCrdtState
 ```
 
-The CRDT did not expose its local clock after joining. Nothing changed.
+The underlying CRDT state was missing the local replica clock after join.
+
+##### `TrackInvalidMetadata`
+
+```gleam
+TrackInvalidMetadata
+```
+
+Metadata is invalid JSON or an object field exceeds 64 nested containers. Nothing changed.
 
 <div class="api-entry-anchor" id="api-type-presenceupdateerror" aria-hidden="true"></div>
 
@@ -288,9 +351,10 @@ The CRDT did not expose its local clock after joining. Nothing changed.
 
 ```gleam
 pub type PresenceUpdateError {
-  UnknownRef(ref: String)
+  UnknownReference(reference: String)
   RequestFailed(overload.CallError)
   UpdateInvalidCrdtState
+  UpdateInvalidMetadata
 }
 ```
 
@@ -298,13 +362,22 @@ Errors from an update to a tracked presence.
 
 #### Constructors
 
-##### `UnknownRef`
+##### `UnknownReference`
 
 ```gleam
-UnknownRef(ref: String)
+UnknownReference(reference: String)
 ```
 
-The ref is unknown, already removed, or was not returned by `track`.
+`reference` was not found or belongs to a runtime-owned presence entry
+ rather than a public `track` call.
+
+##### `RequestFailed`
+
+```gleam
+RequestFailed(overload.CallError)
+```
+
+The timeout was invalid, queue lookup or admission failed, the actor exited, or the request timed out.
 
 ##### `UpdateInvalidCrdtState`
 
@@ -312,23 +385,17 @@ The ref is unknown, already removed, or was not returned by `track`.
 UpdateInvalidCrdtState
 ```
 
-The CRDT did not expose its local clock after joining. The old ref remains valid.
+The CRDT did not expose its local clock after joining. The old reference remains valid.
 
-## Functions
-
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
-
-### `child_spec`
+##### `UpdateInvalidMetadata`
 
 ```gleam
-pub fn child_spec(Config) -> #(Presence, supervision.ChildSpecification(process.Subject(Message)))
+UpdateInvalidMetadata
 ```
 
-Build the supervised presence actor.
+Metadata is invalid JSON or an object field exceeds 64 nested containers. The old reference remains valid.
 
- Add the returned child specification to your application's supervisor.
- The returned handle is name-backed and works again after a supervised
- restart. A restart resets the in-memory presence entries and tracking refs.
+## Functions
 
 <div class="api-entry-anchor" id="api-function-count" aria-hidden="true"></div>
 
@@ -366,12 +433,32 @@ Count presences in a topic.
 pub fn default_config(String) -> Config
 ```
 
-Default configuration (no PubSub).
+Returns the default `Config` for a presence replica named `replica`.
 
- The repair interval defaults to 1500 ms. Adding `with_pubsub` enables an
- initial snapshot request and periodic repair, even without local changes.
- Without PubSub, the interval is unused. A non-positive interval disables
- periodic requests, but the initial exchange and replies remain enabled.
+ Each actor start mints a unique CRDT incarnation from `replica` so restarts
+ do not collide with clocks remembered by peers. Use distinct base replica
+ names across nodes in the same cluster.
+
+ Defaults:
+ - `pubsub`: `None` (single-node only)
+ - `broadcast_interval_ms`: `1500`
+ - `call_timeout_ms`: `5000`
+ - `on_diff`: `None`
+ - `queue_limits`: `overload.shared_limits()`
+ - `telemetry`: `False`
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/pubsub
+
+ let config =
+   presence.default_config("node_a")
+   |> presence.with_pubsub(pubsub.default_config())
+   |> presence.with_broadcast_interval(2000)
+   |> presence.with_on_diff(fn(_diff) { Nil })
+ ```
 
 <div class="api-entry-anchor" id="api-function-diff" aria-hidden="true"></div>
 
@@ -402,7 +489,8 @@ pub fn diff_joins(
 ) -> List(PresenceEntry)
 ```
 
-Return presence joins for a topic in this diff.
+Returns the joined `PresenceEntry` list for `topic` in `diff`, or `[]` if
+ none.
 
 <div class="api-entry-anchor" id="api-function-diff_leaves" aria-hidden="true"></div>
 
@@ -415,7 +503,8 @@ pub fn diff_leaves(
 ) -> List(PresenceEntry)
 ```
 
-Return presence leaves for a topic in this diff.
+Returns the departed `PresenceEntry` list for `topic` in `diff`, or `[]` if
+ none.
 
 <div class="api-entry-anchor" id="api-function-diff_scope" aria-hidden="true"></div>
 
@@ -443,7 +532,8 @@ Return where this diff may be delivered.
 pub fn diff_topics(Diff) -> List(String)
 ```
 
-List topics touched by this diff.
+Returns the deduplicated list of topics appearing in `diff`'s joins or
+ leaves.
 
 <div class="api-entry-anchor" id="api-function-get_by_key" aria-hidden="true"></div>
 
@@ -492,6 +582,16 @@ List all presences for a topic.
  from a process on another BEAM node than the one it was started on (see
  the node affinity note on `Presence`).
 
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import beryl/presence/wire as presence_wire
+
+ let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
+ let _payload = presence_wire.encode_state(entries)
+ ```
+
 <div class="api-entry-anchor" id="api-function-queue_snapshot" aria-hidden="true"></div>
 
 ### `queue_snapshot`
@@ -501,6 +601,36 @@ pub fn queue_snapshot(Presence) -> Result(overload.Occupancy, overload.Admission
 ```
 
 Read mutation and reserved-cleanup accounting without waiting for the actor.
+
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised(Config) -> #(Presence, supervision.ChildSpecification(process.Subject(Message)))
+```
+
+Build the supervised presence actor.
+
+ Add the returned child specification to your application's supervisor.
+ The returned handle is name-backed and works again after a supervised
+ restart. A restart resets the in-memory presence entries and tracking references.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import gleam/otp/static_supervisor
+
+ let #(presence_handle, presence_spec) =
+   presence.default_config("node_a")
+   |> presence.supervised
+
+ let assert Ok(_supervisor) =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(presence_spec)
+   |> static_supervisor.start()
+ ```
 
 <div class="api-entry-anchor" id="api-function-track" aria-hidden="true"></div>
 
@@ -521,18 +651,37 @@ Track a presence in a topic.
  `session_id` identifies the session, such as a socket, that owns this
  presence. `untrack_all` matches this value when the session disconnects.
 
- Returns a server-generated tracking ref. It is an opaque, unique handle for
- this presence. Pass it to `untrack` to remove this entry. The ref is not
+ Returns a server-generated tracking reference. It is an opaque, unique handle for
+ this presence. Pass it to `untrack` to remove this entry. The reference is not
  the session ID. The presence actor creates it, and it is meaningful only
- to that actor. The ref is also merged into object metas as `phx_ref` for
+ to that actor. The reference is also merged into object metas as `phx_ref` for
  Phoenix client compatibility.
 
- Returns a typed call error on admission failure, owner exit, or timeout
- (5 seconds by default). A timeout cancels pending work, but a running
- mutation may still complete.
+ Returns `TrackRequestFailed` with `RequestInvalidTimeout`, `AdmissionRejected`,
+ `OwnerUnavailable`, or `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
+ The timeout is 5 seconds by default. A timeout cancels pending work, but a
+ running mutation may still complete.
 
- `TrackRequestFailed` wraps the call error. `TrackInvalidCrdtState` means the
- CRDT local-clock lookup failed; no entry, diff, or read-model change was made.
+ `TrackInvalidCrdtState` means the CRDT local-clock lookup failed; no entry,
+ diff, or read-model change was made.
+ `TrackInvalidMetadata` means an object field exceeds 64 nested containers.
+ The mutation is rejected before publishing any entry or diff.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import gleam/json
+
+ let assert Ok(ref) =
+   presence.track(
+     presence_handle,
+     "room:lobby",
+     "user:42",
+     "session-1",
+     json.object([#("status", json.string("online"))]),
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-untrack" aria-hidden="true"></div>
 
@@ -545,11 +694,14 @@ pub fn untrack(
 ) -> Result(Nil, overload.CallError)
 ```
 
-Untrack a specific presence using the ref returned by `track`.
+Untrack a specific presence using the reference returned by `track`.
 
- Removing an unknown or already-removed ref is a harmless no-op.
+ Only entries created by public `track` or `update` can be removed here.
+ An unknown, already-removed, or runtime-owned reference is a no-op that returns
+ `Ok(Nil)`. Use runtime presence effects to remove runtime-owned entries.
 
- Returns a typed call error on admission failure, owner exit, or timeout.
+ Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+ directly. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
 
 <div class="api-entry-anchor" id="api-function-untrack_all" aria-hidden="true"></div>
@@ -569,7 +721,8 @@ Untrack all presences locally tracked for a session, such as when a socket
  Replicated entries owned by another presence actor are not removed, even
  when they use the same session ID.
 
- Returns a typed call error on admission failure, owner exit, or timeout.
+ Returns `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or `RequestTimedOut`
+ directly. See **Mutation errors** on `Presence` for details.
  A timeout cancels pending work, but a running mutation may still complete.
 
 <div class="api-entry-anchor" id="api-function-update" aria-hidden="true"></div>
@@ -584,20 +737,37 @@ pub fn update(
 ) -> Result(String, PresenceUpdateError)
 ```
 
-Replace the meta of a presence created by `track`.
+Replace the metadata of a presence created by `track`.
 
- One diff contains the old ref's leave and the new ref's join. Subscribers
+ One diff contains the old reference's leave and the new reference's join. Subscribers
  do not observe an intermediate state without the presence key. Other
- tracked refs for the same key do not change.
+ tracked references for the same key do not change.
 
- Returns the replacement ref, which must be used for subsequent `update`
- or `untrack` calls. Returns `Error(UnknownRef(ref))` when `ref` is
+ Returns the replacement reference, which must be used for subsequent `update`
+ or `untrack` calls. Returns `Error(UnknownReference(reference))` when `reference` is
  unknown, already removed, or belongs to the internal runtime.
 
- `RequestFailed` wraps admission, owner-exit, and timeout errors. A timeout
- cancels pending work, but a running mutation may still complete.
+ `RequestFailed` wraps `RequestInvalidTimeout`, `AdmissionRejected`, `OwnerUnavailable`, or
+ `RequestTimedOut`. See **Mutation errors** on `Presence` for details.
+ A timeout cancels pending work, but a running mutation may still complete.
  `UpdateInvalidCrdtState` means the CRDT local-clock lookup failed. The old
- entry and ref remain unchanged, and no diff is emitted.
+ entry and reference remain unchanged, and no diff is emitted.
+ `UpdateInvalidMetadata` means an object field exceeds 64 nested containers.
+ The old entry and reference remain unchanged, and no diff is emitted.
+
+ #### Examples
+
+ ```gleam
+ import beryl/presence
+ import gleam/json
+
+ let assert Ok(_updated_ref) =
+   presence.update(
+     presence_handle,
+     ref,
+     json.object([#("status", json.string("away"))]),
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_broadcast_interval" aria-hidden="true"></div>
 
@@ -612,9 +782,9 @@ pub fn with_broadcast_interval(
 
 Set how often presence requests full snapshots from its PubSub peers.
 
- Requests run at startup and every `interval_ms` thereafter, including when
- no application state changes. Lost requests or replies are retried on later
- ticks. The default is 1500 ms; this is a repair cadence, not a convergence
+ Requests run at startup and every `interval_milliseconds` thereafter,
+ including when no application state changes. Lost requests or replies are
+ retried on later ticks. The default is 1500 ms; this is a repair cadence, not a convergence
  deadline. Delivery, membership propagation, and actor work can delay repair.
 
  A non-positive value disables periodic requests, not the initial request or
@@ -634,9 +804,15 @@ pub fn with_call_timeout(
 Set the timeout for synchronous presence mutations, in milliseconds.
 
  This timeout applies to `track`, `update`, `untrack`, and `untrack_all`. These
- functions return typed timeout errors if the actor does not reply in time.
+ functions return `RequestTimedOut` if the actor does not reply in time.
+ `track` wraps it in `TrackRequestFailed`, and `update` in `RequestFailed`.
  Pending work is cancelled, but running mutations may still complete.
  The default is 5000 ms.
+
+ The supported range is 1..4_294_967_295 ms. Other values are retained in
+ the configuration. Mutations return `RequestInvalidTimeout(value)` before
+ queue lookup, request construction, or admission. `track` wraps this error
+ in `TrackRequestFailed`, and `update` in `RequestFailed`.
 
 <div class="api-entry-anchor" id="api-function-with_on_diff" aria-hidden="true"></div>
 
@@ -661,27 +837,30 @@ Set the callback for diffs from local changes, remote merges, or replica
 
  The callback runs synchronously on the presence actor, for both local
  mutations (`track`/`update`/`untrack`/`untrack_all`, and the asynchronous
- mutations the runtime issues for presence effects) and remote merges,
- before the affected topics' read-model snapshots are (re)published and
+ mutations the runtime issues for presence effects),
+ before the affected topics' read-model snapshots are published and
  before the triggering call replies or the mutation is acknowledged.
- This ordering is the same for local and remote diffs.
+ Remote merges and replica availability changes publish the affected
+ snapshots before invoking the callback. If publication fails, the actor
+ stops without invoking the callback or notifying observers.
 
  If the callback reads presence state through the same
  `Presence` handle (`list`, `get_by_key`, `count`) for a topic this diff
- changes, it observes the *previous* snapshot. It does not observe the
- snapshot that the diff will produce. Read the entries and counts you need
+ changes, it observes the *previous* snapshot for a local mutation, and the
+ new snapshot for a remote merge or availability change. Read the entries
+ and counts you need
  directly from the `Diff` argument (via
  `diff_joins`/`diff_leaves`) instead of re-reading through `presence`
  inside the callback.
 
  Keep the callback fast and non-blocking. It runs on the actor process.
- A slow or blocking callback delays that topic's read-model publish,
+ A slow or blocking callback delays a local mutation's read-model publish,
  the reply to (or acknowledgement of) the mutating operation, and every
  other message behind it in the actor's mailbox. Concurrent
  `list`/`get_by_key`/`count` calls from other processes do not use the
  mailbox and are not delayed. A socket with an active presence effect waits
  for the callback. Callers of synchronous mutations also wait for their
- replies. Enqueue a small message to a bounded application-owned worker and
+ replies. Enqueue a small message to an application-owned worker with a queue limit and
  return. Do not make network calls or synchronously mutate the same presence
  actor from this callback.
 
@@ -703,7 +882,7 @@ Set the callback for diffs from local changes, remote merges, or replica
 ```gleam
 pub fn with_pubsub(
   Config,
-  pubsub.PubSub(SyncPayload)
+  pubsub.PubsubConfig
 ) -> Config
 ```
 
@@ -714,6 +893,13 @@ Enable PubSub replication for presence.
  broadcasts. Different topics do not isolate incompatible payload types.
  The PubSub same-scope caller obligation also applies to presence; its
  envelope version is not runtime validation of arbitrary BEAM terms.
+
+ Pass a `pubsub.PubsubConfig`, not a running PubSub handle. Presence starts
+ or attaches to this scope in each actor initializer and rejoins after a
+ supervised restart, including after registry replacement. The original
+ `Presence` handle works again; local entries and references reset on restart.
+ Application-held stale PubSub handles remain invalid. No application type
+ annotation for the internal replication payload is needed.
 
  Remote visibility follows monitored actor ownership and the local `pg`
  membership view. Actor exit, node disconnection, or membership loss hides
@@ -757,4 +943,5 @@ Bound queued and executing local mutations. Replication is not admitted here.
 pub fn with_telemetry(Config) -> Config
 ```
 
-Emit local mutation queue occupancy and overload events.
+Enables `:telemetry` event emission for the presence actor and its work
+ queue.

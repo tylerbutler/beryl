@@ -1,6 +1,6 @@
 ---
 title: beryl
-description: Type-safe real-time channels and presence for Gleam.
+description: Type-safe real-time channels and presence for Gleam, compatible with Phoenix clients.
 # Override the computed "beryl | beryl" tab title on the one page where the
 # page title and site title are the same word.
 head:
@@ -8,12 +8,12 @@ head:
     content: "beryl — type-safe real-time channels for Gleam"
 template: splash
 hero:
-  tagline: Type-safe real-time channels and presence for Gleam, targeting the Erlang (BEAM) runtime.
+  tagline: Type-safe real-time channels and presence for Gleam, compatible with Phoenix clients. Runs on the Erlang (BEAM) runtime.
   image:
     file: ../../assets/beryl.webp
   actions:
-    - text: Quick Start
-      link: /quick-start/
+    - text: Build a live poll
+      link: /tutorial/
       icon: right-arrow
       variant: primary
     - text: What is beryl?
@@ -51,7 +51,7 @@ import { Aside } from '@astrojs/starlight/components';
   .beryl-path li:first-child {
     border-top: none;
   }
-  /* Real ordered sequence, so the leading numeral carries information. */
+  /* Real ordered sequence, so the leading numeral means something. */
   .beryl-path li::before {
     content: counter(step, decimal-leading-zero);
     position: absolute;
@@ -91,20 +91,19 @@ import { Aside } from '@astrojs/starlight/components';
 <div class="beryl-path">
 	<ol>
 		<li>
-			<h3>Install beryl</h3>
-			<p>Install beryl packages from GitHub. Add beryl and one WebSocket transport as Git dependencies. The beryl package includes the channel layer.</p>
-			<p class="beryl-path__cmd"><code>gleam deps download</code></p>
+			<h3>Run the live poll</h3>
+			<p>Download the live-poll app and try real-time voting, presence tracking, and scheduled closing across two browser tabs.</p>
+			<a class="beryl-path__go" href="/quick-start/">Run the live poll →</a>
+		</li>
+		<li>
+			<h3>Learn how it works</h3>
+			<p>Build the same app across five runnable checkpoints: join a channel, broadcast votes, track live viewers with presence, add timers and a second channel, and supervise the tree.</p>
+			<a class="beryl-path__go" href="/tutorial/">Build a live poll →</a>
+		</li>
+		<li>
+			<h3>Build your own app</h3>
+			<p>Add beryl and the Ewe transport to your project. Use the <a href="/guides/channels/">channel guide</a> for handlers and actions, or adapt a <a href="/examples/">complete example</a>. Coming from <a href="/guides/coming-from-elm-and-lustre/">Elm or Lustre</a> or <a href="/guides/coming-from-phoenix/">Phoenix</a>? Start with the side-by-side concept map.</p>
 			<a class="beryl-path__go" href="/installation/">Installation guide →</a>
-		</li>
-		<li>
-			<h3>Build your first socket app</h3>
-			<p>Write a channel handler. Connect the WebSocket transport and a Phoenix JS client. If you want to control routing, <a href="/choosing-an-api/">compare the two APIs</a>.</p>
-			<a class="beryl-path__go" href="/quick-start/">Open the Quick Start →</a>
-		</li>
-		<li>
-			<h3>Run an example</h3>
-			<p>Use a complete example. Then read the <a href="/guides/channels/">channel guide</a> or the <a href="/reference/api/beryl-channel/">API reference</a>.</p>
-			<a class="beryl-path__go" href="/examples/">View examples →</a>
 		</li>
 	</ol>
 </div>
@@ -241,7 +240,7 @@ import { Aside } from '@astrojs/starlight/components';
 	</article>
 	<article class="beryl-feature">
 		<h3>Use Phoenix clients</h3>
-		<p>Use beryl's Phoenix codec with Phoenix client libraries. Mist and Ewe connect beryl to a WebSocket server. Phoenix users can <a href="/guides/coming-from-phoenix/">compare the concepts</a>.</p>
+		<p>Use beryl's Phoenix codec with Phoenix client libraries. The examples use Ewe for WebSockets; you can also use Mist. Phoenix users can <a href="/guides/coming-from-phoenix/">compare the concepts</a>.</p>
 		<a class="beryl-feature__link" href="/guides/websocket/">WebSocket guide →</a>
 	</article>
 </div>

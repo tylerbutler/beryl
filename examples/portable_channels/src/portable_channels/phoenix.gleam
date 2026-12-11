@@ -10,7 +10,7 @@ import roost/frame
 /// A client frame after Roost has validated its framing.
 pub type Inbound {
   Inbound(
-    join_ref: Option(String),
+    join_reference: Option(String),
     ref: Option(String),
     topic: String,
     event: String,
@@ -22,12 +22,12 @@ pub type Inbound {
 pub fn decode(data: frame.WireData) -> Result(Inbound, frame.DecodeError) {
   use incoming <- result.try(roost.decode(data, frame.ClientToServer))
   case incoming {
-    frame.Push(join_ref, ref, topic, event, payload) -> {
+    frame.Push(join_reference, ref, topic, event, payload) -> {
       let payload = case payload {
         frame.JsonPayload(value) -> value
         frame.BinaryPayload(value) -> dynamic.bit_array(value)
       }
-      Ok(Inbound(join_ref, ref, topic, event, payload))
+      Ok(Inbound(join_reference, ref, topic, event, payload))
     }
     frame.Reply(..) | frame.Broadcast(..) ->
       Error(frame.InvalidFormat("Expected a client push"))
@@ -36,21 +36,21 @@ pub fn decode(data: frame.WireData) -> Result(Inbound, frame.DecodeError) {
 
 /// Encode a logical server event using Roost.
 pub fn encode(
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   topic: String,
   event: String,
   payload: json.Json,
 ) -> Result(frame.WireData, frame.EncodeError) {
   roost.encode(
-    frame.Push(join_ref, ref, topic, event, frame.JsonPayload(payload)),
+    frame.Push(join_reference, ref, topic, event, frame.JsonPayload(payload)),
     frame.ServerToClient,
   )
 }
 
 /// Encode a reply, retaining the optional wire references.
 pub fn reply(
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   topic: String,
   succeeded: Bool,
@@ -63,12 +63,18 @@ pub fn reply(
   case ref {
     Some(ref) ->
       roost.encode(
-        frame.Reply(join_ref, ref, topic, status, frame.JsonPayload(payload)),
+        frame.Reply(
+          join_reference,
+          ref,
+          topic,
+          status,
+          frame.JsonPayload(payload),
+        ),
         frame.ServerToClient,
       )
     None ->
       encode(
-        join_ref,
+        join_reference,
         None,
         topic,
         frame.reply_event,

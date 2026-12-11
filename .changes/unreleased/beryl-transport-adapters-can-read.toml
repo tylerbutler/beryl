@@ -1,0 +1,6 @@
+package = "beryl"
+kind = "Added"
+body = """
+#### Transport adapters can read the admitted runtime owner.
+
+The public transport server SPI exposes `admitted_runtime` on initialized connection state. It returns the exact runtime PID only after successful admission, so adapters can monitor that owner without a second runtime lookup."""

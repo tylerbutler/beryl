@@ -2,8 +2,8 @@
 ////
 //// Every scenario in this module is written **once** and run by
 //// [`wire_matrix.compare`](./wire_matrix.html) against two systems that
-//// implement the same application contract: a raw `beryl.child_spec`
-//// with a hand-written `update`, and a `channel.child_spec` with a
+//// implement the same application contract: a raw `beryl.supervised`
+//// with a hand-written `update`, and a `channel.supervised` with a
 //// handler table. Both are driven through the same public transport SPI and
 //// share one `beryl.Config`, so the only variable is the dispatch layer.
 ////
@@ -41,7 +41,7 @@ pub fn a_join_is_accepted_with_the_same_reply_test() -> Nil {
       reply
     })
 
-  reply.join_ref |> should.equal(Some("jr-1"))
+  reply.join_reference |> should.equal(Some("jr-1"))
   reply.ref |> should.equal(Some("r-1"))
   reply.topic |> should.equal(lobby)
   reply.event |> should.equal(matrix.reply_event())
@@ -110,7 +110,7 @@ pub fn a_message_reply_is_identical_test() -> Nil {
     })
 
   // Phoenix echoes the channel's join_ref on event replies.
-  reply.join_ref |> should.equal(Some("jr-1"))
+  reply.join_reference |> should.equal(Some("jr-1"))
   reply.ref |> should.equal(Some("r-2"))
   reply.event |> should.equal(matrix.reply_event())
   reply.payload
@@ -151,7 +151,7 @@ pub fn a_server_push_is_identical_test() -> Nil {
     })
 
   // A push is unsolicited: no join_ref and no ref, like Phoenix.
-  pushed.join_ref |> should.equal(None)
+  pushed.join_reference |> should.equal(None)
   pushed.ref |> should.equal(None)
   pushed.topic |> should.equal(lobby)
   pushed.event |> should.equal("pushed")
@@ -223,7 +223,7 @@ pub fn a_heartbeat_is_answered_identically_test() -> Nil {
       reply
     })
 
-  reply.join_ref |> should.equal(None)
+  reply.join_reference |> should.equal(None)
   reply.ref |> should.equal(Some("hb-1"))
   reply.topic |> should.equal("phoenix")
   reply.event |> should.equal(matrix.reply_event())
@@ -252,7 +252,7 @@ pub fn a_leave_ends_the_channel_identically_test() -> Nil {
   reply.payload |> should.equal("{\"response\":{},\"status\":\"ok\"}")
   closed.event |> should.equal("phx_close")
   closed.topic |> should.equal(lobby)
-  closed.join_ref |> should.equal(Some("jr-1"))
+  closed.join_reference |> should.equal(Some("jr-1"))
   closed.payload |> should.equal("{}")
 }
 

@@ -1,0 +1,17 @@
+package = "beryl"
+kind = "Changed"
+body = '''
+#### ETS table builders use Builder and new.
+
+  In `beryl_heirloom`, replace `spec(name, table_type)` with
+  `new(name, table_type)`, and the `Spec` type with `Builder`. The `with_*`
+  functions, `without_heir`, and `create` take a `Builder`. Table defaults
+  and behavior do not change.
+
+  ```gleam
+  heirloom.new("scores", heirloom.Set)
+  |> heirloom.with_access(heirloom.Private)
+  |> heirloom.create
+  ```
+
+'''

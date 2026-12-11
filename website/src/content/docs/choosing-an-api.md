@@ -1,79 +1,105 @@
 ---
 title: Choose an API
-description: Compare beryl's channel handlers and raw dispatch API.
+description: Compare beryl's channel handlers, raw dispatch API, and portable protocol core.
 ---
 
-beryl has one runtime and two ways to program it.
+beryl runs one BEAM socket runtime and gives you two ways to program it.
 
-- **The channel layer** (`beryl/channel`): Register one handler for each topic
-  pattern. Each channel keeps private state and a server-side message type. The
-  layer routes each event to the correct channel. **Use this API by default.**
-- **Raw dispatch** (`beryl`): Define one `init` and `update` pair for
-  the socket system. beryl runs them separately for each connected socket.
-  Match `socket.Input` values and return ordered effects. The channel layer
-  uses this public core API.
+- **The channel layer (`beryl/channel`)**: Register one handler for each topic
+  pattern. Each joined topic runs in its own worker process with private state
+  and its own server-side message type, while the layer routes every event to
+  the handler that owns the topic. **Use this API by default.**
+- **Raw dispatch (`beryl` and `beryl/socket`)**: Define one `init` and `update`
+  pair for each connected socket. Your `update` function pattern-matches every
+  `socket.Input` inside the socket actor and returns an ordered list of
+  `socket.Effect` values.
 
-Both APIs use the same socket processes, message format, presence, PubSub,
-connection limits, and rate limits. They support the same client features.
-The main difference is who routes topics.
+Both APIs share the same socket processes, wire codecs, presence system,
+PubSub fan-out, connection limits, and rate limits, and they look identical to
+clients on the wire. The choice comes down to routing, per-topic isolation,
+and whether your app needs raw binary frames or cross-topic ordering.
 
 ## Choose by app structure
 
-| If your app… | Use |
+| If your app | Use |
 |---|---|
-| serves several topic namespaces on one socket | [Channel layer](/guides/channels/) |
-| is a port of a Phoenix Channels design | [Channel layer](/guides/channels/) |
-| wants colocated per-topic callbacks and state | [Channel layer](/guides/channels/) |
-| consumes channels published by someone else | [Channel layer](/guides/channels/) |
-| serves exactly one topic family | [Raw dispatch](/guides/dispatch/) |
-| needs total control over routing and effect order | [Raw dispatch](/guides/dispatch/) |
-| wants one model that spans every topic on a socket | [Raw dispatch](/guides/dispatch/) |
+| serves several topic namespaces on one socket | [Channel handlers](/guides/channels/) |
+| follows a Phoenix Channels design | [Channel handlers](/guides/channels/) |
+| needs isolated per-topic workers, callbacks, and state | [Channel handlers](/guides/channels/) |
+| combines channel handlers from separate modules or packages | [Channel handlers](/guides/channels/) |
+| serves one topic family with a single socket-wide model | [Raw dispatch](/guides/dispatch/) |
+| needs strict wire ordering across multiple topics in one turn | [Raw dispatch](/guides/dispatch/) |
+| handles undecoded raw binary frames (`socket.Binary`) | [Raw dispatch](/guides/dispatch/) |
 
 ## Compare the APIs
 
 |  | Channel layer | Raw dispatch |
 |---|---|---|
-| Package | `beryl` | `beryl` |
-| Entry point | `channel.child_spec(config, handlers:)` | `beryl.child_spec(config, init:, update:)` |
-| Routing | Handler table, first matching pattern wins | Your `update`, pattern matching on topics |
-| Per-topic state | One private value per joined topic, pruned on close | Your own model; you prune it in the `Closed` branch |
-| Server-side messages | One typed `info` type per channel | One typed `msg` type per socket |
-| Side effects | Ordered `Action(Active)` lists scoped to the channel's topic | `socket.Effect` values naming any topic |
-| Cleanup | `on_terminate` per channel | `socket.Closed(topic, reason)` in your `update` |
-| Cross-topic effects | External `Sockets` APIs only | Direct, in any effect list |
-| Routing code as channels grow | Handler list stays the same shape | More topic families require more branches |
+| Modules | `beryl/channel` | `beryl` and `beryl/socket` |
+| Entry point | `channel.supervised(config, handlers:)` | `beryl.supervised(config, init:, update:)` |
+| Routing | Handler table; the first matching pattern wins | Your `update`, pattern matching on topics |
+| Concurrency and isolation | One supervised worker process per joined topic; sibling topics run concurrently | All topics on a socket run sequentially in the socket actor |
+| Per-topic state | One private value per joined topic, pruned on close | Your own socket model; prune topic entries in `socket.Closed` |
+| Server-side messages | One typed `info` type per channel (`on_info`) | One typed `msg` type per socket (`socket.Info`) |
+| Client commands and presence | Built-in `on_decoded_message` and `on_presence` callbacks | Decode messages and read presence inside `update` |
+| Side effects | Ordered `Action(Active)` and `Action(Closing)` lists scoped to the channel's topic (reply and discard actions follow the supplied `ReplyReference`) | Ordered `socket.Effect` lists targeting any topic |
+| Raw binary frames | Not supported (decoded Phoenix V2 binary pushes arrive as `Message` events) | Supported via `socket.Binary(topic, data)` for codecs without a binary decoder |
+| Cleanup | `on_terminate` runs when a live worker handles the close | `socket.Closed(topic, reason)` in `update` |
+| Cross-topic publishing | External `beryl.Sockets` calls (such as `beryl.broadcast`) | Any topic in the returned `socket.Effect` list |
+| Growth across topic families | Each new topic family adds one handler to the list | Each new topic family adds state, message variants, and router branches |
 
 ## Use channel handlers for separate topic features
 
-To add a topic family to raw dispatch, extend the socket model and message
-union. Then add router branches. With the channel layer, add one handler to the
-list.
+Adding a topic family to raw dispatch means extending the socket model,
+expanding the message union, and updating every routing branch. With
+`beryl/channel`, you add one handler to the list instead. Each channel keeps
+its own private state and server-side message type, so unrelated features never
+need a shared `Model` or `Message`.
 
-The layer gives each channel a private state type and server-side message type.
-Unrelated channels do not need a shared `Model` or `Message`.
+Running each joined topic in its own worker also isolates faults and slow work.
+If one topic's callback takes longer than expected or crashes, sibling topics
+on the same socket keep running, and action lists preserve wire order within
+each topic.
 
 ## Use raw dispatch for socket-wide control
 
-One `update` sees all events for a socket. An event on one topic can broadcast
-on another topic in the same ordered effect list. Channel actions apply only to
-their own topic. Use the `Sockets` handle for cross-topic publishing.
+Raw dispatch gives one `update` function full visibility over every event on a
+socket. Because all topics on that socket run in the same actor, a single turn
+can update shared state and broadcast to two topics in one guaranteed wire
+order. Channel actions target only their own topic, so cross-topic broadcasts
+go through the `beryl.Sockets` handle instead.
 
-Raw dispatch has fewer concepts: no handler table and no routing rules other
-than the ones you write.
+Raw dispatch is also the path for codecs without a binary decoder that deliver
+raw `socket.Binary` frames, since `beryl/channel` does not expose a raw binary
+callback. If your app has one topic family and no need for a handler table,
+raw dispatch keeps every routing rule in plain Gleam pattern matches.
 
-## Use one API for each socket endpoint
+## Use one API per socket endpoint
 
-Select one API for each socket endpoint. The channel layer owns the
-socket-level model and message type. This design lets each channel keep private
-state. Do not embed a channel system in a hand-written `update`. Different
-endpoints can use different APIs and share presence, PubSub, and group actors.
+Pick one API for each `beryl.Sockets` endpoint. `channel.supervised` and
+`beryl.supervised` select different dispatch modes on the runtime: the channel
+layer spawns per-topic workers rather than driving a socket-wide `update`, so
+you cannot mix channel handlers inside a hand-written `update` on the same
+endpoint. Separate endpoints in the same application can use different APIs
+and still share presence, PubSub, and group actors.
 
-A later migration changes routing code only. Both APIs use the same wire
-format, join rules, presence payloads, and client code.
+Switching from one API to the other later requires rewriting your server
+handlers, not your clients. Both APIs speak the same wire format, join rules,
+and presence payloads.
+
+## Running outside the BEAM
+
+Both APIs above target Erlang/OTP through the `beryl` package. If you are
+hosting Phoenix-compatible channels in JavaScript, a Cloudflare Durable Object,
+or another runtime where your host owns I/O and timers, use the pure
+`beryl_protocol` state machine instead. See
+[Portable channel hosts](/guides/portable-host/) for the host contract and
+recovery rules.
 
 ## Next steps
 
-- [Channels](/guides/channels/) — the full channel-layer guide
-- [Raw Dispatch](/guides/dispatch/) — route socket events in one update function
-- [Quick Start](/quick-start/) — a working server on either layer
-- [Coming from Phoenix](/guides/coming-from-phoenix/) — the concept map for both
+- [Channel handlers](/guides/channels/): build handlers with private state, `on_decoded_message`, and `on_presence`
+- [Raw dispatch](/guides/dispatch/): route socket events and raw binary frames in one `update` function
+- [Build a live poll](/tutorial/): learn channel handlers, presence, and supervision through one runnable app
+- [Coming from Phoenix](/guides/coming-from-phoenix/): map Phoenix Channels onto both APIs
+- [Coming from Elm and Lustre](/guides/coming-from-elm-and-lustre/): map `Model`, `Msg`, `update`, and `Effect` onto both APIs

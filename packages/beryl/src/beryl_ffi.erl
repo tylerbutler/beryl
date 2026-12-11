@@ -1,18 +1,8 @@
 -module(beryl_ffi).
--export([identity/1,
-         logging_debug_enabled/0,
-         string_starts_with/2, stop_supervisor/1, rescue/1,
+-export([logging_debug_enabled/0,
+         rescue/1,
          actor_call/3, with_reply_subject/1,
-         connection_limit_call/3, connection_limit_send/2,
-         connection_limit_checkpoint_supervisor/0,
-         connection_limit_checkpoint_registry_key/2,
-         connection_limit_checkpoint_registry_get/1,
-         connection_limit_checkpoint_registry_put/2,
-         connection_limit_checkpoint_registry_compare_erase/2,
-         pin_subject/1]).
-
-%% Used only after a selector validates the frozen raw PubSub record shape.
-identity(X) -> X.
+         consume_work_available/1]).
 
 logging_debug_enabled() ->
     %% Palabres uses metadata-free logger:log/2, not a module-level macro.
@@ -22,15 +12,20 @@ logging_debug_enabled() ->
         _ -> false
     end.
 
-%% Resolve once and retain the existing subject tag. Sending to this captured
-%% pid after an exit is safe and cannot reach a replacement registered name.
-pin_subject({named_subject, Name}) when is_atom(Name) ->
-    case erlang:whereis(Name) of
-        undefined -> {error, nil};
-        Pid -> {ok, {{subject, Pid, Name}, Pid}}
-    end;
-pin_subject({subject, Pid, _Tag} = Subject) when is_pid(Pid) ->
-    {ok, {Subject, Pid}}.
+%% Receive in the owning actor only. Named subjects use the name as their
+%% envelope tag.
+%% Leave queue notification state and every other runtime message untouched.
+consume_work_available({named_subject, Name}) when is_atom(Name) ->
+    consume_work_available_tag(Name);
+consume_work_available({subject, Owner, Tag}) when Owner =:= self() ->
+    consume_work_available_tag(Tag).
+
+consume_work_available_tag(Tag) ->
+    receive
+        {Tag, work_available} -> consume_work_available_tag(Tag)
+    after 0 ->
+        nil
+    end.
 
 %% Run a callback, converting any crash (error/exit/throw) into an
 %% {error, Description} result so a crashing callback cannot take down the
@@ -113,34 +108,6 @@ stack_path([_ | Rest], Remaining) ->
     [$? | stack_path(Rest, Remaining - 1)];
 stack_path(_, _) -> [].
 
-%% Deactivating the reply alias drops responses that arrive after this call
-%% returns, while the monitor reports limiter death without waiting for timeout.
-connection_limit_call(Subject, Timeout, Request) ->
-    case connection_limit_subject_owner(Subject) of
-        undefined ->
-            {error, call_owner_unavailable};
-        Owner ->
-            Alias = erlang:alias([reply]),
-            Tag = make_ref(),
-            Reply = {subject, Alias, Tag},
-            Monitor = erlang:monitor(process, Owner),
-            try
-                Owner ! connection_limit_subject_message(
-                    Subject, Request(Reply)),
-                receive
-                    {Tag, Value} -> {ok, Value};
-                    {'DOWN', Monitor, process, Owner, _Reason} ->
-                        {error, call_owner_unavailable}
-                after max(0, Timeout) ->
-                    {error, call_timed_out}
-                end
-            after
-                erlang:demonitor(Monitor, [flush]),
-                erlang:unalias(Alias),
-                receive {Tag, _} -> ok after 0 -> ok end
-            end
-    end.
-
 %% Scope a single completion reply without cancelling the work producing it.
 %% Deactivate before draining so a timeout race cannot leave a late reply.
 with_reply_subject(Action) ->
@@ -154,6 +121,11 @@ with_reply_subject(Action) ->
         receive {Tag, _} -> ok after 0 -> ok end
     end.
 
+%% The reply alias drops late responses; the monitor distinguishes owner death
+%% from timeout. Both are removed on every exit path.
+actor_call(_Subject, Timeout, _Request)
+        when not is_integer(Timeout); Timeout < 1; Timeout > 4294967295 ->
+    {error, {call_invalid_timeout, Timeout}};
 actor_call(Subject, Timeout, Request) ->
     case connection_limit_subject_owner(Subject) of
         undefined ->
@@ -169,7 +141,7 @@ actor_call(Subject, Timeout, Request) ->
                     {Tag, Value} -> {ok, Value};
                     {'DOWN', Monitor, process, Owner, Reason} ->
                         {error, {call_down, gleam_erlang_ffi:cast_exit_reason(Reason)}}
-                after max(0, Timeout) ->
+                after Timeout ->
                     {error, call_timed_out}
                 end
             after
@@ -179,19 +151,14 @@ actor_call(Subject, Timeout, Request) ->
             end
     end.
 
-connection_limit_send(Subject, Message) ->
-    case connection_limit_subject_owner(Subject) of
-        undefined -> false;
-        Owner ->
-            Owner ! connection_limit_subject_message(Subject, Message),
-            true
-    end.
-
-connection_limit_subject_owner({subject, Owner, _Tag}) ->
+connection_limit_subject_owner({subject, Owner, _Tag})
+        when is_pid(Owner), node(Owner) =:= node() ->
     case is_process_alive(Owner) of
         true -> Owner;
         false -> undefined
     end;
+connection_limit_subject_owner({subject, _Owner, _Tag}) ->
+    undefined;
 connection_limit_subject_owner({named_subject, Name}) ->
     whereis(Name).
 
@@ -199,54 +166,3 @@ connection_limit_subject_message({subject, _Owner, Tag}, Message) ->
     {Tag, Message};
 connection_limit_subject_message({named_subject, Name}, Message) ->
     {Name, Message}.
-
-connection_limit_checkpoint_supervisor() ->
-    case erlang:get('$ancestors') of
-        [Pid | _] when is_pid(Pid) -> Pid;
-        _ -> erlang:error(connection_limit_supervisor_missing)
-    end.
-
-connection_limit_checkpoint_registry_key(Supervisor, Key) ->
-    {?MODULE, connection_limit_state, Supervisor, Key}.
-
-connection_limit_checkpoint_registry_get(PersistentKey) ->
-    case persistent_term:get(PersistentKey, undefined) of
-        undefined -> none;
-        Table -> {some, Table}
-    end.
-
-connection_limit_checkpoint_registry_put(PersistentKey, Table) ->
-    persistent_term:put(PersistentKey, Table),
-    nil.
-
-connection_limit_checkpoint_registry_compare_erase(PersistentKey, Table) ->
-    case persistent_term:get(PersistentKey, undefined) of
-        Table -> persistent_term:erase(PersistentKey);
-        _ -> ok
-    end,
-    nil.
-
-%% Check if a string starts with a prefix
-string_starts_with(String, Prefix) ->
-    PrefixLen = byte_size(Prefix),
-    case String of
-        <<Prefix:PrefixLen/binary, _/binary>> -> true;
-        _ -> false
-    end.
-
-%% Stop a supervisor process cleanly.
-%% Unlinks first so the calling process is not affected, then sends
-%% a shutdown exit signal which the supervisor handles by terminating
-%% all children before itself.
-stop_supervisor(Pid) ->
-    erlang:unlink(Pid),
-    MRef = erlang:monitor(process, Pid),
-    erlang:exit(Pid, shutdown),
-    receive
-        {'DOWN', MRef, process, Pid, _Reason} -> nil
-    after
-        5000 ->
-            erlang:demonitor(MRef, [flush]),
-            erlang:exit(Pid, kill),
-            nil
-    end.

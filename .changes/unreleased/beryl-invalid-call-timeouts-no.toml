@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Fixed"
+body = """
+#### Invalid call timeouts no longer dispatch mutations.
+
+Group and synchronous presence calls reject timeouts outside 1..4_294_967_295 milliseconds with typed errors before constructing or dispatching requests. Builder signatures stay unchanged. Nonpositive presence broadcast intervals still disable periodic snapshot requests.
+
+Topic, pattern, and event validation now reject C1 control characters (U+0080..U+009F), and topic log sanitization replaces them with question marks. Decoded application payloads are unchanged.
+
+Existing exhaustive matches must add `error.CallInvalidTimeout` for `error.CallError`, `overload.RequestInvalidTimeout` for `overload.CallError`, `beryl.StopInvalidTimeout` for `beryl.StopError`, and `snapshot.InvalidTimeout` for `snapshot.SnapshotError`. The stop and snapshot APIs use fixed valid timeouts, but preserve the typed error if their internal request fails with an invalid timeout."""

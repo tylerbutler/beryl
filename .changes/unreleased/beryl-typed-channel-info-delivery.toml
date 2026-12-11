@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Performance"
+body = """
+#### Typed channel info delivery no longer scans the worker mailbox.
+
+Server-side channel messages now invoke the current typed callback without a
+selective receive through queued worker messages. Delivery work stays bounded
+as the mailbox grows, while join isolation and callback action order stay the
+same. Each join uses one private ETS table that is empty between callbacks and
+is released when the join ends."""

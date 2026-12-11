@@ -13,6 +13,60 @@ gleam run
 # Open http://localhost:8001?token=beryl-demo in multiple browser tabs
 ```
 
+## Run the official Phoenix Channels tutorial
+
+The same server also runs the chat from Phoenix's
+[Channels guide, "Tying it all together"](https://phoenix.hexdocs.pm/channels.html#tying-it-all-together).
+Open **http://localhost:8001/phoenix** in two tabs. Enter a message and press
+Enter. Both tabs receive it, including the sender.
+
+This page uses the unmodified official **`phoenix@1.8.17`** JavaScript client
+from a pinned CDN URL. Network access to `unpkg.com` is required. The small
+[client module](./priv/static/phoenix_tutorial.js) follows the
+[published v1.8.17 tutorial](https://github.com/phoenixframework/phoenix/blob/v1.8.17/guides/real_time/channels.md):
+
+```js
+const socket = new Socket("/phoenix/socket");
+socket.connect();
+const channel = socket.channel("room:lobby", {});
+channel.join().receive("ok", response => console.log("Joined successfully", response));
+channel.push("new_msg", {body: "Hello"});
+channel.on("new_msg", payload => console.log(payload.body));
+```
+
+The runnable module registers its input and message listeners before joining,
+as the tutorial does. It uses the client's default WebSocket transport and
+serializer: no adapter, protocol shim, or beryl-specific client workaround.
+The server uses `wire.phoenix_codec()` and the existing Ewe transport.
+
+### What replaces Phoenix
+
+| Tutorial component | This example |
+| --- | --- |
+| Phoenix Endpoint and `UserSocket` | Ewe mounts `/phoenix/socket/websocket` with a separate beryl socket system in `src/chatroom.gleam` |
+| `RoomChannel.join/3` | `chatroom/phoenix_tutorial.room` accepts `room:lobby` with `{}` and rejects other `room:*` joins with `{reason: "unauthorized"}` |
+| `handle_in("new_msg", ...)` and `broadcast!` | The handler broadcasts `{body}` to all lobby subscribers, including the sender |
+| `{:noreply, socket}` | `channel.discard_reply` releases the reference without sending a push acknowledgment |
+| Phoenix HTML template | The Ewe router serves the message log and input at `/phoenix` |
+
+The endpoint changes from `/socket` to `/phoenix/socket` to keep the original
+demo separate. The browser imports `Socket` from the official CDN ES module
+instead of Phoenix's npm/bundler import. These are ordinary endpoint and
+asset configuration changes; the tutorial's topic, events, payloads, Enter
+handling, and timestamped text rendering stay the same. This is not a claim
+of literally zero configuration.
+
+Unlike the authenticated multi-room demo, the tutorial lobby is public and
+has no presence, room groups, or message history. It preserves empty messages
+and whitespace. As a defensive application-level addition, malformed
+`new_msg` payloads return `{reason: "body must be a string"}` with error status;
+the tutorial's string payloads are unchanged.
+
+This demonstrates **Phoenix Channels over WebSockets**, not LiveView,
+long-poll fallback, or all Phoenix features. The adapted client is MIT
+licensed, copyright Chris McCord; its
+[full notice](./priv/static/phoenix_tutorial.LICENSE.txt) is included.
+
 ## Features
 
 - 💬 **Multi-room chat** — switch between rooms (general, random, help)
@@ -35,7 +89,7 @@ This demo is designed to complement the [cursors demo](../cursors/README.md) by 
 | Feature | Module | Usage |
 |---|---|---|
 | **Groups** | `beryl/group` | Rooms organized in "public" group |
-| **on_connect auth** | `beryl_mist` | Token query param validated before WS upgrade |
+| **on_connect auth** | `beryl_ewe` | The callback checks the query token before the WebSocket upgrade |
 | **Join rejection** | `beryl/channel` | Room capacity check rejects when full |
 | **Replies** | `beryl/channel` | Message delivery confirmed on the client's ref |
 | **Broadcasts** | `beryl/channel` | System join/leave messages broadcast to room |
@@ -54,8 +108,8 @@ This demo is designed to complement the [cursors demo](../cursors/README.md) by 
 Browser (vanilla JS + Phoenix client CDN)
   ↕ WebSocket (Phoenix wire protocol, token auth)
 Gleam/BEAM server (port 8001)
-  ├── Mist HTTP routing (static files, /api/rooms)
-  ├── Mist WebSocket transport (on_connect auth)
+  ├── Ewe HTTP routing (static files, /api/rooms)
+  ├── Ewe WebSocket transport (on_connect auth)
   ├── beryl app-side dispatch
   │   ├── lobby (persistent room-directory invalidation channel)
   │   └── room:* (replaceable chat-room channels)
@@ -67,7 +121,7 @@ Gleam/BEAM server (port 8001)
 
 ```bash
 npm install           # First time only
-npx playwright test   # 43 e2e tests
+npx playwright test
 ```
 
 ## API
@@ -76,6 +130,11 @@ npx playwright test   # 43 e2e tests
 - `GET /api/rooms` — JSON list of rooms with user counts
 - `GET /static/*` — Static assets (CSS, JS)
 - `WS /socket/websocket?token=beryl-demo` — WebSocket endpoint
+- `GET /phoenix` — Official Phoenix Channels tutorial chat on beryl
+- `WS /phoenix/socket/websocket` — Public tutorial endpoint, isolated from the authenticated demo
+
+The server reserves `/socket/websocket` for upgrades. A plain `GET` there
+returns 403 without the demo token, or 400 with the token but no handshake.
 
 ## Channel events
 
@@ -104,7 +163,7 @@ loads the current counts from `GET /api/rooms`.
 `src/chatroom.gleam:main` starts the Erlang package named `chatroom`.
 `src/chatroom/app.gleam:handlers` supplies lobby and room channels;
 `src/chatroom/router.gleam:handle_request` supplies HTTP routing.
-`gleam.toml` declares path dependencies on beryl, its Mist transport, and
+`gleam.toml` declares path dependencies on beryl, its Ewe transport, and
 the shared example helpers.
 
 ## Invariants
@@ -113,6 +172,8 @@ the shared example helpers.
 - `src/chatroom/app.gleam:room` requires public-group membership;
   `max_room_users` limits tracked room occupancy to 20.
 - `src/chatroom/app.gleam:new_message` rejects empty messages.
+- `src/chatroom/phoenix_tutorial.gleam:room` accepts only the public tutorial
+  lobby; its string messages need not be nonempty.
 
 ## Side effects
 

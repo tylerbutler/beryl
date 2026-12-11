@@ -342,7 +342,7 @@ fn start_runtime(scope: String) -> beryl.Sockets {
 fn join_lobby(
   channels: beryl.Sockets,
   socket_id: String,
-  join_ref: String,
+  join_reference: String,
 ) -> process.Subject(String) {
   let frames = app_test_helper.connect(channels, socket_id)
   app_test_helper.join_ok(
@@ -350,7 +350,7 @@ fn join_lobby(
     frames,
     socket_id,
     "room:lobby",
-    join_ref,
+    join_reference,
     "r-1",
   )
   frames

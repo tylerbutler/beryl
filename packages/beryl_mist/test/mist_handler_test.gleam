@@ -21,6 +21,7 @@ import gleam/http/request
 import gleam/http/response
 import gleam/int
 import gleam/json
+import gleam/list
 import gleam/option.{None}
 import gleam/string
 import gleeunit/should
@@ -351,6 +352,14 @@ pub fn handler_rejects_disallowed_origin_and_allows_allowed_origin_test() -> Nil
   )
   |> should.equal(Ok(403))
 
+  websocket_upgrade_status(port, "/socket") |> should.equal(Ok(403))
+  websocket_upgrade_status_with_origin(
+    port,
+    "/socket",
+    "http://app.example.com",
+  )
+  |> should.equal(Ok(403))
+
   let assert Ok(client) =
     connect_websocket_with_origin(port, "/socket", "https://app.example.com")
   close(client)
@@ -358,7 +367,7 @@ pub fn handler_rejects_disallowed_origin_and_allows_allowed_origin_test() -> Nil
 }
 
 pub fn handler_default_rejects_cross_origin_upgrade_test() -> Nil {
-  // The default config uses the SameOrigin policy, so a browser upgrade whose
+  // The default config uses the SameAuthority policy, so a browser upgrade whose
   // Origin does not match the request Host is rejected before the handshake.
   let channels = start_channels()
   let #(port, server_pid) = start_server(channels)
@@ -373,9 +382,9 @@ pub fn handler_default_rejects_cross_origin_upgrade_test() -> Nil {
   stop_supervisor(server_pid)
 }
 
-pub fn handler_default_allows_same_origin_upgrade_test() -> Nil {
-  // A same-origin browser upgrade (Origin authority matches the Host authority
-  // `127.0.0.1:<port>`) is admitted under the default SameOrigin policy.
+pub fn handler_default_allows_same_authority_upgrade_test() -> Nil {
+  // A same-authority browser upgrade (Origin authority matches the Host authority
+  // `127.0.0.1:<port>`) is admitted under the default SameAuthority policy.
   let channels = start_channels()
   let #(port, server_pid) = start_server(channels)
 
@@ -383,11 +392,32 @@ pub fn handler_default_allows_same_origin_upgrade_test() -> Nil {
   let assert Ok(client) = connect_websocket_with_origin(port, "/socket", origin)
   close(client)
 
+  let origin = "https://127.0.0.1:" <> int.to_string(port)
+  let assert Ok(client) = connect_websocket_with_origin(port, "/socket", origin)
+  close(client)
+
+  websocket_upgrade_status_with_origin(port, "/socket", "http://127.0.0.1")
+  |> should.equal(Ok(403))
+
+  stop_supervisor(server_pid)
+}
+
+pub fn handler_default_rejects_origin_port_mismatch_test() -> Nil {
+  let channels = start_channels()
+  let #(port, server_pid) = start_server(channels)
+
+  websocket_upgrade_status_with_origin(
+    port,
+    "/socket",
+    "http://127.0.0.1:" <> int.to_string(port + 1),
+  )
+  |> should.equal(Ok(403))
+
   stop_supervisor(server_pid)
 }
 
 pub fn handler_default_allows_absent_origin_upgrade_test() -> Nil {
-  // Non-browser clients omit the Origin header entirely; the SameOrigin policy
+  // Non-browser clients omit the Origin header entirely; the SameAuthority policy
   // admits them (they are not subject to the browser same-origin model).
   let channels = start_channels()
   let #(port, server_pid) = start_server(channels)
@@ -446,6 +476,68 @@ pub fn handler_rejects_connections_over_per_ip_limit_test() -> Nil {
   let assert Ok(next_client) = connect_websocket(port, "/socket")
   close(next_client)
   stop_supervisor(server_pid)
+}
+
+pub fn handler_limits_extracted_client_ips_with_real_peer_test() -> Nil {
+  let peers = process.new_subject()
+  let channels =
+    start_app_system(
+      beryl.config(wire.phoenix_codec())
+      |> beryl.with_max_connections_per_ip(max_connections: 1),
+    )
+  let config =
+    server.default_config("/socket")
+    |> server.with_client_ip_extractor(fn(http_request, peer) {
+      process.send(peers, peer)
+      // Query addresses are synthetic test inputs, not a trusted proxy policy.
+      case request.get_query(http_request) {
+        Ok([#("client_ip", client_ip)]) -> Ok(client_ip)
+        Ok(_) | Error(Nil) -> Error(server.ClientIpExtractionFailed)
+      }
+    })
+  let #(port, server_pid) = start_server_with_config(channels, config)
+
+  let assert Ok(first) = connect_websocket(port, "/socket?client_ip=192.0.2.1")
+  process.receive(peers, 1000) |> should.equal(Ok(Ok("127.0.0.1")))
+  let assert Ok(second) = connect_websocket(port, "/socket?client_ip=192.0.2.2")
+  process.receive(peers, 1000) |> should.equal(Ok(Ok("127.0.0.1")))
+  websocket_upgrade_status(port, "/socket?client_ip=192.0.2.1")
+  |> should.equal(Ok(429))
+  process.receive(peers, 1000) |> should.equal(Ok(Ok("127.0.0.1")))
+
+  close(first)
+  close(second)
+  stop_supervisor(server_pid)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
+
+pub fn handler_rejects_client_ip_extraction_failure_with_per_ip_limits_test() -> Nil {
+  [
+    beryl.config(wire.phoenix_codec())
+      |> beryl.with_max_connections_per_ip(max_connections: 1),
+    beryl.config(wire.phoenix_codec())
+      |> beryl.with_connection_rate_per_ip(per_second: 1, burst: 1),
+  ]
+  |> list.each(fn(app_config) {
+    let authenticated = process.new_subject()
+    let channels = start_app_system(app_config)
+    let config =
+      server.default_config("/socket")
+      |> server.with_client_ip_extractor(fn(_request, _peer) {
+        Error(server.ClientIpExtractionFailed)
+      })
+      |> server.with_on_connect(fn(_request) {
+        process.send(authenticated, Nil)
+        Ok([])
+      })
+    let #(port, server_pid) = start_server_with_config(channels, config)
+
+    websocket_upgrade_status(port, "/socket") |> should.equal(Ok(403))
+    process.receive(authenticated, 0) |> should.equal(Error(Nil))
+
+    stop_supervisor(server_pid)
+    beryl.stop(channels) |> should.equal(Ok(Nil))
+  })
 }
 
 pub fn crashing_authentication_releases_connection_slot_test() -> Nil {
@@ -572,7 +664,7 @@ pub fn handler_text_decode_preview_uses_shared_logging_config_test() -> Nil {
       beryl.config(wire.phoenix_codec())
       |> beryl.with_logging(
         beryl.logging_config(beryl.DebugLevel, True)
-        |> beryl.with_payload_preview_bytes(2),
+        |> beryl.with_payload_preview_graphemes(graphemes: 2),
       ),
     )
   let config =

@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Rejected presence observers stop accepting messages immediately.
+
+When a channel configures a presence callback without a presence handle, its
+sender now reports `Closed` before the rejected worker exits. Messages can no
+longer be accepted into a queue that the worker will not process.
+'''

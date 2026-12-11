@@ -15,14 +15,14 @@ export const test = base.extend<{ localPage: void }>({
 export { expect };
 
 export const demos = [
-	{ tag: "socket-loop-demo", path: "the-elm-architecture-without-a-dom", action: "Increment model" },
-	{ tag: "shared-poll-demo", path: "one-update-function-many-socket-events", action: "Vote Gleam" },
-	{ tag: "topic-composition-demo", path: "composition-raw-dispatch-and-channels", action: "Vote Gleam" },
+	{ tag: "socket-loop-demo", path: "/guides/coming-from-elm-and-lustre/", action: "Increment model" },
+	{ tag: "shared-poll-demo", path: "/tutorial/vote-and-broadcast/", action: "Vote Gleam" },
+	{ tag: "topic-composition-demo", path: "/tutorial/timers-and-multiple-channels/", action: "Vote Gleam" },
 ] as const;
 
 export async function openDemo(page: Page, index: 0 | 1 | 2) {
 	const demo = demos[index];
-	await page.goto(`/tutorial/${demo.path}/`);
+	await page.goto(demo.path);
 	const root = page.locator(demo.tag);
 	await expect(root).toHaveAttribute("data-ready", "true");
 	return root;

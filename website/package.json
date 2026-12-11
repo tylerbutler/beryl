@@ -20,7 +20,7 @@
 		"build:site": "astro build",
 		"check:astro": "astro check",
 		"check:snippets": "node scripts/check-snippets.mjs",
-		"clean": "rimraf dist *.tsbuildinfo *.done.build.log .astro",
+		"clean": "node scripts/clean.mjs",
 		"deploy": "pnpm build:site && wrangler deploy",
 		"dev": "astro dev",
 		"generate:og": "node scripts/generate-og-image.mjs",
@@ -28,7 +28,9 @@
 		"preview": "astro preview",
 		"start": "astro dev",
 		"test:demos": "playwright test",
-		"test:reference": "node --test scripts/generate-reference.test.mjs"
+		"test:reference": "node --test scripts/generate-reference.test.mjs",
+		"test:regions": "node --test plugins/source-regions.test.mjs",
+		"test:snippets": "node scripts/check-snippets.mjs --deps-only && node --test scripts/check-snippets.test.mjs"
 	},
 	"dependencies": {
 		"@astrojs/check": "^0.9.12",
@@ -49,7 +51,6 @@
 	"devDependencies": {
 		"@fec/remark-a11y-emoji": "^4.0.2",
 		"@playwright/test": "^1.64.1",
-		"rimraf": "^6.1.3",
 		"wrangler": "^4.156.0"
 	}
 }

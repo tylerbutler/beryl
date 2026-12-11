@@ -1,107 +1,70 @@
 # beryl_mist
 
 [Mist](https://hex.pm/packages/mist) WebSocket transport for
-[beryl](https://github.com/tylerbutler/beryl/tree/main/packages/beryl)
-real-time sockets.
+[beryl](https://github.com/tylerbutler/beryl/tree/main/packages/beryl).
 
 > [!IMPORTANT]
-> beryl is not yet 1.0. The API is unstable, features may be removed in minor
-> releases, and quality should not be considered production-ready.
+> beryl is not yet 1.0. Minor releases can change the API or remove features,
+> and beryl is not ready for production. Try it and send feedback.
 
 ## Overview
 
-The adapter exposes Mist request handlers and delegates shared admission,
-configuration, and frame policy to beryl's public transport server
-(`src/beryl_mist.gleam:upgrade`, `src/beryl_mist.gleam:handler`).
+The transport serves WebSocket upgrades and regular HTTP from one Mist
+listener. It runs an optional `on_connect` authentication hook before the
+upgrade and validates the `Origin` header: same-authority by default, an
+allow-list, or allow-all. It enforces beryl's frame-size, frame-rate, and
+connection limits at the edge. The shared policy comes from
+`beryl/transport/server`, so this package adds only the Mist integration.
 
-## Interface
+- `handler(sockets, config, http_fallback)` serves WebSocket upgrades and
+  passes every other request to `http_fallback`.
+- `upgrade(request, sockets, config, next)` upgrades a WebSocket request or
+  calls `next`. Use it with `use <-` inside your own router.
 
-- `upgrade(request, channels, config, next)` attempts a WebSocket upgrade
-  (`src/beryl_mist.gleam:upgrade`).
-- `handler(channels, config, http_fallback)` combines WebSocket and HTTP
-  handling (`src/beryl_mist.gleam:handler`).
-- Callers use the imported `beryl/transport/server.TransportConfig`.
-  [Source contract](./src/README.md) describes Mist callbacks and lifecycle.
-- Runtime dependencies include beryl, Mist, and glisten
-  (`gleam.toml:dependencies`).
-
-## Invariants
-
-- Upgrade/fallback routing and frame handling delegate to the shared server.
-  Connection initialization uses its configured codec
-  (`src/beryl_mist.gleam:handler`, `src/beryl_mist.gleam:do_upgrade`,
-  `src/beryl_mist.gleam:on_message`).
-- `Closed`, `Shutdown`, and server close requests stop the connection; outbound
-  send results pass through shared write accounting
-  (`src/beryl_mist.gleam:on_message`).
-
-## Side effects
-
-Mist manages WebSocket lifecycle and writes frames. Shared server calls
-admit/register/route/clean up the connection. Force-close closes the glisten
-transport; an already-closed or not-connected result counts as success
-(`src/beryl_mist.gleam:do_upgrade`, `src/beryl_mist.gleam:on_message`,
-`src/beryl_mist.gleam:force_close`).
-
-## Verification
-
-From the repository root: `just test beryl_mist`.
+Both take a `beryl/transport/server.TransportConfig`.
 
 ## Installation
 
-beryl packages are currently distributed from GitHub, not Hex:
-
-```toml
-[dependencies]
-beryl = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl" }
-beryl_mist = { git = "https://github.com/tylerbutler/beryl.git", ref = "main", path = "packages/beryl_mist" }
-```
-
-Use the same git ref for beryl and beryl_mist.
-See the [installation guide](https://beryl.tylerbutler.com/installation/) for
-release-tag guidance.
+beryl packages install as Git dependencies from GitHub; they are not on Hex.
+Follow the [installation guide](https://beryl.tylerbutler.com/installation/), with
+`path = "packages/beryl_mist"` in place of `beryl_ewe` and your `mist`
+dependency in place of `ewe`. Use the same ref for beryl and beryl_mist.
 
 ## Usage
 
 ```gleam
 import beryl
-import beryl/socket.{type ConnectInfo, AcceptJoin, Join, Next}
-import beryl/wire
+import beryl/channel
 import beryl/transport/server
-import beryl_mist as mist_transport
+import beryl/wire
+import beryl_mist
+import gleam/bytes_tree
 import gleam/erlang/process
-import gleam/option.{None}
+import gleam/http/request
+import gleam/http/response
 import gleam/otp/static_supervisor
 import mist
 
-pub type Model {
-  Model
+fn lobby() -> channel.Handler {
+  channel.handler("lobby", fn(_context: channel.JoinContext(Nil)) {
+    channel.accept(Nil)
+  })
 }
 
-fn init(_info: ConnectInfo(msg)) -> #(Model, List(socket.Effect)) {
-  #(Model, [])
-}
-
-fn update(model: Model, ev: socket.Input(msg)) -> socket.Next(Model) {
-  case ev {
-    Join("room:" <> _, _payload, ref) -> Next(model, [AcceptJoin(ref, None)])
-    _ -> Next(model, [])
-  }
-}
-
-pub fn main() {
-  let assert Ok(#(sockets, spec)) =
-    beryl.child_spec(beryl.config(wire.phoenix_codec()), init:, update:)
-  let assert Ok(_root) =
+pub fn main() -> Nil {
+  let assert Ok(#(sockets, specification)) =
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [lobby()])
+  let assert Ok(_supervisor) =
     static_supervisor.new(static_supervisor.OneForOne)
-    |> static_supervisor.add(spec)
+    |> static_supervisor.add(specification)
     |> static_supervisor.start()
 
+  // The Phoenix JS client connects to "/socket" plus "/websocket".
   let assert Ok(_) =
-    mist_transport.handler(
+    beryl_mist.handler(
       sockets,
-      server.default_config("/socket"),
-      fn(_req) { panic as "not implemented" },
+      server.default_config("/socket/websocket"),
+      not_found,
     )
     |> mist.new
     |> mist.port(8000)
@@ -109,21 +72,26 @@ pub fn main() {
 
   process.sleep_forever()
 }
+
+fn not_found(
+  _request: request.Request(mist.Connection),
+) -> response.Response(mist.ResponseData) {
+  response.new(404)
+  |> response.set_body(mist.Bytes(bytes_tree.new()))
+}
 ```
 
-The transport serves WebSocket upgrades and regular HTTP from a single Mist
-listener, runs an optional `on_connect` authentication hook before the
-upgrade, validates the `Origin` header (same-origin by default, allow-list,
-or allow-all), and enforces beryl's frame-size, frame-rate, and connection
-limits at the edge.
+If your application uses Ewe, use
+[`beryl_ewe`](https://github.com/tylerbutler/beryl/tree/main/packages/beryl_ewe)
+with the same transport configuration.
 
 ## Documentation
 
-- Guides and API reference: <https://beryl.tylerbutler.com>
-- Package API: <https://beryl.tylerbutler.com/reference/api/beryl_mist/>
-- Repository: <https://github.com/tylerbutler/beryl> (monorepo; this package
-  lives in `packages/beryl_mist`)
+- [WebSocket transport guide](https://beryl.tylerbutler.com/guides/websocket/#mist)
+- [API reference](https://beryl.tylerbutler.com/reference/api/beryl_mist/)
+- [Source contract](./src/README.md): Mist callbacks, lifecycle, and invariants
+  for contributors
 
-## Licence
+## License
 
 MIT

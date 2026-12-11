@@ -1,13 +1,63 @@
-//// A deterministic channel protocol. Hosts supply time, decoded messages and
-//// application decisions, then execute returned actions in list order.
+//// Pure, dual-target sans-IO channel protocol state machine for beryl.
 ////
-//// Admission and cleanup are barriers: feed their completion back before
-//// later external input. `DrainBeforeCleanup` lets committed worker results
-//// reply and push until the host reports cleanup complete. Raw callbacks use
-//// `InvalidateImmediately` and finish unanswered joins with `CallbackFinished`.
+//// `beryl_protocol` compiles on both Erlang and JavaScript and performs no
+//// I/O, scheduling, or application execution. A host decodes wire frames into
+//// `Decoded` values, passes inputs and monotonic millisecond timestamps to
+//// `step`, and executes the resulting `Action` list.
 ////
-//// Connection epochs are trusted host-issued unique strings, not socket IDs
-//// or client references. Never reuse an epoch for another connection.
+//// ## Lifecycle and capabilities
+////
+//// Every join, admission check, replyable message, and channel cleanup creates
+//// a typed, single-use `Operation(kind)` bound to a specific `Connection`
+//// epoch and `Channel` generation. Stale or cross-connection operations are
+//// ignored when fed back into `step`.
+////
+//// ## Clocks and snapshots
+////
+//// All limits, counters, and timestamps stay within the IEEE-754 safe integer
+//// range (`9_007_199_254_740_991`) so Erlang and JavaScript hosts behave
+//// identically. Negative monotonic clock origins are valid. Only `Heartbeat`
+//// frames refresh the heartbeat deadline; normal channel messages do not.
+////
+//// Hosts that hibernate or migrate connections can serialize state with
+//// `export` and reconstruct it with `restore`. Snapshots are versioned JSON
+//// payloads capped at 1 MiB (`1_048_576` bytes). On restore, channels that
+//// were not established or that had pending replies close with
+//// `Fault("work_lost")` while monotonic identity counters are preserved.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl_protocol
+//// import gleam/dynamic
+//// import gleam/json
+//// import gleam/option.{Some}
+////
+//// let assert Ok(state) =
+////   beryl_protocol.new(beryl_protocol.config(), "conn-1", 1000)
+//// let join =
+////   beryl_protocol.Join(
+////     topic: "room:lobby",
+////     payload: dynamic.nil(),
+////     join_reference: Some("1"),
+////     reference: Some("1"),
+////   )
+////
+//// let assert Ok(#(state, [beryl_protocol.DeliverJoin(_, join_op, _, _), ..])) =
+////   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+//// let assert Ok(#(state, [beryl_protocol.AdmitJoin(_, admit_op, _), ..])) =
+////   beryl_protocol.step(
+////     state,
+////     beryl_protocol.AcceptJoin(
+////       join_op,
+////       json.object([]),
+////       beryl_protocol.InvalidateImmediately,
+////     ),
+////     1005,
+////   )
+//// let assert Ok(#(_state, _actions)) =
+////   beryl_protocol.step(state, beryl_protocol.AdmissionFinished(admit_op, True), 1010)
+//// ```
 
 import gleam/bool
 import gleam/dict.{type Dict}
@@ -24,154 +74,411 @@ const maximum_integer = 9_007_199_254_740_991
 
 const maximum_snapshot_bytes = 1_048_576
 
-/// Validated resource limits. Payload byte admission remains the host's job.
+/// Protocol limits and dispatch rules for a connection.
+///
+/// Construct with `config` and adjust with `with_limits` or the individual
+/// `with_*` builders.
 pub opaque type Config {
   Config(
     max_topic_bytes: Int,
     max_event_bytes: Int,
     max_channels: Int,
     max_pending: Int,
-    heartbeat_timeout_ms: Int,
+    heartbeat_timeout_milliseconds: Int,
     topicless_events: Bool,
   )
 }
 
-/// Trusted connection identity.
+/// Opaque identity of a single protocol connection, scoped by its epoch label.
 pub opaque type Connection {
   Connection(epoch: String)
 }
 
-/// One topic instance, independent of all wire references.
+/// Unique identity of one channel membership instance on a `Connection`.
+///
+/// Rejoining the same topic allocates a new generation so late operations from
+/// a previous membership cannot affect the replacement channel.
 pub opaque type Channel {
   Channel(connection: Connection, generation: Int)
 }
 
-/// Single-use join, reply, admission or cleanup capability.
-pub opaque type Operation {
+/// Phantom kind tag for a pending join authorization operation.
+pub type JoinKind {
+  /// Marks a join-authorization capability.
+  JoinKind
+}
+
+/// Phantom kind tag for a pending client message reply operation.
+pub type ReplyKind {
+  /// Marks an application reply/discard capability.
+  ReplyKind
+}
+
+/// Phantom kind tag for a pending host admission operation after join acceptance.
+pub type AdmissionKind {
+  /// Marks a host subscription-admission capability.
+  AdmissionKind
+}
+
+/// Phantom kind tag for a pending channel close and cleanup operation.
+pub type CleanupKind {
+  /// Marks a channel drain/cleanup capability.
+  CleanupKind
+}
+
+/// Single-use capability token for a pending protocol operation of `kind`.
+///
+/// Bound to a specific `Channel` instance and monotonic sequence number. Return
+/// the exact token from an `Action` in the matching `Input` variant.
+pub opaque type Operation(kind) {
   Operation(channel: Channel, sequence: Int)
 }
 
-/// When the host invalidates a closing channel's pending replies and pushes.
+/// Controls how pending replies and server pushes behave while a channel closes.
 pub type CloseMode {
+  /// Drops pending replies and blocks `Push` actions immediately when close
+  /// starts.
   InvalidateImmediately
+  /// Allows in-flight replies and `Push` actions to complete until
+  /// `DrainFinished` or `CleanupFinished` is supplied.
   DrainBeforeCleanup
 }
 
-/// Logical channel/connection closure reason.
+/// Reason a channel or connection closed.
 pub type CloseReason {
+  /// Expected client leave, duplicate-join replacement, or clean close.
   Normal
+  /// The host is shutting down.
   Shutdown
+  /// Connection exceeded its heartbeat deadline without receiving a heartbeat.
   HeartbeatTimeout
+  /// A host or protocol failure, with a description supplied by its caller.
   Fault(String)
 }
 
-/// Reply status before framing.
+/// Reply status sent to clients in `ReplyMessage` frames.
 pub type Status {
+  /// Operation succeeded (`"ok"` on the wire).
   StatusOk
+  /// Operation failed (`"error"` on the wire).
   StatusError
 }
 
 /// Codec-normalized inbound frames. Framing and rate limiting stay in the host.
 pub type Decoded {
+  /// Request to join `topic` with an arbitrary decoded `payload`.
   Join(
+    /// The requested topic name.
     topic: String,
+    /// The decoded authorization payload.
     payload: Dynamic,
-    join_ref: Option(String),
-    ref: Option(String),
+    /// The client's wire join reference, not a channel identity.
+    join_reference: Option(String),
+    /// The client's reply correlation reference, when supplied.
+    reference: Option(String),
   )
+  /// Application event delivered to an established channel on `topic`.
   Message(
+    /// The target topic; topicless resolution requires explicit configuration.
     topic: String,
+    /// The application event name.
     event: String,
+    /// The decoded application payload.
     payload: Dynamic,
-    join_ref: Option(String),
-    ref: Option(String),
+    /// The client's wire join reference for stale-instance checks.
+    join_reference: Option(String),
+    /// The client's reply correlation reference, or `None` for no reply handle.
+    reference: Option(String),
   )
-  Leave(topic: String, join_ref: Option(String), ref: Option(String))
-  Heartbeat(ref: Option(String))
+  /// A request to leave a topic.
+  Leave(
+    /// The topic to leave.
+    topic: String,
+    /// The client's wire join reference for stale-instance checks.
+    join_reference: Option(String),
+    /// The client's correlation reference for the leave acknowledgement.
+    reference: Option(String),
+  )
+  /// A connection heartbeat that refreshes the deadline and receives a reply.
+  Heartbeat(
+    /// The client's correlation reference to echo in the heartbeat reply.
+    reference: Option(String),
+  )
 }
 
 /// A transition input. Stale capabilities and completions are successful no-ops.
 pub type Input {
+  /// Processes a decoded inbound client frame unless the connection is closing.
   Receive(Decoded)
-  AcceptJoin(operation: Operation, payload: Json, close_mode: CloseMode)
-  RejectJoin(operation: Operation, payload: Json)
-  CallbackFinished(operation: Operation)
-  AdmissionFinished(operation: Operation, accepted: Bool)
-  Reply(operation: Operation, status: Status, payload: Json)
-  Discard(operation: Operation)
-  Push(channel: Channel, event: String, payload: Json)
-  BeginClose(channel: Channel, reason: CloseReason)
-  /// Finish committed work and retain its final close outcome for cleanup.
-  DrainFinished(operation: Operation, reason: CloseReason)
-  CleanupFinished(operation: Operation)
-  CheckDeadline
-  Disconnect(reason: CloseReason)
-}
-
-/// Logical outbound messages, translated through the host's active codec.
-pub type Outbound {
-  ReplyMessage(
-    join_ref: Option(String),
-    ref: Option(String),
-    topic: String,
-    status: Status,
+  /// Authorizes a pending join and moves it to host admission with `close_mode`.
+  AcceptJoin(
+    /// The exact capability from `DeliverJoin`.
+    operation: Operation(JoinKind),
+    /// The successful join response to send after admission.
+    payload: Json,
+    /// How this channel handles pending work when it closes.
+    close_mode: CloseMode,
+  )
+  /// Rejects a pending join and sends `StatusError` with `payload`.
+  RejectJoin(
+    /// Pending join operation from `DeliverJoin`.
+    operation: Operation(JoinKind),
+    /// The error response to send to the client.
     payload: Json,
   )
-  PushMessage(topic: String, event: String, payload: Json)
-  TerminalMessage(join_ref: Option(String), topic: String, reason: CloseReason)
-  HeartbeatReply(ref: Option(String))
-}
-
-/// Execute in order. Never bypass an admission or cleanup barrier on failure.
-pub type Action {
-  DeliverJoin(
-    channel: Channel,
-    operation: Operation,
-    topic: String,
-    payload: Dynamic,
+  /// Signals that the host's join callback returned without accepting or
+  /// rejecting `operation`.
+  ///
+  /// If `operation` is still authorizing, rejects it with
+  /// `{"reason":"join not acknowledged"}`. Ignored if already answered.
+  CallbackFinished(
+    /// The join capability whose callback has finished.
+    operation: Operation(JoinKind),
   )
-  AdmitJoin(channel: Channel, operation: Operation, topic: String)
-  Joined(channel: Channel, topic: String)
-  DeliverMessage(
+  /// Reports whether host admission succeeded for a previously accepted join.
+  ///
+  /// On `True`, establishes the channel and emits `Joined` plus the `StatusOk`
+  /// join reply. On `False`, removes the membership and disconnects the
+  /// connection with `Fault("admission_rejected")` without sending a join reply.
+  AdmissionFinished(
+    /// Pending admission operation from `AdmitJoin`.
+    operation: Operation(AdmissionKind),
+    /// Whether host admission succeeded; `False` begins connection teardown.
+    accepted: Bool,
+  )
+  /// Sends a `ReplyMessage` for a pending message operation and releases its
+  /// wire reference for reuse.
+  Reply(
+    /// Pending reply operation from `DeliverMessage`.
+    operation: Operation(ReplyKind),
+    /// The response status before codec framing.
+    status: Status,
+    /// JSON reply body.
+    payload: Json,
+  )
+  /// Releases a pending reply capability without sending a reply frame.
+  Discard(
+    /// Pending reply operation to release.
+    operation: Operation(ReplyKind),
+  )
+  /// Send an unsolicited event to an instance that can still receive pushes.
+  Push(
+    /// The exact target channel instance.
     channel: Channel,
-    topic: String,
+    /// Event name sent to the client.
     event: String,
-    payload: Dynamic,
-    operation: Option(Operation),
+    /// The outbound event payload.
+    payload: Json,
   )
-  CloseChannel(
+  /// Begins closing a single `channel` with `reason`.
+  BeginClose(
+    /// The channel instance to close.
     channel: Channel,
-    operation: Operation,
-    topic: String,
+    /// Reason recorded for cleanup and the terminal frame.
     reason: CloseReason,
   )
-  Send(Outbound)
-  CloseConnection(reason: CloseReason)
-  Deadline(deadline_ms: Option(Int))
+  /// Signals that draining finished during `DrainBeforeCleanup`, dropping any
+  /// remaining pending replies, blocking further pushes, and recording `reason`
+  /// as the terminal close reason.
+  DrainFinished(
+    /// Pending cleanup operation from `CloseChannel`.
+    operation: Operation(CleanupKind),
+    /// Final close reason used when cleanup finishes.
+    reason: CloseReason,
+  )
+  /// Completes channel cleanup, emits `TerminalMessage`, and starts any queued
+  /// duplicate-join replacement or finishes a pending connection close.
+  CleanupFinished(
+    /// Pending cleanup operation from `CloseChannel`.
+    operation: Operation(CleanupKind),
+  )
+  /// Checks the heartbeat deadline against `now_milliseconds` and disconnects
+  /// with `HeartbeatTimeout` when the deadline has been reached.
+  CheckDeadline
+  /// Begins disconnecting the connection and closing all memberships in sorted
+  /// topic order.
+  Disconnect(
+    /// Connection close reason applied to remaining memberships and
+    /// `CloseConnection`.
+    reason: CloseReason,
+  )
 }
 
-/// A rejected transition commits no state or actions.
+/// Outbound protocol messages emitted by `Send` actions for the host to encode.
+pub type Outbound {
+  /// Reply to a join, leave, or client message reference.
+  ReplyMessage(
+    /// The wire join reference for this reply.
+    join_reference: Option(String),
+    /// The client's reply correlation reference.
+    reference: Option(String),
+    /// The topic on which to send the reply.
+    topic: String,
+    /// The response status before codec framing.
+    status: Status,
+    /// The response payload.
+    payload: Json,
+  )
+  /// Server-initiated event pushed to an active or draining channel.
+  PushMessage(
+    /// Channel topic name.
+    topic: String,
+    /// The application event name.
+    event: String,
+    /// JSON event payload.
+    payload: Json,
+  )
+  /// Final close or error frame emitted once a channel finishes cleanup or is
+  /// lost during snapshot restore.
+  TerminalMessage(
+    /// The closing channel's wire join reference.
+    join_reference: Option(String),
+    /// The closing topic.
+    topic: String,
+    /// The reason the host uses to select close or error framing.
+    reason: CloseReason,
+  )
+  /// Reply to an inbound `Heartbeat` frame.
+  HeartbeatReply(
+    /// Client reference echoed from the inbound heartbeat.
+    reference: Option(String),
+  )
+}
+
+/// Side effects produced by `step` and `restore` for the host to execute in order.
+pub type Action {
+  /// Ask the host application to authorize a new channel instance.
+  DeliverJoin(
+    /// The new instance awaiting authorization.
+    channel: Channel,
+    /// Return this exact capability in the join decision.
+    operation: Operation(JoinKind),
+    /// The requested topic.
+    topic: String,
+    /// The decoded join payload.
+    payload: Dynamic,
+  )
+  /// Ask the host to admit subscriptions before confirming the join.
+  AdmitJoin(
+    /// The authorized instance awaiting admission.
+    channel: Channel,
+    /// Return this exact capability in `AdmissionFinished`.
+    operation: Operation(AdmissionKind),
+    /// The topic whose subscriptions the host must admit.
+    topic: String,
+  )
+  /// Notify the host that authorization and subscription admission succeeded.
+  Joined(
+    /// Established channel handle.
+    channel: Channel,
+    /// Topic name of the established channel.
+    topic: String,
+  )
+  /// Delivers an inbound application event to `channel`, with an optional reply
+  /// capability when the frame included a client reference.
+  DeliverMessage(
+    /// The established channel instance.
+    channel: Channel,
+    /// The resolved topic name.
+    topic: String,
+    /// The application event name.
+    event: String,
+    /// The decoded application payload.
+    payload: Dynamic,
+    /// An exact reply/discard capability, absent when no reference was supplied.
+    operation: Option(Operation(ReplyKind)),
+  )
+  /// Ask the host to drain and clean up a closing channel instance.
+  CloseChannel(
+    /// The instance whose resources the host must release.
+    channel: Channel,
+    /// Return this exact capability for drain and cleanup completion.
+    operation: Operation(CleanupKind),
+    /// The closing topic.
+    topic: String,
+    /// The initial closure reason supplied to host cleanup.
+    reason: CloseReason,
+  )
+  /// Encode and send one logical outbound message through the active codec.
+  Send(Outbound)
+  /// Instructs the host to terminate the underlying transport connection.
+  CloseConnection(
+    /// Reason for closing the connection.
+    reason: CloseReason,
+  )
+  /// Updates the host's next heartbeat timer to `deadline_milliseconds`, or
+  /// cancels the timer when `None`.
+  ///
+  /// Appended as the final action of every non-closed `step` result.
+  Deadline(
+    /// The absolute instant on the host's clock, or `None` to cancel the timer.
+    deadline_milliseconds: Option(Int),
+  )
+}
+
+/// Identifies which limit failed validation in `InvalidConfig`.
+pub type ConfigLimit {
+  /// Maximum UTF-8 byte length of a topic name.
+  MaxTopicBytes
+  /// Maximum UTF-8 bytes in an inbound application event name.
+  MaxEventBytes
+  /// Maximum retained channel instances, including cleanup barriers.
+  MaxChannels
+  /// Maximum combined pending joins and in-flight reply capabilities.
+  MaxPending
+  /// Maximum time between heartbeats, in milliseconds.
+  HeartbeatTimeoutMilliseconds
+}
+
+/// Errors returned by configuration, state construction, stepping, and
+/// snapshot operations.
 pub type Error {
-  InvalidConfig
+  /// A configuration limit fell outside its valid safe-integer range.
+  InvalidConfig(
+    /// The configuration limit that failed validation.
+    limit: ConfigLimit,
+    /// The invalid value supplied.
+    value: Int,
+  )
+  /// The connection `epoch` was empty or exceeded 256 UTF-8 bytes.
   InvalidIdentity
+  /// A timestamp, elapsed duration, or computed deadline was invalid, moved
+  /// backward relative to the last heartbeat, or overflowed the safe-integer
+  /// range.
   InvalidClock
+  /// The monotonic channel or operation sequence counter reached the safe
+  /// integer ceiling.
   CounterExhausted
+  /// The snapshot JSON was malformed or violated state invariants.
   InvalidSnapshot
+  /// The snapshot declares an unsupported version; carries that version number.
   UnsupportedVersion(Int)
+  /// The serialized or input snapshot exceeded 1 MiB (`1_048_576` bytes).
   SnapshotTooLarge
 }
 
-/// Shared validation errors, translated by beryl's existing public helpers.
+/// Errors returned when validating a topic, topic pattern, or event name.
 pub type ValidationError {
+  /// The topic or pattern string was empty.
   EmptyTopic
+  /// The topic, pattern, or event violates syntax rules; carries the reason.
   InvalidFormat(String)
 }
 
 // nolint: unused_exports -- host API used by BEAM and JavaScript adapters
-/// Describe a rejected transition without application data.
+/// Formats an `Error` as a human-readable diagnostic message.
 pub fn describe_error(error: Error) -> String {
   case error {
-    InvalidConfig -> "invalid protocol limits"
+    InvalidConfig(limit, value) -> {
+      let field = case limit {
+        MaxTopicBytes -> "max_topic_bytes"
+        MaxEventBytes -> "max_event_bytes"
+        MaxChannels -> "max_channels"
+        MaxPending -> "max_pending"
+        HeartbeatTimeoutMilliseconds -> "heartbeat_timeout_milliseconds"
+      }
+      "invalid protocol limit " <> field <> ": " <> int.to_string(value)
+    }
     InvalidIdentity -> "invalid connection epoch"
     InvalidClock -> "invalid or backward clock"
     CounterExhausted -> "protocol identity counter exhausted"
@@ -183,19 +490,20 @@ pub fn describe_error(error: Error) -> String {
 }
 
 type Phase {
-  Authorizing(operation: Operation, ref: Option(String))
+  Authorizing(operation: Operation(JoinKind), reference: Option(String))
   Admitting(
-    operation: Operation,
-    ref: Option(String),
+    operation: Operation(AdmissionKind),
+    reference: Option(String),
     payload: Json,
     close_mode: CloseMode,
   )
   Established(close_mode: CloseMode)
   Closing(
-    operation: Operation,
+    operation: Operation(CleanupKind),
     reason: CloseReason,
     close_mode: CloseMode,
     replacement: Option(Decoded),
+    drain_finished: Bool,
   )
 }
 
@@ -203,16 +511,19 @@ type Membership {
   Membership(
     channel: Channel,
     topic: String,
-    join_ref: Option(String),
+    join_reference: Option(String),
     phase: Phase,
   )
 }
 
 type PendingReply {
-  PendingReply(channel: Channel, ref: String)
+  PendingReply(channel: Channel, reference: String)
 }
 
-/// Per-connection protocol state. Contains no host resources or app models.
+/// Opaque state for one protocol connection.
+///
+/// Create with `new` or reconstruct from a snapshot with `restore`, then
+/// advance with `step`.
 pub opaque type State {
   State(
     config: Config,
@@ -220,41 +531,67 @@ pub opaque type State {
     next_channel: Int,
     next_operation: Int,
     memberships: Dict(String, Membership),
-    replies: Dict(Operation, PendingReply),
-    last_heartbeat_ms: Int,
+    channel_topics: Dict(Channel, String),
+    pending_joins: Int,
+    replies: Dict(Operation(ReplyKind), PendingReply),
+    reply_references: Dict(#(Channel, String), Nil),
+    last_heartbeat_milliseconds: Int,
     closing: Option(CloseReason),
     closed: Bool,
   )
 }
 
-/// Default limits: 256 topic bytes, 64 event bytes, 1000 channels, 1024
-/// pending application operations and a 60-second heartbeat timeout.
+/// Returns the default protocol configuration.
+///
+/// Defaults:
+/// - `max_topic_bytes`: `256`
+/// - `max_event_bytes`: `64`
+/// - `max_channels`: `1000`
+/// - `max_pending`: `1024`
+/// - `heartbeat_timeout_milliseconds`: `60_000`
+/// - `topicless_events`: `False`
 pub fn config() -> Config {
   Config(256, 64, 1000, 1024, 60_000, False)
 }
 
 /// Set finite limits. Pending operations include joins and deferred replies;
-/// cleanup barriers are bounded separately by the channel limit.
+/// the channel limit caps cleanup barriers separately.
+///
+/// Topic and event byte limits must be 0..9_007_199_254_740_991. Channel and
+/// pending-operation limits must be 1..9_007_199_254_740_991. The heartbeat
+/// timeout must be 1..9_007_199_254_740_990 milliseconds. Invalid values return
+/// `InvalidConfig` with the rejected limit and value.
 pub fn with_limits(
   config: Config,
   max_topic_bytes max_topic_bytes: Int,
   max_event_bytes max_event_bytes: Int,
   max_channels max_channels: Int,
   max_pending max_pending: Int,
-  heartbeat_timeout_ms heartbeat_timeout_ms: Int,
+  heartbeat_timeout_milliseconds heartbeat_timeout_milliseconds: Int,
 ) -> Result(Config, Error) {
   use <- bool.guard(
-    when: max_topic_bytes < 0
-      || max_event_bytes < 0
-      || max_channels < 1
-      || max_pending < 1
-      || heartbeat_timeout_ms < 1
-      || !safe_integer(max_topic_bytes)
-      || !safe_integer(max_event_bytes)
-      || !safe_integer(max_channels)
-      || !safe_integer(max_pending)
-      || heartbeat_timeout_ms >= maximum_integer,
-    return: Error(InvalidConfig),
+    when: max_topic_bytes < 0 || !safe_integer(max_topic_bytes),
+    return: Error(InvalidConfig(MaxTopicBytes, max_topic_bytes)),
+  )
+  use <- bool.guard(
+    when: max_event_bytes < 0 || !safe_integer(max_event_bytes),
+    return: Error(InvalidConfig(MaxEventBytes, max_event_bytes)),
+  )
+  use <- bool.guard(
+    when: max_channels < 1 || !safe_integer(max_channels),
+    return: Error(InvalidConfig(MaxChannels, max_channels)),
+  )
+  use <- bool.guard(
+    when: max_pending < 1 || !safe_integer(max_pending),
+    return: Error(InvalidConfig(MaxPending, max_pending)),
+  )
+  use <- bool.guard(
+    when: heartbeat_timeout_milliseconds < 1
+      || heartbeat_timeout_milliseconds >= maximum_integer,
+    return: Error(InvalidConfig(
+      HeartbeatTimeoutMilliseconds,
+      heartbeat_timeout_milliseconds,
+    )),
   )
   Ok(
     Config(
@@ -263,24 +600,145 @@ pub fn with_limits(
       max_event_bytes: max_event_bytes,
       max_channels: max_channels,
       max_pending: max_pending,
-      heartbeat_timeout_ms: heartbeat_timeout_ms,
+      heartbeat_timeout_milliseconds: heartbeat_timeout_milliseconds,
     ),
   )
 }
 
-/// Enable topicless application events only when exactly one channel is joined.
+/// Sets the maximum UTF-8 byte length allowed for topic names.
+///
+/// Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+/// `config`.
+pub fn with_max_topic_bytes(
+  config: Config,
+  max_topic_bytes max_topic_bytes: Int,
+) -> Result(Config, Error) {
+  with_limits(
+    config,
+    max_topic_bytes,
+    config.max_event_bytes,
+    config.max_channels,
+    config.max_pending,
+    config.heartbeat_timeout_milliseconds,
+  )
+}
+
+/// Sets the maximum UTF-8 byte length allowed for event names.
+///
+/// Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+/// `config`.
+pub fn with_max_event_bytes(
+  config: Config,
+  max_event_bytes max_event_bytes: Int,
+) -> Result(Config, Error) {
+  with_limits(
+    config,
+    config.max_topic_bytes,
+    max_event_bytes,
+    config.max_channels,
+    config.max_pending,
+    config.heartbeat_timeout_milliseconds,
+  )
+}
+
+/// Sets the maximum number of concurrent channel memberships per connection.
+///
+/// Accepts `1` through `9_007_199_254_740_991`. Preserves all other fields in
+/// `config`.
+pub fn with_max_channels(
+  config: Config,
+  max_channels max_channels: Int,
+) -> Result(Config, Error) {
+  with_limits(
+    config,
+    config.max_topic_bytes,
+    config.max_event_bytes,
+    max_channels,
+    config.max_pending,
+    config.heartbeat_timeout_milliseconds,
+  )
+}
+
+/// Sets the maximum combined number of pending joins and pending reply
+/// operations per connection.
+///
+/// Accepts `1` through `9_007_199_254_740_991`. Exceeding this limit on an
+/// incoming join or replyable message disconnects the connection with
+/// `Fault("pending_capacity")`.
+pub fn with_max_pending(
+  config: Config,
+  max_pending max_pending: Int,
+) -> Result(Config, Error) {
+  with_limits(
+    config,
+    config.max_topic_bytes,
+    config.max_event_bytes,
+    config.max_channels,
+    max_pending,
+    config.heartbeat_timeout_milliseconds,
+  )
+}
+
+/// Sets the heartbeat timeout duration in milliseconds.
+///
+/// Accepts `1` through `9_007_199_254_740_990`. The connection expires when
+/// `now_milliseconds` reaches `last_heartbeat_milliseconds + timeout + 1`.
+pub fn with_heartbeat_timeout(
+  config: Config,
+  timeout_milliseconds timeout_milliseconds: Int,
+) -> Result(Config, Error) {
+  with_limits(
+    config,
+    config.max_topic_bytes,
+    config.max_event_bytes,
+    config.max_channels,
+    config.max_pending,
+    timeout_milliseconds,
+  )
+}
+
+/// Enables or disables resolving an empty `""` message topic to the sole
+/// established channel on a connection.
+///
+/// When enabled and the connection has exactly one established channel,
+/// `resolve_topic` maps `""` to that channel's topic. With zero or multiple
+/// established channels, `""` stays unresolved.
 pub fn with_topicless_events(config: Config, enabled: Bool) -> Config {
   Config(..config, topicless_events: enabled)
 }
 
-/// Start a connection. The host must issue a new unique epoch on reconnect.
-pub fn new(config: Config, epoch: String, now_ms: Int) -> Result(State, Error) {
+/// Creates a new protocol `State` for a connection identified by `epoch`.
+///
+/// `epoch` must be non-empty and at most 256 UTF-8 bytes; otherwise returns
+/// `Error(InvalidIdentity)`. `now_milliseconds` sets the initial heartbeat
+/// clock baseline and must leave room for the configured heartbeat deadline
+/// within the safe-integer range; otherwise returns `Error(InvalidClock)`.
+/// Negative monotonic clock origins are valid.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// let assert Ok(config) =
+///   beryl_protocol.config()
+///   |> beryl_protocol.with_heartbeat_timeout(30_000)
+/// let assert Ok(_state) = beryl_protocol.new(config, "conn-1", 1000)
+/// ```
+pub fn new(
+  config: Config,
+  epoch: String,
+  now_milliseconds: Int,
+) -> Result(State, Error) {
   use <- bool.guard(
     when: string.is_empty(epoch) || string.byte_size(epoch) > 256,
     return: Error(InvalidIdentity),
   )
   use <- bool.guard(
-    when: !safe_deadline(now_ms, config.heartbeat_timeout_ms),
+    when: !safe_deadline(
+      now_milliseconds,
+      config.heartbeat_timeout_milliseconds,
+    ),
     return: Error(InvalidClock),
   )
   Ok(State(
@@ -289,14 +747,34 @@ pub fn new(config: Config, epoch: String, now_ms: Int) -> Result(State, Error) {
     next_channel: 1,
     next_operation: 1,
     memberships: dict.new(),
+    channel_topics: dict.new(),
+    pending_joins: 0,
     replies: dict.new(),
-    last_heartbeat_ms: now_ms,
+    reply_references: dict.new(),
+    last_heartbeat_milliseconds: now_milliseconds,
     closing: None,
     closed: False,
   ))
 }
 
-/// Validate the syntax shared with beryl's public topic helper.
+/// Validates a concrete channel topic name.
+///
+/// Rejects empty strings (`EmptyTopic`), leading or trailing `":"` characters,
+/// and C0/DEL/C1 control characters (`U+0000`–`U+001F` and `U+007F`–`U+009F`).
+/// Does not check byte length or reserved `"beryl:"` prefixes; use
+/// `valid_topic` and `reserved_topic` for policy checks.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// beryl_protocol.validate_topic("room:lobby")
+/// // -> Ok("room:lobby")
+///
+/// beryl_protocol.validate_topic("")
+/// // -> Error(beryl_protocol.EmptyTopic)
+/// ```
 pub fn validate_topic(topic: String) -> Result(String, ValidationError) {
   use <- bool.guard(when: string.is_empty(topic), return: Error(EmptyTopic))
   use <- bool.guard(
@@ -310,7 +788,11 @@ pub fn validate_topic(topic: String) -> Result(String, ValidationError) {
   Ok(topic)
 }
 
-/// Validate pattern syntax without adding topic-only restrictions.
+/// Validates a topic pattern string such as `"room:*"` or `"*"`.
+///
+/// Rejects empty strings (`EmptyTopic`) and C0/DEL/C1 control characters
+/// (`U+0000`–`U+001F` and `U+007F`–`U+009F`). Leading or trailing colons are
+/// permitted in patterns.
 pub fn validate_pattern(pattern: String) -> Result(String, ValidationError) {
   use <- bool.guard(when: string.is_empty(pattern), return: Error(EmptyTopic))
   use <- bool.guard(
@@ -320,7 +802,11 @@ pub fn validate_pattern(pattern: String) -> Result(String, ValidationError) {
   Ok(pattern)
 }
 
-/// Validate event syntax without adding protocol-only restrictions.
+/// Validates a protocol event name.
+///
+/// Rejects empty strings and C0/DEL/C1 control characters (`U+0000`–`U+001F`
+/// and `U+007F`–`U+009F`). Allows `"phx_*"` names; use `valid_event` or
+/// `event_allowed` to reject reserved Phoenix events and enforce byte limits.
 pub fn validate_event(event: String) -> Result(String, ValidationError) {
   use <- bool.guard(
     when: string.is_empty(event),
@@ -333,30 +819,38 @@ pub fn validate_event(event: String) -> Result(String, ValidationError) {
   Ok(event)
 }
 
-/// Apply inbound topic byte and syntax limits.
+/// Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+/// does not exceed `config`'s `max_topic_bytes`.
 pub fn valid_topic(config: Config, topic: String) -> Bool {
   topic_allowed(topic, config.max_topic_bytes)
 }
 
-// nolint: unused_exports -- host API used by beryl's existing configuration
-/// Shared inbound topic check for hosts with existing configuration types.
+// nolint: unused_exports -- host API used by beryl's configuration
+/// Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+/// is at most `max_bytes`.
 pub fn topic_allowed(topic: String, max_bytes: Int) -> Bool {
   string.byte_size(topic) <= max_bytes && result.is_ok(validate_topic(topic))
 }
 
 // nolint: unused_exports -- host API used by beryl's decoded dispatch
-/// Whether the topic is reserved for beryl's host machinery.
+/// Returns `True` if `topic` uses the reserved `"beryl:"` prefix.
+///
+/// Inbound client joins to reserved topics are rejected with
+/// `{"reason":"invalid_topic"}` before application dispatch.
 pub fn reserved_topic(topic: String) -> Bool {
   string.starts_with(topic, "beryl:")
 }
 
-/// Apply inbound application-event limits, including reserved `phx_` names.
+/// Returns `True` if `event` passes `validate_event`, does not start with
+/// `"phx_"`, and its UTF-8 byte length does not exceed `config`'s
+/// `max_event_bytes`.
 pub fn valid_event(config: Config, event: String) -> Bool {
   event_allowed(event, config.max_event_bytes)
 }
 
-// nolint: unused_exports -- host API used by beryl's existing configuration
-/// Shared inbound event check for hosts with existing configuration types.
+// nolint: unused_exports -- host API used by beryl's configuration
+/// Returns `True` if `event` passes `validate_event`, does not start with
+/// `"phx_"`, and its UTF-8 byte length is at most `max_bytes`.
 pub fn event_allowed(event: String, max_bytes: Int) -> Bool {
   string.byte_size(event) <= max_bytes
   && !string.starts_with(event, "phx_")
@@ -368,7 +862,7 @@ fn has_control_characters(value: String) -> Bool {
   |> string.to_utf_codepoints
   |> list.any(fn(codepoint) {
     let code = string.utf_codepoint_to_int(codepoint)
-    code < 32 || code == 127
+    code < 32 || code >= 127 && code <= 159
   })
 }
 
@@ -376,31 +870,42 @@ fn safe_integer(value: Int) -> Bool {
   value >= 0 - maximum_integer && value <= maximum_integer
 }
 
-fn safe_deadline(now_ms: Int, timeout_ms: Int) -> Bool {
-  safe_integer(now_ms) && now_ms < maximum_integer - timeout_ms
+fn safe_deadline(now_milliseconds: Int, timeout_milliseconds: Int) -> Bool {
+  safe_integer(now_milliseconds)
+  && now_milliseconds < maximum_integer - timeout_milliseconds
 }
 
 // nolint: unused_exports -- host API for connection-scoped indexes
-/// The connection identity, for host-owned indexes.
+/// Returns the opaque `Connection` identity for `state`.
 pub fn connection(state: State) -> Connection {
   state.connection
 }
 
-/// The connection's teardown reason, once teardown begins.
+/// Returns the connection's close reason once `Disconnect` or a fatal fault
+/// begins closing it, or `None` while the connection is open.
 pub fn close_reason(state: State) -> Option(CloseReason) {
   state.closing
 }
 
-/// The next required timer instant. Expiry is strictly after the timeout.
+/// Returns the monotonic millisecond timestamp when the connection expires due
+/// to a missed heartbeat, or `None` once the connection is closing or closed.
 pub fn next_deadline(state: State) -> Option(Int) {
   case state.closing, state.closed {
     None, False ->
-      Some(state.last_heartbeat_ms + state.config.heartbeat_timeout_ms + 1)
+      Some(
+        state.last_heartbeat_milliseconds
+        + state.config.heartbeat_timeout_milliseconds
+        + 1,
+      )
     Some(_), False | None, True | Some(_), True -> None
   }
 }
 
-/// Current established channel, excluding channels whose close has begun.
+/// Returns the active `Channel` for `topic` only when its membership is in the
+/// established phase.
+///
+/// Returns `Error(Nil)` if `topic` is authorizing, admitting, closing, or not
+/// joined.
 pub fn channel(state: State, topic: String) -> Result(Channel, Nil) {
   use membership <- result.try(dict.get(state.memberships, topic))
   case membership.phase {
@@ -409,17 +914,20 @@ pub fn channel(state: State, topic: String) -> Result(Channel, Nil) {
   }
 }
 
-// nolint: unused_exports -- host API for existing join-admission telemetry
-/// Whether a new join can fit, accounting for same-topic replacement.
+/// Returns `True` if `topic` can start a join without exceeding `max_channels`.
+///
+/// Replacing an existing membership on `topic` is permitted even when the
+/// connection is already at `max_channels`.
 pub fn can_join(state: State, topic: String) -> Bool {
   dict.has_key(state.memberships, topic)
   || dict.size(state.memberships) < state.config.max_channels
 }
 
-/// Current channel's wire join reference. Missing references are not identities.
-pub fn joined_ref(state: State, topic: String) -> Option(String) {
+/// Returns the client's wire `join_reference` for `topic` when the channel is
+/// established, or `None` otherwise.
+pub fn joined_reference(state: State, topic: String) -> Option(String) {
   case dict.get(state.memberships, topic) {
-    Ok(Membership(phase: Established(_), join_ref:, ..)) -> join_ref
+    Ok(Membership(phase: Established(_), join_reference:, ..)) -> join_reference
     Ok(Membership(phase: Authorizing(..), ..))
     | Ok(Membership(phase: Admitting(..), ..))
     | Ok(Membership(phase: Closing(..), ..))
@@ -428,16 +936,21 @@ pub fn joined_ref(state: State, topic: String) -> Option(String) {
 }
 
 // nolint: unused_exports -- host API used by beryl's cleanup interpreter
-/// Wire reference for an instance, including one awaiting host cleanup.
-pub fn instance_ref(state: State, topic: String) -> Option(String) {
+/// Returns the wire `join_reference` for any current membership on `topic`
+/// across all phases (authorizing, admitting, established, or closing), or
+/// `None` if `topic` has no membership or no join reference.
+pub fn instance_reference(state: State, topic: String) -> Option(String) {
   case dict.get(state.memberships, topic) {
-    Ok(membership) -> membership.join_ref
+    Ok(membership) -> membership.join_reference
     Error(Nil) -> None
   }
 }
 
 // nolint: unused_exports -- host API used by beryl's effect interpreter
-/// A push-capable instance, including a draining worker.
+/// Returns the `Channel` for `topic` if `can_push` is `True` for it.
+///
+/// Succeeds for established channels and for closing channels configured with
+/// `DrainBeforeCleanup` until `DrainFinished` or `CleanupFinished` runs.
 pub fn push_channel(state: State, topic: String) -> Result(Channel, Nil) {
   use membership <- result.try(dict.get(state.memberships, topic))
   case can_push(state, membership.channel) {
@@ -446,7 +959,7 @@ pub fn push_channel(state: State, topic: String) -> Result(Channel, Nil) {
   }
 }
 
-/// Sorted established topics, used for host delivery-index reconstruction.
+/// Returns the sorted list of topics with established memberships.
 pub fn topics(state: State) -> List(String) {
   state.memberships
   |> dict.to_list
@@ -460,7 +973,12 @@ pub fn topics(state: State) -> List(String) {
 }
 
 // nolint: unused_exports -- host API used before per-channel rate admission
-/// Resolve an opt-in topicless event without guessing between channels.
+/// Resolves an empty `requested` topic to the sole established topic when
+/// `topicless_events` is enabled in `Config`.
+///
+/// Returns `requested` unchanged when `requested` is non-empty, when
+/// `topicless_events` is disabled, or when zero or more than one topic is
+/// established.
 pub fn resolve_topic(state: State, requested: String) -> String {
   use <- bool.guard(
     when: requested != "" || !state.config.topicless_events,
@@ -473,41 +991,45 @@ pub fn resolve_topic(state: State, requested: String) -> String {
 }
 
 // nolint: unused_exports -- host API used before per-channel rate admission
-/// Preserve Phoenix's omitted-reference behavior: only two differing supplied
-/// references prove that a frame belongs to an old channel instance.
-pub fn stale_join_ref(
+/// Returns `True` when `sent` has a join reference that does not match the
+/// current membership's `instance_reference` on `topic`.
+///
+/// An omitted (`None`) join reference is never considered stale.
+pub fn stale_join_reference(
   state: State,
   topic: String,
   sent: Option(String),
 ) -> Bool {
-  case sent, joined_ref(state, topic) {
+  case sent, instance_reference(state, topic) {
     Some(sent), Some(current) -> sent != current
     Some(_), None | None, Some(_) | None, None -> False
   }
 }
 
-// nolint: unused_exports -- host API for draining-worker delivery
-/// Whether pushes/committed worker replies can still target this instance.
+/// Returns `True` if `Push` actions on `channel` are currently permitted.
+///
+/// Returns `True` while `channel` is established or while it is closing under
+/// `DrainBeforeCleanup` before `DrainFinished`. Returns `False` during
+/// authorization, admission, immediate-invalidation close, or after cleanup.
 pub fn can_push(state: State, channel: Channel) -> Bool {
-  state.memberships
-  |> dict.values
-  |> list.any(fn(membership) {
-    membership.channel == channel
-    && case membership.phase {
-      Established(_) | Closing(close_mode: DrainBeforeCleanup, ..) -> True
-      Authorizing(..)
-      | Admitting(..)
-      | Closing(close_mode: InvalidateImmediately, ..) -> False
-    }
-  })
+  case membership_for_channel(state, channel) {
+    Ok(membership) ->
+      case membership.phase {
+        Established(_) | Closing(close_mode: DrainBeforeCleanup, ..) -> True
+        Authorizing(..)
+        | Admitting(..)
+        | Closing(close_mode: InvalidateImmediately, ..) -> False
+      }
+    Error(Nil) -> False
+  }
 }
 
-// nolint: unused_exports -- host API used by beryl's callback wrapper
-/// Retrieve the outstanding authorization handle for a host callback.
+/// Returns the `(channel, operation)` pair for a topic currently awaiting join
+/// authorization, or `Error(Nil)` if `topic` is not in the authorizing phase.
 pub fn pending_join(
   state: State,
   topic: String,
-) -> Result(#(Channel, Operation), Nil) {
+) -> Result(#(Channel, Operation(JoinKind)), Nil) {
   use membership <- result.try(dict.get(state.memberships, topic))
   case membership.phase {
     Authorizing(operation, _) -> Ok(#(membership.channel, operation))
@@ -515,25 +1037,31 @@ pub fn pending_join(
   }
 }
 
-// nolint: unused_exports -- host API for backwards-compatible BEAM handles
-/// Wire metadata for a host's join-handle wrapper, never for capability lookup.
+/// Returns `#(topic, join_reference, message_reference)` for a pending join
+/// `operation` while its membership is authorizing or admitting.
+///
+/// Returns `Error(Nil)` once the join completes, is rejected, or is superseded.
 pub fn join_wire_key(
   state: State,
-  operation: Operation,
+  operation: Operation(JoinKind),
 ) -> Result(#(String, Option(String), Option(String)), Nil) {
   use membership <- result.try(membership_for_channel(state, operation.channel))
   case membership.phase {
-    Authorizing(pending, ref)
-      | Admitting(pending, ref, _, _)
-      if pending == operation
-    -> Ok(#(membership.topic, membership.join_ref, ref))
+    Authorizing(pending, reference) if pending == operation ->
+      Ok(#(membership.topic, membership.join_reference, reference))
+    Admitting(pending, reference, _, _)
+      if pending.sequence == operation.sequence
+    -> Ok(#(membership.topic, membership.join_reference, reference))
     Authorizing(..) | Admitting(..) | Established(_) | Closing(..) -> Error(Nil)
   }
 }
 
-// nolint: unused_exports -- host API used by beryl's cleanup interpreter
-/// Retrieve the current generation-scoped cleanup barrier.
-pub fn pending_cleanup(state: State, topic: String) -> Result(Operation, Nil) {
+/// Returns the pending cleanup `Operation(CleanupKind)` for `topic` while its
+/// membership is closing, or `Error(Nil)` otherwise.
+pub fn pending_cleanup(
+  state: State,
+  topic: String,
+) -> Result(Operation(CleanupKind), Nil) {
   use membership <- result.try(dict.get(state.memberships, topic))
   case membership.phase {
     Closing(operation:, ..) -> Ok(operation)
@@ -541,62 +1069,101 @@ pub fn pending_cleanup(state: State, topic: String) -> Result(Operation, Nil) {
   }
 }
 
-/// Number of retained join/reply operations; host byte limits are independent.
+/// Returns the total count of pending joins (authorizing or admitting) plus
+/// in-flight reply capabilities currently tracked by `state`.
 pub fn pending_count(state: State) -> Int {
-  let joins =
-    state.memberships
-    |> dict.values
-    |> list.count(fn(membership) {
-      case membership.phase {
-        Authorizing(..) | Admitting(..) -> True
-        Established(_) | Closing(..) -> False
-      }
-    })
-  joins + dict.size(state.replies)
+  state.pending_joins + dict.size(state.replies)
 }
 
-/// Whether a reply operation is still live.
-pub fn reply_pending(state: State, operation: Operation) -> Bool {
+/// Returns `True` if `operation` still refers to an unanswered reply
+/// capability in `state`.
+pub fn reply_pending(state: State, operation: Operation(ReplyKind)) -> Bool {
   dict.has_key(state.replies, operation)
 }
 
-// nolint: unused_exports -- host API for backwards-compatible BEAM handles
-/// Wire metadata for a host's backwards-compatible public handle wrapper.
-/// These fields are not the operation's identity.
+/// Returns `#(topic, join_reference, Some(message_reference))` for an
+/// unanswered reply `operation`, or `Error(Nil)` if already answered,
+/// discarded, or invalidated by channel close.
 pub fn reply_wire_key(
   state: State,
-  operation: Operation,
+  operation: Operation(ReplyKind),
 ) -> Result(#(String, Option(String), Option(String)), Nil) {
   use reply <- result.try(dict.get(state.replies, operation))
   use membership <- result.map(membership_for_channel(state, reply.channel))
-  #(membership.topic, membership.join_ref, Some(reply.ref))
+  #(membership.topic, membership.join_reference, Some(reply.reference))
 }
 
-/// Apply one input without clock reads, IO, global state, or host callbacks.
+/// Advances the protocol state machine by one `input` at `now_milliseconds`.
+///
+/// Returns `Ok(#(next_state, actions))` on success. While the connection is
+/// not closed, the returned action list always ends with
+/// `Deadline(next_deadline(next_state))`. Once closed, `step` is a no-op and
+/// returns `Ok(#(state, []))`.
+///
+/// Returns `Error(InvalidClock)` if `now_milliseconds` cannot form a safe
+/// deadline or moves backward on a `Heartbeat` frame. Returns
+/// `Error(CounterExhausted)` if the channel or operation counter reaches the
+/// safe-integer ceiling.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+/// import gleam/dynamic
+/// import gleam/json
+/// import gleam/option.{Some}
+///
+/// let assert Ok(state) =
+///   beryl_protocol.new(beryl_protocol.config(), "conn-step", 1000)
+/// let join =
+///   beryl_protocol.Join(
+///     topic: "room:lobby",
+///     payload: dynamic.nil(),
+///     join_reference: Some("1"),
+///     reference: Some("1"),
+///   )
+/// let assert Ok(#(state, actions)) =
+///   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+/// let assert [beryl_protocol.DeliverJoin(_channel, op, _topic, _payload), ..] =
+///   actions
+/// let assert Ok(#(_state, _actions)) =
+///   beryl_protocol.step(
+///     state,
+///     beryl_protocol.AcceptJoin(
+///       op,
+///       json.object([]),
+///       beryl_protocol.InvalidateImmediately,
+///     ),
+///     1005,
+///   )
+/// ```
 pub fn step(
   state: State,
   input: Input,
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   use <- bool.guard(
-    when: !safe_deadline(now_ms, state.config.heartbeat_timeout_ms),
+    when: !safe_deadline(
+      now_milliseconds,
+      state.config.heartbeat_timeout_milliseconds,
+    ),
     return: Error(InvalidClock),
   )
   use <- bool.guard(when: state.closed, return: Ok(#(state, [])))
-  use #(next, actions) <- result.map(transition(state, input, now_ms))
+  use #(next, actions) <- result.map(transition(state, input, now_milliseconds))
   #(next, list.append(actions, [Deadline(next_deadline(next))]))
 }
 
 fn transition(
   state: State,
   input: Input,
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   case input {
     Receive(decoded) ->
       case state.closing {
         Some(_) -> Ok(#(state, []))
-        None -> receive(state, decoded, now_ms)
+        None -> receive(state, decoded, now_milliseconds)
       }
     AcceptJoin(operation, payload, mode) ->
       answer_join(state, operation, payload, Some(mode))
@@ -628,10 +1195,11 @@ fn transition(
       }
     DrainFinished(operation, reason) ->
       Ok(finish_drain(state, operation, reason))
-    CleanupFinished(operation) -> finish_cleanup(state, operation, now_ms)
+    CleanupFinished(operation) ->
+      finish_cleanup(state, operation, now_milliseconds)
     CheckDeadline ->
       case next_deadline(state) {
-        Some(deadline) if now_ms >= deadline ->
+        Some(deadline) if now_milliseconds >= deadline ->
           disconnect(state, HeartbeatTimeout)
         Some(_) | None -> Ok(#(state, []))
       }
@@ -642,41 +1210,46 @@ fn transition(
 fn receive(
   state: State,
   decoded: Decoded,
-  now_ms: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   case decoded {
-    Heartbeat(ref) -> {
+    Heartbeat(reference) -> {
       use <- bool.guard(
-        when: now_ms < state.last_heartbeat_ms,
+        when: now_milliseconds < state.last_heartbeat_milliseconds,
         return: Error(InvalidClock),
       )
       Ok(
-        #(State(..state, last_heartbeat_ms: now_ms), [Send(HeartbeatReply(ref))]),
+        #(State(..state, last_heartbeat_milliseconds: now_milliseconds), [
+          Send(HeartbeatReply(reference)),
+        ]),
       )
     }
-    Join(topic, payload, join_ref, ref) -> {
+    Join(topic, payload, join_reference, reference) -> {
       use <- bool.guard(
         when: !valid_topic(state.config, topic) || reserved_topic(topic),
         return: Ok(
-          #(state, [error_reply(join_ref, ref, topic, "invalid_topic")]),
+          #(state, [
+            error_reply(join_reference, reference, topic, "invalid_topic"),
+          ]),
         ),
       )
       case dict.get(state.memberships, topic) {
         Ok(membership) -> begin_close(state, membership, Normal, Some(decoded))
-        Error(Nil) -> begin_join(state, topic, payload, join_ref, ref)
+        Error(Nil) ->
+          begin_join(state, topic, payload, join_reference, reference)
       }
     }
-    Leave(topic, join_ref, ref) -> {
+    Leave(topic, join_reference, reference) -> {
       use <- bool.guard(
         when: !valid_topic(state.config, topic)
-          || stale_join_ref(state, topic, join_ref),
+          || stale_join_reference(state, topic, join_reference),
         return: Ok(#(state, [])),
       )
-      let acknowledgment = case ref {
+      let acknowledgment = case reference {
         Some(_) -> [
           Send(ReplyMessage(
-            joined_ref(state, topic),
-            ref,
+            instance_reference(state, topic),
+            reference,
             topic,
             StatusOk,
             json.object([]),
@@ -697,8 +1270,8 @@ fn receive(
         }
       }
     }
-    Message(topic, event, payload, join_ref, ref) -> {
-      receive_message(state, topic, event, payload, join_ref, ref)
+    Message(topic, event, payload, join_reference, reference) -> {
+      receive_message(state, topic, event, payload, join_reference, reference)
     }
   }
 }
@@ -708,8 +1281,8 @@ fn receive_message(
   topic: String,
   event: String,
   payload: Dynamic,
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
 ) -> Result(#(State, List(Action)), Error) {
   let topic = resolve_topic(state, topic)
   use <- bool.guard(
@@ -718,18 +1291,18 @@ fn receive_message(
   )
   case channel(state, topic) {
     Error(Nil) -> {
-      let actions = case ref {
-        Some(_) -> [error_reply(None, ref, topic, "unmatched topic")]
+      let actions = case reference {
+        Some(_) -> [error_reply(None, reference, topic, "unmatched topic")]
         None -> []
       }
       Ok(#(state, actions))
     }
     Ok(channel) -> {
       use <- bool.guard(
-        when: stale_join_ref(state, topic, join_ref),
+        when: stale_join_reference(state, topic, join_reference),
         return: Ok(#(state, [])),
       )
-      begin_message(state, channel, topic, event, payload, ref)
+      begin_message(state, channel, topic, event, payload, reference)
     }
   }
 }
@@ -738,16 +1311,20 @@ fn begin_join(
   state: State,
   topic: String,
   payload: Dynamic,
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
 ) -> Result(#(State, List(Action)), Error) {
   use <- bool.guard(
     when: !can_join(state, topic),
-    return: Ok(#(state, [error_reply(join_ref, ref, topic, "too_many_topics")])),
+    return: Ok(
+      #(state, [
+        error_reply(join_reference, reference, topic, "too_many_topics"),
+      ]),
+    ),
   )
-  use <- bool.guard(
+  use <- bool.lazy_guard(
     when: pending_count(state) >= state.config.max_pending,
-    return: disconnect(state, Fault("pending_capacity")),
+    return: fn() { disconnect(state, Fault("pending_capacity")) },
   )
   use <- bool.guard(
     when: state.next_channel >= maximum_integer,
@@ -756,12 +1333,16 @@ fn begin_join(
   let channel = Channel(state.connection, state.next_channel)
   use #(state, operation) <- result.map(allocate(state, channel))
   let membership =
-    Membership(channel, topic, join_ref, Authorizing(operation, ref))
+    Membership(
+      channel,
+      topic,
+      join_reference,
+      Authorizing(operation, reference),
+    )
   #(
-    State(
-      ..state,
-      next_channel: state.next_channel + 1,
-      memberships: dict.insert(state.memberships, topic, membership),
+    put_membership(
+      State(..state, next_channel: state.next_channel + 1),
+      membership,
     ),
     [DeliverJoin(channel, operation, topic, payload)],
   )
@@ -770,7 +1351,7 @@ fn begin_join(
 fn allocate(
   state: State,
   channel: Channel,
-) -> Result(#(State, Operation), Error) {
+) -> Result(#(State, Operation(kind)), Error) {
   use <- bool.guard(
     when: state.next_operation >= maximum_integer,
     return: Error(CounterExhausted),
@@ -785,58 +1366,78 @@ fn membership_for_channel(
   state: State,
   channel: Channel,
 ) -> Result(Membership, Nil) {
-  state.memberships
-  |> dict.values
-  |> list.find(fn(membership) { membership.channel == channel })
+  use topic <- result.try(dict.get(state.channel_topics, channel))
+  dict.get(state.memberships, topic)
+}
+
+fn pending_join_count(membership: Membership) -> Int {
+  case membership.phase {
+    Authorizing(..) | Admitting(..) -> 1
+    Established(_) | Closing(..) -> 0
+  }
+}
+
+fn put_membership(state: State, membership: Membership) -> State {
+  let state = delete_membership(state, membership.topic)
+  State(
+    ..state,
+    memberships: dict.insert(state.memberships, membership.topic, membership),
+    channel_topics: dict.insert(
+      state.channel_topics,
+      membership.channel,
+      membership.topic,
+    ),
+    pending_joins: state.pending_joins + pending_join_count(membership),
+  )
+}
+
+fn delete_membership(state: State, topic: String) -> State {
+  case dict.get(state.memberships, topic) {
+    Error(Nil) -> state
+    Ok(membership) ->
+      State(
+        ..state,
+        memberships: dict.delete(state.memberships, topic),
+        channel_topics: dict.delete(state.channel_topics, membership.channel),
+        pending_joins: state.pending_joins - pending_join_count(membership),
+      )
+  }
 }
 
 fn answer_join(
   state: State,
-  operation: Operation,
+  operation: Operation(JoinKind),
   payload: Json,
   mode: Option(CloseMode),
 ) -> Result(#(State, List(Action)), Error) {
   case membership_for_channel(state, operation.channel) {
-    Ok(Membership(phase: Authorizing(pending, ref), ..) as membership)
+    Ok(Membership(phase: Authorizing(pending, reference), ..) as membership)
       if pending == operation
     ->
       case mode {
         None ->
           Ok(
-            #(
-              State(
-                ..state,
-                memberships: dict.delete(state.memberships, membership.topic),
-              ),
-              [
-                Send(ReplyMessage(
-                  membership.join_ref,
-                  ref,
-                  membership.topic,
-                  StatusError,
-                  payload,
-                )),
-              ],
-            ),
+            #(delete_membership(state, membership.topic), [
+              Send(ReplyMessage(
+                membership.join_reference,
+                reference,
+                membership.topic,
+                StatusError,
+                payload,
+              )),
+            ]),
           )
         Some(mode) -> {
+          let admission = Operation(operation.channel, operation.sequence)
           let membership =
             Membership(
               ..membership,
-              phase: Admitting(operation, ref, payload, mode),
+              phase: Admitting(admission, reference, payload, mode),
             )
           Ok(
-            #(
-              State(
-                ..state,
-                memberships: dict.insert(
-                  state.memberships,
-                  membership.topic,
-                  membership,
-                ),
-              ),
-              [AdmitJoin(membership.channel, operation, membership.topic)],
-            ),
+            #(put_membership(state, membership), [
+              AdmitJoin(membership.channel, admission, membership.topic),
+            ]),
           )
         }
       }
@@ -846,47 +1447,33 @@ fn answer_join(
 
 fn finish_admission(
   state: State,
-  operation: Operation,
+  operation: Operation(AdmissionKind),
   accepted: Bool,
 ) -> Result(#(State, List(Action)), Error) {
   case membership_for_channel(state, operation.channel) {
     Ok(
-      Membership(phase: Admitting(pending, ref, payload, mode), ..) as membership,
+      Membership(phase: Admitting(pending, reference, payload, mode), ..) as membership,
     )
       if pending == operation
     ->
       case accepted {
         False -> {
-          let state =
-            State(
-              ..state,
-              memberships: dict.delete(state.memberships, membership.topic),
-            )
+          let state = delete_membership(state, membership.topic)
           disconnect(state, Fault("admission_rejected"))
         }
         True -> {
           let membership = Membership(..membership, phase: Established(mode))
           Ok(
-            #(
-              State(
-                ..state,
-                memberships: dict.insert(
-                  state.memberships,
-                  membership.topic,
-                  membership,
-                ),
-              ),
-              [
-                Joined(membership.channel, membership.topic),
-                Send(ReplyMessage(
-                  membership.join_ref,
-                  ref,
-                  membership.topic,
-                  StatusOk,
-                  payload,
-                )),
-              ],
-            ),
+            #(put_membership(state, membership), [
+              Joined(membership.channel, membership.topic),
+              Send(ReplyMessage(
+                membership.join_reference,
+                reference,
+                membership.topic,
+                StatusOk,
+                payload,
+              )),
+            ]),
           )
         }
       }
@@ -900,31 +1487,27 @@ fn begin_message(
   topic: String,
   event: String,
   payload: Dynamic,
-  ref: Option(String),
+  reference: Option(String),
 ) -> Result(#(State, List(Action)), Error) {
-  case ref {
+  case reference {
     None -> Ok(#(state, [DeliverMessage(channel, topic, event, payload, None)]))
-    Some(ref) -> {
-      let duplicate =
-        state.replies
-        |> dict.values
-        |> list.any(fn(reply) { reply.channel == channel && reply.ref == ref })
+    Some(reference) -> {
       use <- bool.guard(
-        when: duplicate,
+        when: dict.has_key(state.reply_references, #(channel, reference)),
         return: Ok(
           #(state, [
             error_reply(
-              joined_ref(state, topic),
-              Some(ref),
+              joined_reference(state, topic),
+              Some(reference),
               topic,
               "duplicate_ref",
             ),
           ]),
         ),
       )
-      use <- bool.guard(
+      use <- bool.lazy_guard(
         when: pending_count(state) >= state.config.max_pending,
-        return: disconnect(state, Fault("pending_capacity")),
+        return: fn() { disconnect(state, Fault("pending_capacity")) },
       )
       use #(state, operation) <- result.map(allocate(state, channel))
       #(
@@ -933,7 +1516,12 @@ fn begin_message(
           replies: dict.insert(
             state.replies,
             operation,
-            PendingReply(channel, ref),
+            PendingReply(channel, reference),
+          ),
+          reply_references: dict.insert(
+            state.reply_references,
+            #(channel, reference),
+            Nil,
           ),
         ),
         [DeliverMessage(channel, topic, event, payload, Some(operation))],
@@ -944,7 +1532,7 @@ fn begin_message(
 
 fn consume_reply(
   state: State,
-  operation: Operation,
+  operation: Operation(ReplyKind),
   answer: Option(#(Status, Json)),
 ) -> #(State, List(Action)) {
   case dict.get(state.replies, operation) {
@@ -953,8 +1541,8 @@ fn consume_reply(
       let actions = case answer, membership_for_channel(state, reply.channel) {
         Some(#(status, payload)), Ok(membership) -> [
           Send(ReplyMessage(
-            membership.join_ref,
-            Some(reply.ref),
+            membership.join_reference,
+            Some(reply.reference),
             membership.topic,
             status,
             payload,
@@ -962,9 +1550,24 @@ fn consume_reply(
         ]
         None, Ok(_) | Some(_), Error(Nil) | None, Error(Nil) -> []
       }
-      #(State(..state, replies: dict.delete(state.replies, operation)), actions)
+      #(delete_reply(state, operation, reply), actions)
     }
   }
+}
+
+fn delete_reply(
+  state: State,
+  operation: Operation(ReplyKind),
+  reply: PendingReply,
+) -> State {
+  State(
+    ..state,
+    replies: dict.delete(state.replies, operation),
+    reply_references: dict.delete(state.reply_references, #(
+      reply.channel,
+      reply.reference,
+    )),
+  )
 }
 
 fn begin_close(
@@ -975,20 +1578,19 @@ fn begin_close(
 ) -> Result(#(State, List(Action)), Error) {
   case membership.phase {
     Closing(..) -> Ok(#(state, []))
-    Authorizing(operation, _) | Admitting(operation, _, _, _) -> {
+    Authorizing(..) | Admitting(..) -> {
       use #(state, actions) <- result.try(reject_pending_for_close(
         state,
         membership,
-        operation,
       ))
       case replacement {
-        Some(Join(topic, payload, join_ref, ref)) -> {
+        Some(Join(topic, payload, join_reference, reference)) -> {
           use #(state, next_actions) <- result.map(begin_join(
             state,
             topic,
             payload,
-            join_ref,
-            ref,
+            join_reference,
+            reference,
           ))
           #(state, list.append(actions, next_actions))
         }
@@ -1001,17 +1603,9 @@ fn begin_close(
       let membership =
         Membership(
           ..membership,
-          phase: Closing(operation, reason, mode, replacement),
+          phase: Closing(operation, reason, mode, replacement, False),
         )
-      let state =
-        State(
-          ..state,
-          memberships: dict.insert(
-            state.memberships,
-            membership.topic,
-            membership,
-          ),
-        )
+      let state = put_membership(state, membership)
       let state = case mode {
         InvalidateImmediately -> drop_channel_replies(state, membership.channel)
         DrainBeforeCleanup -> state
@@ -1026,63 +1620,60 @@ fn begin_close(
 fn reject_pending_for_close(
   state: State,
   membership: Membership,
-  operation: Operation,
 ) -> Result(#(State, List(Action)), Error) {
   case membership.phase {
-    Authorizing(..) ->
+    Authorizing(operation, _) ->
       answer_join(state, operation, reason("join not acknowledged"), None)
-    Admitting(_, ref, _, _) ->
+    Admitting(_, reference, _, _) ->
       Ok(
-        #(
-          State(
-            ..state,
-            memberships: dict.delete(state.memberships, membership.topic),
+        #(delete_membership(state, membership.topic), [
+          error_reply(
+            membership.join_reference,
+            reference,
+            membership.topic,
+            "join not acknowledged",
           ),
-          [
-            error_reply(
-              membership.join_ref,
-              ref,
-              membership.topic,
-              "join not acknowledged",
-            ),
-          ],
-        ),
+        ]),
       )
     Established(_) | Closing(..) -> Ok(#(state, []))
   }
 }
 
 fn drop_channel_replies(state: State, channel: Channel) -> State {
-  State(
-    ..state,
-    replies: dict.filter(state.replies, fn(_, reply) {
-      reply.channel != channel
-    }),
-  )
+  dict.fold(state.replies, state, fn(state, operation, reply) {
+    case reply.channel == channel {
+      True -> delete_reply(state, operation, reply)
+      False -> state
+    }
+  })
 }
 
 fn finish_drain(
   state: State,
-  operation: Operation,
+  operation: Operation(CleanupKind),
   reason: CloseReason,
 ) -> #(State, List(Action)) {
   case membership_for_channel(state, operation.channel) {
-    Ok(Membership(phase: Closing(pending, _, _, replacement), ..) as membership)
+    Ok(
+      Membership(phase: Closing(pending, _, _, replacement, False), ..) as membership,
+    )
       if pending == operation
     -> {
       let membership =
         Membership(
           ..membership,
-          phase: Closing(pending, reason, InvalidateImmediately, replacement),
+          phase: Closing(
+            pending,
+            reason,
+            InvalidateImmediately,
+            replacement,
+            True,
+          ),
         )
       #(
-        State(
-          ..drop_channel_replies(state, membership.channel),
-          memberships: dict.insert(
-            state.memberships,
-            membership.topic,
-            membership,
-          ),
+        put_membership(
+          drop_channel_replies(state, membership.channel),
+          membership,
         ),
         [],
       )
@@ -1093,25 +1684,33 @@ fn finish_drain(
 
 fn finish_cleanup(
   state: State,
-  operation: Operation,
-  now_ms: Int,
+  operation: Operation(CleanupKind),
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   case membership_for_channel(state, operation.channel) {
     Ok(
-      Membership(phase: Closing(pending, reason, _, replacement), ..) as membership,
+      Membership(phase: Closing(pending, reason, _, replacement, _), ..) as membership,
     )
       if pending == operation
     -> {
       let state =
-        State(
-          ..drop_channel_replies(state, membership.channel),
-          memberships: dict.delete(state.memberships, membership.topic),
+        delete_membership(
+          drop_channel_replies(state, membership.channel),
+          membership.topic,
         )
       let terminal =
-        Send(TerminalMessage(membership.join_ref, membership.topic, reason))
+        Send(TerminalMessage(
+          membership.join_reference,
+          membership.topic,
+          reason,
+        ))
       case state.closing, replacement {
         None, Some(decoded) -> {
-          use #(state, actions) <- result.map(receive(state, decoded, now_ms))
+          use #(state, actions) <- result.map(receive(
+            state,
+            decoded,
+            now_milliseconds,
+          ))
           #(state, [terminal, ..actions])
         }
         None, None | Some(_), _ -> {
@@ -1165,39 +1764,38 @@ fn reason(text: String) -> Json {
 }
 
 fn error_reply(
-  join_ref: Option(String),
-  ref: Option(String),
+  join_reference: Option(String),
+  reference: Option(String),
   topic: String,
   text: String,
 ) -> Action {
-  Send(ReplyMessage(join_ref, ref, topic, StatusError, reason(text)))
+  Send(ReplyMessage(join_reference, reference, topic, StatusError, reason(text)))
 }
 
 type ExportedMembership {
   ExportedMembership(
     generation: Int,
     topic: String,
-    join_ref: Option(String),
+    join_reference: Option(String),
     phase: String,
     mode: String,
     operation: Option(Int),
-    ref: Option(String),
+    reference: Option(String),
     replacement: Bool,
   )
 }
 
 type ExportedReply {
-  ExportedReply(generation: Int, operation: Int, ref: String)
+  ExportedReply(generation: Int, operation: Int, reference: String)
 }
 
 type ExportedState {
   ExportedState(
-    version: Int,
     config: Config,
     epoch: String,
     next_channel: Int,
     next_operation: Int,
-    heartbeat_remaining_ms: Int,
+    heartbeat_remaining_milliseconds: Int,
     memberships: List(ExportedMembership),
     replies: List(ExportedReply),
     closing: Option(String),
@@ -1205,19 +1803,29 @@ type ExportedState {
   )
 }
 
-/// Export bounded version-1 JSON, without callbacks, application payloads or
-/// clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
-/// string in the host attachment envelope.
-pub fn export(state: State, now_ms: Int) -> Result(String, Error) {
+/// Serializes `state` into a version `1` JSON snapshot at `now_milliseconds`.
+///
+/// Records remaining heartbeat time relative to `now_milliseconds` so `restore`
+/// can rebase the deadline onto a new monotonic clock. Returns
+/// `Error(InvalidClock)` if `now_milliseconds` is out of range or precedes the
+/// last heartbeat, and `Error(SnapshotTooLarge)` if the JSON output exceeds
+/// 1 MiB (`1_048_576` bytes).
+pub fn export(state: State, now_milliseconds: Int) -> Result(String, Error) {
   use <- bool.guard(
-    when: !safe_deadline(now_ms, state.config.heartbeat_timeout_ms)
-      || now_ms < state.last_heartbeat_ms,
+    when: !safe_deadline(
+      now_milliseconds,
+      state.config.heartbeat_timeout_milliseconds,
+    )
+      || now_milliseconds < state.last_heartbeat_milliseconds,
     return: Error(InvalidClock),
   )
-  let deadline = state.last_heartbeat_ms + state.config.heartbeat_timeout_ms + 1
-  let remaining = case now_ms >= deadline {
+  let deadline =
+    state.last_heartbeat_milliseconds
+    + state.config.heartbeat_timeout_milliseconds
+    + 1
+  let remaining = case now_milliseconds >= deadline {
     True -> 0
-    False -> deadline - now_ms
+    False -> deadline - now_milliseconds
   }
   let encoded =
     json.object([
@@ -1247,7 +1855,7 @@ pub fn export(state: State, now_ms: Int) -> Result(String, Error) {
             json.object([
               #("generation", json.int(entry.1.channel.generation)),
               #("operation", json.int(entry.0.sequence)),
-              #("ref", json.string(entry.1.ref)),
+              #("ref", json.string(entry.1.reference)),
             ])
           }),
       ),
@@ -1268,7 +1876,10 @@ fn encode_config(config: Config) -> Json {
     #("max_event_bytes", json.int(config.max_event_bytes)),
     #("max_channels", json.int(config.max_channels)),
     #("max_pending", json.int(config.max_pending)),
-    #("heartbeat_timeout_ms", json.int(config.heartbeat_timeout_ms)),
+    #(
+      "heartbeat_timeout_milliseconds",
+      json.int(config.heartbeat_timeout_milliseconds),
+    ),
     #("topicless_events", json.bool(config.topicless_events)),
   ])
 }
@@ -1297,23 +1908,25 @@ fn encode_optional(value: Option(String)) -> Json {
 }
 
 fn encode_membership(membership: Membership) -> Json {
-  let #(phase, mode, operation, ref, replacement) = case membership.phase {
-    Authorizing(operation, ref) -> #(
+  let #(phase, mode, operation, reference, replacement) = case
+    membership.phase
+  {
+    Authorizing(operation, reference) -> #(
       "authorizing",
       "immediate",
       Some(operation.sequence),
-      ref,
+      reference,
       False,
     )
-    Admitting(operation, ref, _, mode) -> #(
+    Admitting(operation, reference, _, mode) -> #(
       "admitting",
       encode_mode(mode),
       Some(operation.sequence),
-      ref,
+      reference,
       False,
     )
     Established(mode) -> #("established", encode_mode(mode), None, None, False)
-    Closing(operation, _, mode, replacement) -> #(
+    Closing(operation, _, mode, replacement, _) -> #(
       "closing",
       encode_mode(mode),
       Some(operation.sequence),
@@ -1324,14 +1937,14 @@ fn encode_membership(membership: Membership) -> Json {
   json.object([
     #("generation", json.int(membership.channel.generation)),
     #("topic", json.string(membership.topic)),
-    #("join_ref", encode_optional(membership.join_ref)),
+    #("join_ref", encode_optional(membership.join_reference)),
     #("phase", json.string(phase)),
     #("mode", json.string(mode)),
     #("operation", case operation {
       Some(sequence) -> json.int(sequence)
       None -> json.null()
     }),
-    #("ref", encode_optional(ref)),
+    #("ref", encode_optional(reference)),
     #("replacement", json.bool(replacement)),
   ])
 }
@@ -1341,7 +1954,7 @@ fn config_decoder() -> decode.Decoder(Config) {
   use event <- decode.field("max_event_bytes", decode.int)
   use channels <- decode.field("max_channels", decode.int)
   use pending <- decode.field("max_pending", decode.int)
-  use heartbeat <- decode.field("heartbeat_timeout_ms", decode.int)
+  use heartbeat <- decode.field("heartbeat_timeout_milliseconds", decode.int)
   use topicless <- decode.field("topicless_events", decode.bool)
   decode.success(Config(topic, event, channels, pending, heartbeat, topicless))
 }
@@ -1349,20 +1962,20 @@ fn config_decoder() -> decode.Decoder(Config) {
 fn membership_decoder() -> decode.Decoder(ExportedMembership) {
   use generation <- decode.field("generation", decode.int)
   use topic <- decode.field("topic", decode.string)
-  use join_ref <- decode.field("join_ref", decode.optional(decode.string))
+  use join_reference <- decode.field("join_ref", decode.optional(decode.string))
   use phase <- decode.field("phase", decode.string)
   use mode <- decode.field("mode", decode.string)
   use operation <- decode.field("operation", decode.optional(decode.int))
-  use ref <- decode.field("ref", decode.optional(decode.string))
+  use reference <- decode.field("ref", decode.optional(decode.string))
   use replacement <- decode.field("replacement", decode.bool)
   decode.success(ExportedMembership(
     generation,
     topic,
-    join_ref,
+    join_reference,
     phase,
     mode,
     operation,
-    ref,
+    reference,
     replacement,
   ))
 }
@@ -1370,12 +1983,11 @@ fn membership_decoder() -> decode.Decoder(ExportedMembership) {
 fn reply_decoder() -> decode.Decoder(ExportedReply) {
   use generation <- decode.field("generation", decode.int)
   use operation <- decode.field("operation", decode.int)
-  use ref <- decode.field("ref", decode.string)
-  decode.success(ExportedReply(generation, operation, ref))
+  use reference <- decode.field("ref", decode.string)
+  decode.success(ExportedReply(generation, operation, reference))
 }
 
 fn state_decoder() -> decode.Decoder(ExportedState) {
-  use version <- decode.field("version", decode.int)
   use config <- decode.field("config", config_decoder())
   use epoch <- decode.field("epoch", decode.string)
   use next_channel <- decode.field("next_channel", decode.int)
@@ -1389,7 +2001,6 @@ fn state_decoder() -> decode.Decoder(ExportedState) {
   use closing <- decode.field("closing", decode.optional(decode.string))
   use closed <- decode.field("closed", decode.bool)
   decode.success(ExportedState(
-    version,
     config,
     epoch,
     next_channel,
@@ -1402,59 +2013,101 @@ fn state_decoder() -> decode.Decoder(ExportedState) {
   ))
 }
 
-/// Restore using elapsed wall-clock milliseconds validated by the host. A
-/// backward or unavailable wall clock must close/reconnect, not resume.
+/// Reconstructs a `State` and recovery `Action` list from a JSON snapshot.
 ///
-/// Established channels without lost work retain their generation. Channels
-/// with unrecoverable authorization, replies or cleanup are invalidated and
-/// receive `phx_error`, requiring fresh authorization on rejoin. Counters never
-/// rewind. Rehydrate host authority before delivering another command.
+/// Subtracts `elapsed_milliseconds` from the snapshot's remaining heartbeat
+/// time and rebases the deadline onto `now_milliseconds`. Checks the 1 MiB size
+/// limit first (`SnapshotTooLarge`), then the clock (`InvalidClock`), then the
+/// schema version (`UnsupportedVersion`), and then full state invariants
+/// (`InvalidSnapshot`).
+///
+/// Established channels without in-flight replies survive intact with their
+/// original `Channel` identity and `CloseMode`. Channels that were authorizing,
+/// admitting, closing, or waiting on replies are dropped in sorted topic order
+/// with a `TerminalMessage` for `Fault("work_lost")`, while monotonic
+/// channel and operation counters are preserved. If the snapshot was already
+/// closed, replays `CloseConnection(reason)` and `Deadline(None)`. If the
+/// snapshot was mid-close, disconnects with `Fault("restore_during_close")`.
+/// Otherwise checks whether the rebased heartbeat deadline has already passed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl_protocol
+///
+/// let assert Ok(initial) =
+///   beryl_protocol.new(beryl_protocol.config(), "conn-snap", 1000)
+/// let assert Ok(snapshot) = beryl_protocol.export(initial, 1500)
+/// let assert Ok(#(_restored, _actions)) =
+///   beryl_protocol.restore(snapshot, 200, 5000)
+/// ```
 pub fn restore(
   snapshot: String,
-  elapsed_ms: Int,
-  now_ms: Int,
+  elapsed_milliseconds: Int,
+  now_milliseconds: Int,
 ) -> Result(#(State, List(Action)), Error) {
   use <- bool.guard(
     when: string.byte_size(snapshot) > maximum_snapshot_bytes,
     return: Error(SnapshotTooLarge),
   )
   use <- bool.guard(
-    when: elapsed_ms < 0 || !safe_integer(elapsed_ms),
+    when: elapsed_milliseconds < 0 || !safe_integer(elapsed_milliseconds),
     return: Error(InvalidClock),
   )
-  use exported <- result.try(
-    json.parse(snapshot, state_decoder())
+  use value <- result.try(
+    json.parse(snapshot, decode.dynamic)
+    |> result.replace_error(InvalidSnapshot),
+  )
+  use version <- result.try(
+    decode.run(value, decode.at(["version"], decode.int))
     |> result.replace_error(InvalidSnapshot),
   )
   use <- bool.guard(
-    when: exported.version != 1,
-    return: Error(UnsupportedVersion(exported.version)),
+    when: version != 1,
+    return: Error(UnsupportedVersion(version)),
+  )
+  use exported <- result.try(
+    decode.run(value, state_decoder())
+    |> result.replace_error(InvalidSnapshot),
   )
   use _ <- result.try(validate_export(exported))
-  use initial <- result.try(new(exported.config, exported.epoch, now_ms))
-  let remaining = case elapsed_ms >= exported.heartbeat_remaining_ms {
+  use initial <- result.try(new(
+    exported.config,
+    exported.epoch,
+    now_milliseconds,
+  ))
+  let remaining = case
+    elapsed_milliseconds >= exported.heartbeat_remaining_milliseconds
+  {
     True -> 0
-    False -> exported.heartbeat_remaining_ms - elapsed_ms
+    False -> exported.heartbeat_remaining_milliseconds - elapsed_milliseconds
   }
-  let last_heartbeat_ms =
-    now_ms - { exported.config.heartbeat_timeout_ms + 1 - remaining }
+  let last_heartbeat_milliseconds =
+    now_milliseconds
+    - { exported.config.heartbeat_timeout_milliseconds + 1 - remaining }
   use <- bool.guard(
-    when: !safe_integer(last_heartbeat_ms),
+    when: !safe_integer(last_heartbeat_milliseconds),
     return: Error(InvalidClock),
   )
-  let #(memberships, lost_actions) =
+  let reply_generations =
+    exported.replies
+    |> list.map(fn(reply) { #(reply.generation, Nil) })
+    |> dict.from_list
+  let #(state, lost_actions) =
     exported.memberships
     |> list.sort(fn(left, right) { string.compare(left.topic, right.topic) })
-    |> list.fold(#(dict.new(), []), fn(accumulator, item) {
+    |> list.fold(#(initial, []), fn(accumulator, item) {
       let channel = Channel(initial.connection, item.generation)
       let lost =
         item.phase != "established"
-        || list.any(exported.replies, fn(reply) {
-          reply.generation == item.generation
-        })
+        || dict.has_key(reply_generations, item.generation)
       case lost {
         True -> #(accumulator.0, [
-          Send(TerminalMessage(item.join_ref, item.topic, Fault("work_lost"))),
+          Send(TerminalMessage(
+            item.join_reference,
+            item.topic,
+            Fault("work_lost"),
+          )),
           ..accumulator.1
         ])
         False -> {
@@ -1463,10 +2116,14 @@ pub fn restore(
             _ -> InvalidateImmediately
           }
           #(
-            dict.insert(
+            put_membership(
               accumulator.0,
-              item.topic,
-              Membership(channel, item.topic, item.join_ref, Established(mode)),
+              Membership(
+                channel,
+                item.topic,
+                item.join_reference,
+                Established(mode),
+              ),
             ),
             accumulator.1,
           )
@@ -1475,11 +2132,10 @@ pub fn restore(
     })
   let state =
     State(
-      ..initial,
+      ..state,
       next_channel: exported.next_channel,
       next_operation: exported.next_operation,
-      last_heartbeat_ms: last_heartbeat_ms,
-      memberships: memberships,
+      last_heartbeat_milliseconds: last_heartbeat_milliseconds,
       closed: exported.closed,
     )
   let restored = case exported.closed, exported.closing {
@@ -1496,7 +2152,7 @@ pub fn restore(
         Some(_) -> Disconnect(Fault("restore_during_close"))
         None -> CheckDeadline
       }
-      step(state, input, now_ms)
+      step(state, input, now_milliseconds)
     }
   }
   use #(state, actions) <- result.map(restored)
@@ -1505,13 +2161,14 @@ pub fn restore(
 
 fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
   let config = exported.config
+  let reply_count = list.length(exported.replies)
   use _ <- result.try(with_limits(
     config,
     max_topic_bytes: config.max_topic_bytes,
     max_event_bytes: config.max_event_bytes,
     max_channels: config.max_channels,
     max_pending: config.max_pending,
-    heartbeat_timeout_ms: config.heartbeat_timeout_ms,
+    heartbeat_timeout_milliseconds: config.heartbeat_timeout_milliseconds,
   ))
   use <- bool.guard(
     when: exported.next_channel < 1
@@ -1519,11 +2176,12 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
       || !safe_integer(exported.next_channel)
       || !safe_integer(exported.next_operation)
       || exported.next_operation < exported.next_channel
-      || exported.heartbeat_remaining_ms < 0
-      || !safe_integer(exported.heartbeat_remaining_ms)
-      || exported.heartbeat_remaining_ms > config.heartbeat_timeout_ms + 1
+      || exported.heartbeat_remaining_milliseconds < 0
+      || !safe_integer(exported.heartbeat_remaining_milliseconds)
+      || exported.heartbeat_remaining_milliseconds
+      > config.heartbeat_timeout_milliseconds + 1
       || list.length(exported.memberships) > config.max_channels
-      || list.length(exported.replies) > config.max_pending
+      || reply_count > config.max_pending
       || { exported.closed && exported.memberships != [] }
       || { exported.closed && exported.closing == None }
       || {
@@ -1535,7 +2193,7 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
     None -> Ok(Normal)
     Some(reason) -> decode_reason(reason)
   })
-  use _ <- result.try(
+  use seen_memberships <- result.try(
     list.try_fold(
       exported.memberships,
       #(dict.new(), dict.new(), dict.new(), 0),
@@ -1563,36 +2221,24 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
             _ -> 0
           }
         use <- bool.guard(
-          when: pending + list.length(exported.replies) > config.max_pending,
+          when: pending + reply_count > config.max_pending,
           return: Error(InvalidSnapshot),
         )
         Ok(#(
           dict.insert(seen.0, item.topic, Nil),
-          dict.insert(seen.1, item.generation, Nil),
+          dict.insert(seen.1, item.generation, item),
           sequences,
           pending,
         ))
       },
     ),
   )
-  let reserved_operations =
-    exported.memberships
-    |> list.filter_map(fn(item) {
-      case item.operation {
-        Some(sequence) -> Ok(#(sequence, Nil))
-        None -> Error(Nil)
-      }
-    })
-    |> dict.from_list
   use _ <- result.map(
     list.try_fold(
       exported.replies,
-      #(reserved_operations, dict.new()),
+      #(seen_memberships.2, dict.new()),
       fn(seen, reply) {
-        let membership =
-          list.find(exported.memberships, fn(item) {
-            item.generation == reply.generation
-          })
+        let membership = dict.get(seen_memberships.1, reply.generation)
         let compatible = case membership {
           Ok(item) ->
             item.phase == "established"
@@ -1604,12 +2250,12 @@ fn validate_export(exported: ExportedState) -> Result(Nil, Error) {
             || reply.operation < 1
             || reply.operation >= exported.next_operation
             || dict.has_key(seen.0, reply.operation)
-            || dict.has_key(seen.1, #(reply.generation, reply.ref)),
+            || dict.has_key(seen.1, #(reply.generation, reply.reference)),
           return: Error(InvalidSnapshot),
         )
         Ok(#(
           dict.insert(seen.0, reply.operation, Nil),
-          dict.insert(seen.1, #(reply.generation, reply.ref), Nil),
+          dict.insert(seen.1, #(reply.generation, reply.reference), Nil),
         ))
       },
     ),
@@ -1633,7 +2279,8 @@ fn validate_exported_phase(
   seen: Dict(Int, Nil),
 ) -> Result(Dict(Int, Nil), Error) {
   case item.phase, item.operation {
-    "established", None if !item.replacement && item.ref == None -> Ok(seen)
+    "established", None if !item.replacement && item.reference == None ->
+      Ok(seen)
     "authorizing", Some(sequence)
     | "admitting", Some(sequence)
     | "closing", Some(sequence)
@@ -1643,7 +2290,7 @@ fn validate_exported_phase(
           || sequence >= next_operation
           || dict.has_key(seen, sequence)
           || { item.phase != "closing" && item.replacement }
-          || { item.phase == "closing" && item.ref != None },
+          || { item.phase == "closing" && item.reference != None },
         return: Error(InvalidSnapshot),
       )
       Ok(dict.insert(seen, sequence, Nil))

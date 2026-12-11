@@ -1,29 +1,44 @@
-//// Runtime actors for supervised app-side dispatch systems.
+//// Core app-dispatch runtime implementing a three-tier actor topology:
 ////
-//// One router actor indexes every socket started through `beryl.child_spec`,
-//// and one socket actor owns each connected socket. Both roles are generic
-//// over the app's `model` and `message` types: each model lives in its socket
-//// actor, typed `Info` messages arrive through that actor's mailbox, and no
-//// value is ever type-erased. Transports reach the actors through monomorphic
-//// closures captured by `beryl.child_spec`, so the frame-level transport SPI
-//// stays unparameterized.
+//// 1. **Router actor (`start_named`)**: owns the named `RouterQueue`, admits
+////    sockets in phase one (`AdmitSocket`), maintains the socket-to-topic
+////    index, fans out local and cluster PubSub broadcasts, answers
+////    `StatsSnapshot` queries, and orchestrates two-phase graceful `Stop`.
+//// 2. **Socket actors (`socket_factory_child`, `start_socket_child`)**: one
+////    `Temporary` supervised actor per connection. Each socket actor runs
+////    `beryl_protocol`, per-socket and per-topic rate limiters, heartbeat
+////    checks, application `init`/`update` callbacks, and a step-stack
+////    interpreter (`run`) that suspends around asynchronous presence
+////    mutations and topic worker teardown without blocking other work.
+//// 3. **Topic workers (`WorkerOpener`)**: optional per-topic `Temporary`
+////    actors spawned under a socket-local `factory_supervisor` (used by
+////    `beryl/channel`). Workers run `open` during actor initialization,
+////    backpressure results through paired input/output `work_queue`
+////    reservations (`ReportReservation`), and observe presence updates.
 ////
-//// Transports decode inbound frames before the router forwards them. Socket
-//// actors own protocol validation, rate limiting, heartbeat eviction, topic
-//// membership, and effect interpretation. The router owns the global topic
-//// index and broadcast fan-out. Each `update` returns a list of `Effect`s that
-//// its socket actor applies strictly in order, so effect list order is wire
-//// order.
+//// ## Concurrency and shutdown invariants
+////
+//// - **Non-blocking router**: the router never calls a socket actor
+////   synchronously; admission phase two (`init`) runs inside the socket actor
+////   and replies directly to the transport.
+//// - **Owner guardian**: `guard_socket_owner` spawns an unlinked watchdog so
+////   a socket actor blocked inside an application callback still terminates
+////   100 ms after its router exits.
+//// - **Two-phase `Stop`**: `begin_router_stop` sends `FinalizeForStop` to
+////   every socket actor (finishing active suspensions and sweeping
+////   unacknowledged presence tracks), waits for `StopPhaseDone`, then sends
+////   `StopSocketActor` for final teardown within `stop_drain_timeout_ms`.
 
 import beryl/app_supervisor
 import beryl/atomic_token
+import beryl/endpoint
 import beryl/error as beryl_error
 import beryl/internal
 import beryl/log.{type Logger}
 import beryl/overload
 import beryl/presence
 import beryl/presence/wire as presence_wire
-import beryl/pubsub.{type PubSub}
+import beryl/pubsub.{type Pubsub}
 import beryl/rate_limit.{type RateLimitConfig}
 import beryl/socket.{
   type ConnectInfo, type ConnectSeed, type Effect, type Input,
@@ -53,79 +68,67 @@ import gleam/set.{type Set}
 import gleam/string
 import rasa/monotonic
 
-/// Configuration for the runtime actor. Built by `beryl.child_spec` from a
-/// `beryl.Config`; the fields cover per-topic-pattern rate limits.
+/// Internal runtime configuration unpacked from `beryl.Config` and shared
+/// between the router actor and all socket actors it supervises.
 pub type Config {
   Config(
+    /// Default wire codec used when a transport does not override per socket.
     codec: Codec,
+    /// Maximum idle interval in milliseconds before `CheckHeartbeats` closes
+    /// a socket; checks run at half this period.
     heartbeat_timeout_ms: Int,
+    /// Optional per-socket inbound message token bucket.
     message_limits: Option(RateLimitConfig),
+    /// Optional per-socket `phx_join` token bucket.
     join_limits: Option(RateLimitConfig),
+    /// Optional default per-(socket, topic) token bucket when no `topic_rates`
+    /// pattern matches.
     channel_limits: Option(RateLimitConfig),
+    /// Cap on distinct per-topic rate-limit buckets tracked per socket.
     channel_limiter_max_keys_per_socket: Int,
-    /// Per-topic-pattern message rate limits. The first matching pattern
-    /// wins; `None` disables limiting for a matching pattern, while topics
-    /// matching no pattern fall back to `channel_limits`.
+    /// Ordered `#(TopicPattern, Option(RateLimitConfig))` overrides checked
+    /// before falling back to `channel_limits`; `None` exempts matching topics.
     topic_rates: List(#(TopicPattern, Option(RateLimitConfig))),
+    /// Maximum byte length allowed for topic names.
     max_topic_length: Int,
+    /// Maximum byte length allowed for event names.
     max_event_length: Int,
+    /// Maximum concurrent joined topics per socket (`<= 0` disables the cap).
     max_joined_topics_per_socket: Int,
+    /// Enables `:telemetry` event emission and duration timing when `True`.
     telemetry: Bool,
+    /// Structured logger configuration for `beryl.runtime`.
     logging: internal.LoggingConfig,
+    /// Optional presence handle for `PresenceTrack`/`PresenceUntrack`,
+    /// snapshots, and worker presence observation.
     presence: Option(presence.Presence),
-    /// How long a socket may wait for a presence mutation to be
-    /// acknowledged before the runtime gives up on it, logs, and resumes
-    /// the rest of its effects. Bounds the suspension the same way the
-    /// previous blocking `process.call` bounded the actor turn.
+    /// Millisecond deadline before a suspended presence mutation times out.
     presence_op_timeout_ms: Int,
+    /// Capacity limits for the router actor's `RouterQueue`.
     router_queue_limits: overload.Limits,
+    /// Capacity limits for each socket actor's `SocketQueue`.
     socket_queue_limits: overload.Limits,
+    /// Capacity limits for each topic worker's `WorkerQueue`.
     worker_queue_limits: overload.Limits,
+    /// Item count and byte limits validated against each callback effect list.
     effect_limits: overload.Limits,
   )
 }
 
-pub type AdmissionToken =
-  atomic_token.Token
+/// Drains coalesced `WorkAvailable` messages tagged with `subject` from the
+/// current actor mailbox before running `handle_available_work`.
+@external(erlang, "beryl_ffi", "consume_work_available")
+fn consume_work_available(subject: Subject(Message(message))) -> Nil
 
-pub fn new_admission_token() -> AdmissionToken {
-  atomic_token.new()
-}
-
-pub fn cancel_admission(token: AdmissionToken) -> Bool {
-  atomic_token.cancel(token)
-}
-
-fn admission_pending(token: AdmissionToken) -> Bool {
-  atomic_token.pending_if_owner_alive(token)
-}
-
-fn claim_admission(token: AdmissionToken) -> Bool {
-  atomic_token.claim_if_owner_alive(token)
-}
-
-fn admission_owner(token: AdmissionToken) -> Pid {
-  atomic_token.owner(token)
-}
-
-fn admission_is_pending(admission: Option(AdmissionToken)) -> Bool {
-  case admission {
-    Some(token) -> admission_pending(token)
-    None -> True
-  }
-}
-
-fn claim_pending_admission(admission: Option(AdmissionToken)) -> Bool {
-  case admission {
-    Some(token) -> claim_admission(token)
-    None -> True
-  }
-}
-
-/// Messages the runtime actor handles.
+/// Internal message protocol shared by the router actor and per-connection
+/// socket actors.
 pub type Message(message) {
+  /// Wakeup sent by `work_queue` when pending work transitions from empty.
   WorkAvailable
+  /// Periodic 100 ms recovery tick reclaiming dead producers' retained leases.
   WorkRecoveryTick
+  /// Socket admission request pairing transport callbacks, `ConnectSeed`,
+  /// one-shot `atomic_token.Token`, and the spawned socket actor's `Inbox`.
   AdmitSocket(
     owner: process.Pid,
     socket_id: String,
@@ -134,28 +137,27 @@ pub type Message(message) {
     codec: Option(Codec),
     seed: ConnectSeed,
     close: fn() -> Nil,
-    admission: AdmissionToken,
+    admission: atomic_token.Token,
     reply: fn(Bool) -> Nil,
-    /// The socket's actor, started by the transport's connection process
-    /// so connection setup never serialises through the router. The router
-    /// admits it atomically (monitor, index, forward) and the actor runs
-    /// the app `init` and answers `reply` itself.
     actor: Subject(Message(message)),
     actor_pid: process.Pid,
     actor_queue: work_queue.Queue(Message(message)),
   )
+  /// Disconnect notification from the transport layer for `socket_id`.
   SocketDisconnected(socket_id: String)
-  RouteText(socket_id: String, raw_text: String)
+  /// Decoded text wire message routed to `socket_id`.
   RouteDecoded(socket_id: String, message: codec.Inbound)
+  /// Decoded binary wire message (e.g. Phoenix V2 binary push) routed to `socket_id`.
   RouteDecodedBinary(socket_id: String, message: codec.Inbound)
+  /// Raw binary frame routed to all joined topics on `socket_id` (when codec
+  /// returns `RawBinary`).
   HandleBinary(socket_id: String, data: BitArray)
-  /// A typed server-side message for one socket, sent through its
-  /// `Sender`. Delivered to `update` as `Info(message)`.
+  /// Typed application message sent to `socket_id` via `socket.Sender`.
   AppInfo(socket_id: String, message: message)
-  /// Broadcast fan-out: local subscribers plus PubSub forwarding to other
-  /// runtimes when PubSub is configured.
+  /// Local + cluster PubSub broadcast request (optionally excluding `except`).
   Broadcast(topic: String, event: String, payload: Json, except: Option(String))
-  /// Socket-originated fan-out, including recipients already selected inline.
+  /// Broadcast emitted by a socket actor after inline delivery to
+  /// `inline_recipients` local targets.
   SocketBroadcast(
     topic: String,
     event: String,
@@ -163,53 +165,49 @@ pub type Message(message) {
     except: Option(String),
     inline_recipients: Int,
   )
-  /// Originated here, but restricted to socket subscribers on this node.
+  /// Local-only broadcast request that skips cluster PubSub publication.
   LocalBroadcast(topic: String, event: String, payload: Json)
+  /// Cluster broadcast received from `beryl/pubsub`.
   RemoteBroadcast(pubsub.Message(Json))
+  /// Periodic per-socket heartbeat timeout check.
   CheckHeartbeats
+  /// Point-in-time router occupancy query backing `beryl/snapshot`.
   GetStats(reply: fn(StatsSnapshot) -> Nil)
-  /// A presence mutation this runtime started has been applied (CRDT and
-  /// read model both updated). Routed back to the socket waiting on it.
+  /// Asynchronous presence mutation acknowledgment matching a suspended step.
   PresenceAcknowledged(acknowledgement: presence.MutationAck)
-  /// A presence mutation was not acknowledged in time. Ignored unless the
-  /// socket is still waiting on exactly that operation.
+  /// Timeout firing if a suspended presence mutation does not acknowledge in time.
   PresenceOperationTimedOut(socket_id: String, operation_id: Int)
+  /// Graceful shutdown request from `app_supervisor`.
   Stop(reply: Subject(app_supervisor.StopCompletion))
-  /// A socket actor joined a topic. The router owns the global index and
-  /// the pg subscription.
+  /// Socket-to-router notification indexing `socket_id` on `topic`.
   IndexJoin(socket_id: String, actor: Pid, topic: String)
-  /// A socket actor left a topic.
+  /// Socket-to-router notification removing `socket_id` from `topic`.
   IndexLeave(socket_id: String, actor: Pid, topic: String)
-  /// A socket actor finished its teardown and is about to stop; the
-  /// router drops it from the index and the actor table.
+  /// Socket-to-router notification emitted after `init` completes admission.
+  SocketConnected(socket_id: String, actor: Pid, connected_at: Int)
+  /// Socket-to-router terminal telemetry summary emitted on socket teardown.
+  SocketTerminated(
+    socket_id: String,
+    actor: Pid,
+    duration: Int,
+    joined_channels: Int,
+    reason: telemetry.DisconnectReason,
+  )
+  /// Socket-to-router cleanup notification once teardown finishes.
   SocketClosed(socket_id: String, actor: Pid)
-  /// The router died. Every socket actor monitors the router and stops on
-  /// its `Down`, so router death takes the whole socket population with it
-  /// (and the transports, which monitor the same pid, close the
-  /// connections).
+  /// Monitor notification received by a socket actor when its router exits.
   RouterDown
-  /// A socket actor exited without reporting `SocketClosed` first — it
-  /// crashed, or was killed. The router sweeps its index and actor-table
-  /// entries so a crashed actor cannot leak a phantom subscription.
+  /// Monitor notification received by the router when a socket actor exits.
   SocketActorDown(down: process.Down)
-  /// Shut one socket actor down. Unlike `Stop` there is no reply — the
-  /// router waits for `SocketClosed`, so a socket actor's teardown
-  /// broadcasts still reach the router on their way out.
+  /// Internal stop signal cancelling an unadmitted or orphaned socket actor.
   StopSocketActor
-  /// A socket actor never reported back during shutdown (its teardown is
-  /// stuck in an app callback). The router kills the stragglers and stops.
+  /// Router shutdown deadline timer when socket actors fail to drain in time.
   StopTimedOut
-  /// Shutdown phase one. Finalize in-flight presence work while every
-  /// other socket actor is still alive to receive the leaves it publishes;
-  /// the shared runtime got this for free by doing it before its teardown
-  /// loop.
+  /// Router-to-socket command initiating graceful teardown during `Stop`.
   FinalizeForStop
-  /// A socket actor finished shutdown phase one.
+  /// Socket-to-router acknowledgment that graceful stop completed.
   StopPhaseDone(actor: Pid)
-  /// A topic worker reported a callback result or its termination.
-  ///
-  /// `worker` identifies the reporting process. The socket drops a report
-  /// from a worker that it no longer owns.
+  /// Result batch reported by a topic worker to its owning socket actor.
   WorkerReport(
     socket_id: String,
     topic: String,
@@ -217,46 +215,48 @@ pub type Message(message) {
     report: WorkerReport,
     reservation: Option(ReportReservation),
   )
-  /// A topic worker stopped. The socket actor monitors each worker that it
-  /// starts. If an active worker stops, the actor closes its topic with an
-  /// error. If a closing worker stops, the actor completes that close.
+  /// Monitor notification received by a socket actor when a topic worker exits.
   WorkerDown(down: process.Down)
-  /// A closing topic's worker did not report its termination in time.
+  /// Timeout firing if a topic worker fails to terminate within its deadline.
   WorkerTerminateTimedOut(socket_id: String, worker: Pid)
-  /// A socket actor was still `Booting` when its boot deadline expired: the
-  /// admission that started it was cancelled, or the transport process died
-  /// before it reached the router. The actor stops so the socket factory
-  /// cannot accumulate never-admitted children. Ignored once the actor is
-  /// `Active` or `Closing`.
+  /// Timeout firing if a newly spawned socket actor is never admitted.
   BootTimedOut
 }
 
-/// What a topic worker sends its socket actor.
+/// Outcome reported by a topic worker to its owning socket actor.
 pub type WorkerReport {
-  /// A callback completed. If `closing` is `True`, the socket applies
-  /// `effects` and then closes the topic.
+  /// Worker step completed normally with `effects`, optional `closing` flag,
+  /// telemetry `source`, and optional presence subscription flow-control credit.
   WorkerRan(
     effects: List(Effect),
     closing: Bool,
     source: Source,
     credit: Option(#(presence.Subscription, Int)),
   )
+  /// Worker processed its initial presence snapshot and is ready to unhold
+  /// queued messages.
   WorkerPresenceReady
+  /// Worker's presence observation stream terminated with `reason`.
   WorkerObservationFailed(reason: presence.ObservationError)
-  /// A callback panicked. The worker keeps its previous state and accepts no
-  /// more work. The socket closes the topic and runs `on_terminate`.
+  /// Worker callback raised an exception rescued as `crash`.
   WorkerCrashed(crash: String, source: Source)
+  /// Worker input/output queue or effect batch admission failed.
   WorkerAdmissionFailed(error: overload.AdmissionError, source: Source)
-  /// The worker is stopping after cleanup and separate output admission.
+  /// Worker finished `on_terminate` and is exiting.
   WorkerTerminated(outcome: Result(List(Effect), WorkerTerminationError))
 }
 
-/// A cleanup callback failure or rejection of its returned output.
+/// Failure encountered while running a topic worker's `on_terminate` callback.
 pub type WorkerTerminationError {
+  /// `on_terminate` raised an exception rescued as `crash`.
   TerminationCrashed(crash: String)
+  /// Termination effects exceeded `effect_limits` or socket output capacity.
   TerminationOutputRejected(error: overload.AdmissionError)
 }
 
+/// Paired queue reservations tracking a worker step's optional `input` lease
+/// (on the worker queue) and `output` lease (on the socket queue) until the
+/// socket actor applies the report.
 pub type ReportReservation {
   ReportReservation(
     input: Option(work_queue.Reservation),
@@ -264,28 +264,37 @@ pub type ReportReservation {
   )
 }
 
+/// Point-in-time router counts returned by `GetStats`.
 pub type StatsSnapshot {
   StatsSnapshot(
+    /// Number of socket actors indexed by the router.
     connected_sockets: Int,
+    /// Total `#(socket_id, topic)` memberships across all active topics.
     joined_socket_topic_pairs: Int,
+    /// Number of topics with at least one joined socket.
     active_topics: Int,
   )
 }
 
+/// Returns Erlang monotonic time in milliseconds for protocol deadlines and
+/// worker shutdown budgets.
 fn monotonic_time_ms() -> Int {
   monotonic.time(monotonic.Millisecond)
 }
 
+/// Shared actor state for both the router actor (`RouterRole`) and each
+/// per-connection socket actor (`SocketActorRole`).
+///
+/// The router populates `topics`, `pubsub`, `subscriber`, and
+/// `RouterRole.socket_actors`. Each socket actor holds at most one entry in
+/// `sockets`, its own per-socket rate buckets, `suspended`/`queued` stacks,
+/// `presence_acknowledgement`, and optional `TopicWorkers`.
 type State(model, message) {
   State(
     sockets: Dict(String, SocketState(model, message)),
-    /// Topic -> set of subscribed socket ids.
     topics: Dict(String, Set(String)),
     config: Config,
-    pubsub: Option(PubSub(Json)),
-    /// Typed PubSub subscription owned by this runtime actor, present
-    /// whenever `pubsub` is. Joins/leaves topics and folds broadcast
-    /// delivery into the actor's selector.
+    pubsub: Option(Pubsub(Json)),
     subscriber: Option(pubsub.AsyncSubscriber(Json)),
     logger: Logger,
     self_subject: Subject(Message(message)),
@@ -297,92 +306,71 @@ type State(model, message) {
     message_buckets: Dict(String, rate_limit.Bucket),
     join_buckets: Dict(String, rate_limit.Bucket),
     channel_buckets: Dict(String, Dict(String, rate_limit.Bucket)),
-    /// Reply target for asynchronous presence mutations, folded into the
-    /// actor's selector as `PresenceAcknowledged`.
     presence_acknowledgement: Subject(presence.MutationAck),
     presence_failures: Subject(presence.ObservationFailure),
-    /// Source of presence operation ids. Monotonic, so an acknowledgement
-    /// for an abandoned operation can never be mistaken for a newer one.
     next_operation_id: Int,
-    /// Sockets whose effect list is parked on a presence mutation, with
-    /// the work to resume once it is acknowledged. Only these sockets are
-    /// suspended: every other socket, broadcast, and system message keeps
-    /// being processed.
     suspended: Dict(String, Suspension(message)),
-    /// Socket-scoped messages that arrived while their socket was
-    /// suspended, newest first. Delivered in arrival order once the socket
-    /// resumes.
     queued: Dict(String, List(Message(message))),
-    /// How many tracks per socket the runtime gave up on (timed out) while
-    /// their acknowledgement could still arrive — the entries whose refs
-    /// this runtime does not know and only learns from the late
-    /// acknowledgement it compensates. Decremented as each one is
-    /// compensated, and swept wholesale at shutdown, when no
-    /// acknowledgement can be received any more.
     unacknowledged_tracks: Dict(String, Int),
-    /// Set while the runtime is draining for shutdown. Presence mutations
-    /// are then fire-and-forget: there is no longer a runtime to deliver
-    /// the acknowledgement to.
     stopping: Bool,
-    /// The process's topology-specific state. A socket actor is this same
-    /// `State` with exactly one entry in `sockets`; router-only shutdown and
-    /// actor-index fields cannot be constructed for that role.
+    worker_reports: Subject(Message(message)),
     role: RuntimeRole(message),
+    timer_subject: Subject(Message(message)),
   )
 }
 
-/// The router's record of one admitted socket actor. The monitor is the
-/// crash side of the actor's lifecycle: a normal close reports
-/// `SocketClosed` and is demonitored, while a crash is swept via
-/// `SocketActorDown`.
+/// Router-side record of one admitted socket actor, pairing its transport
+/// `close` callback, `SocketQueue`, joined `topics` mirror, admission token,
+/// and monitors for both the socket actor (`monitor`) and the transport
+/// process (`admission_monitor`).
 type SocketActorRef(message) {
   SocketActorRef(
     subject: Subject(Message(message)),
     pid: process.Pid,
     monitor: process.Monitor,
     admission_monitor: process.Monitor,
-    admission: AdmissionToken,
+    admission: atomic_token.Token,
     close: fn() -> Nil,
     queue: work_queue.Queue(Message(message)),
+    topics: Set(String),
+    connected_at: Option(Int),
   )
 }
 
+/// Discriminates whether a `State` belongs to the singleton router actor or a
+/// per-connection socket actor.
 type RuntimeRole(message) {
+  /// Singleton router role indexing all admitted socket actors and tracking
+  /// two-phase graceful shutdown (`stop_reply`, `stop_outstanding`).
   RouterRole(
     socket_actors: Dict(String, SocketActorRef(message)),
+    socket_monitors: Dict(process.Monitor, String),
     stop_reply: Option(Subject(app_supervisor.StopCompletion)),
-    /// None means terminal stop requests have already been sent.
-    stop_finalized: Option(Set(Pid)),
+    stop_outstanding: Option(Set(Pid)),
   )
+  /// Per-connection socket actor role holding a direct `router` subject,
+  /// lifecycle `phase`, and optional `TopicWorkers` factory.
   SocketActorRole(
     router: Subject(Message(message)),
-    /// Where this actor sits in the two-phase admission of ADR 0005.
     phase: SocketPhase,
-    /// The supervisor that starts topic workers for a socket actor.
-    ///
-    /// `beryl/channel` uses this supervisor for one process per accepted
-    /// topic. Raw dispatch does not use it because its model contains all
-    /// topics for one socket. The socket actor starts and links the
-    /// supervisor. Thus, the workers stop with the socket. Joins on different
-    /// sockets do not wait for each other.
     workers: Option(TopicWorkers),
   )
 }
 
-/// The admission phase of a socket actor (ADR 0005).
-///
-/// Phase one of admission starts the actor under the socket factory and
-/// returns before any application callback runs, so the actor is `Booting`.
-/// Phase two runs the application `init` from the router's `AdmitSocket`
-/// and moves the actor to `Active`. `Closing` covers teardown, where no
-/// admission may still be accepted.
+/// Lifecycle phase of a per-connection socket actor.
 type SocketPhase {
+  /// Spawned and waiting for phase-two `AdmitSocket` (timed out by
+  /// `BootTimedOut` after `socket_boot_timeout_ms`).
   Booting
+  /// Admitted and dispatching inbound frames, `AppInfo`, and broadcasts.
   Active
+  /// Tearing down after disconnect, overload rejection, encoding failure, or
+  /// router stop; rejects late admissions.
   Closing
 }
 
-/// One topic worker a socket owns.
+/// Socket-side handle for one running topic worker actor, including its
+/// monitor, `WorkerQueue`, and optional presence `WorkerObserver`.
 type WorkerRef {
   WorkerRef(
     subject: Subject(WorkerMessage),
@@ -393,6 +381,8 @@ type WorkerRef {
   )
 }
 
+/// Presence observation attachment owned by a `WorkerRef` while the topic
+/// worker subscribes to `presence.Delivery` events.
 type WorkerObserver {
   WorkerObserver(
     events: Subject(presence.Delivery),
@@ -411,39 +401,27 @@ type WorkerObserver {
 // that stack after the acknowledgment or timeout. Other sockets, broadcasts,
 // and heartbeats continue.
 
-/// A socket parked on one asynchronous operation.
-/// A parked socket's wait, reified so the actor keeps taking turns.
-///
-/// This cannot be a bounded synchronous receive inside the turn (evaluated
-/// in #344). Two constraints require the reified form:
-///
-/// - A parked socket actor must still answer `FinalizeForStop`, so
-///   `beryl.stop` can settle an in-flight mutation as `PresenceStopping`
-///   and finish inside its drain even when the presence actor is wedged
-///   (the `shutdown_while_*_pending` tests). A turn blocked for up to
-///   `presence_op_timeout_ms` overruns the stop drain instead.
-/// - A closing worker's in-flight `WorkerRan` reports arrive on the same
-///   subject as every other socket message. Completing the close in order
-///   requires deferring the unmatched messages — the `queued`/`drain`
-///   machinery — which a selective receive on one subject cannot express.
+/// Parked execution frame saved in `State.suspended` while a socket waits on
+/// an asynchronous presence mutation or topic worker termination.
 type Suspension(message) {
   Suspension(
+    /// Asynchronous wait condition that paused the socket's effect stack.
     waiting: Waiting,
-    /// Cancelled when the operation completes in time.
+    /// Deadline timer that resumes the stack if the wait times out.
     timer: process.Timer,
-    /// Work to resume, in order, after the operation completes.
+    /// Remaining steps to execute once the wait resolves.
     stack: List(Step(message)),
   )
 }
 
-/// What a parked socket is waiting for.
+/// Asynchronous wait condition blocking a socket's suspended step stack.
 type Waiting {
-  /// A presence mutation's acknowledgement.
+  /// Waiting for `PresenceAcknowledged` matching `operation_id` (or
+  /// `PresenceOperationTimedOut`).
   PresenceWait(operation_id: Int, operation: PresenceOperation)
-  /// Wait for a closing topic worker to report its termination.
-  ///
-  /// The runtime first applies the worker results that are in flight. It then
-  /// continues the close from `execute_close_topic`.
+  /// Waiting for `worker` to finish `on_terminate` and exit (or
+  /// `WorkerTerminateTimedOut`), while still applying in-flight reports
+  /// emitted before close.
   WorkerWait(
     topic: String,
     worker: WorkerRef,
@@ -453,22 +431,18 @@ type Waiting {
   )
 }
 
-/// The presence mutation a socket is waiting for, and everything needed to
-/// finish it once it is acknowledged (or given up on).
+/// Metadata retained across a `PresenceWait` so `finish_presence_operation`
+/// can store the ref, broadcast `presence_diff`, or restore state on failure.
 type PresenceOperation {
-  /// A `PresenceTrack`. The ref and stored meta only exist once the actor
-  /// replies, so both the socket's ref map and the join diff are written
-  /// from the acknowledgement. `replaced` is the previous entry for the
-  /// same key, broadcast as the leave half of the replacement.
+  /// Pending `PresenceTrack` for `#(topic, key)`, recording any `replaced`
+  /// entries and `previous_ref` to restore if the track fails.
   TrackOperation(
     topic: String,
     key: String,
     replaced: List(presence.PresenceEntry),
     previous_ref: Option(String),
   )
-  /// A `PresenceUntrack` (`automatic: False`) or the automatic cleanup of
-  /// a closing topic (`automatic: True`). The leaves are already known
-  /// from the runtime's own ref map; only the broadcast waits.
+  /// Pending `PresenceUntrack` or automatic topic-close cleanup for `leaves`.
   UntrackOperation(
     topic: String,
     leaves: List(presence.PresenceEntry),
@@ -476,35 +450,43 @@ type PresenceOperation {
   )
 }
 
-/// One resumable unit of per-socket work.
+/// Reified execution step evaluated in LIFO order by the `run` interpreter so
+/// effect lists, protocol actions, and topic closes can pause and resume
+/// without blocking the actor.
 type Step(message) {
+  /// Executes one `beryl_protocol.Action` produced by `advance_protocol`.
   StepProtocol(
     action: protocol.Action,
     started_at: Int,
     kind: telemetry.MessageKind,
   )
-  /// Apply the remaining effects of one update's effect list.
+  /// Applies a remaining `Effect` list in order, tracking any unanswered
+  /// `pending` `JoinReference` and accumulated `kicks`.
   StepEffects(
     effects: List(Effect),
-    pending: Option(Pending),
+    pending: Option(JoinReference),
     kicks: List(String),
     continuation: Continuation,
   )
-  /// Deliver one input to the app's `update` and apply what it returns.
+  /// Invokes `state.update` with `input` (or routes to a topic worker) and
+  /// feeds the resulting effects into `continuation`.
   StepInput(input: Input(message), source: Source, continuation: Continuation)
-  /// Deliver a join that was waiting for a duplicate topic to close.
+  /// Delivers a protocol-admitted `phx_join` to the app callback or spawns
+  /// its topic worker.
   StepDeliverJoin(
     topic: String,
     payload: Dynamic,
-    join_ref: Option(String),
+    join_reference: Option(String),
     ref: Option(String),
     started_at: Int,
   )
-  /// Fan an undecodable binary frame out to the remaining joined topics.
+  /// Fans out a raw binary frame across the socket's joined `topics` in order.
   StepBinaryTopics(topics: List(String), data: BitArray, started_at: Int)
-  /// Begin closing one joined topic.
+  /// Closes one joined `topic` (stopping its worker or invoking `Closed`),
+  /// untracks its presence entries, and advances protocol cleanup.
   StepCloseTopic(topic: String, reason: StopReason, continuation: Continuation)
-  /// Auto-untrack whatever presence the closing topic still holds.
+  /// Runs post-callback presence untracking for a closing `topic` before
+  /// `StepCloseFinish`.
   StepCloseCleanup(
     topic: String,
     close_join_ref: Option(String),
@@ -513,7 +495,9 @@ type Step(message) {
     stop: Option(StopReason),
     continuation: Continuation,
   )
-  /// Send the closing topic's terminal frame, then hand its outcome on.
+  /// Completes topic drain, informs `beryl_protocol` (`CleanupFinished`),
+  /// removes `topic` from `closing_topics`, and schedules any replacement
+  /// join.
   StepCloseFinish(
     topic: String,
     close_join_ref: Option(String),
@@ -522,62 +506,71 @@ type Step(message) {
     stop: Option(StopReason),
     continuation: Continuation,
   )
-  /// Follow-ups from an update: tear the socket down, or close its kicked
-  /// topics one at a time.
+  /// Executes deferred `KickTopic` closes and optional connection `stop`
+  /// after an effect batch finishes.
   StepDrive(kicks: List(String), stop: Option(StopReason))
-  /// Begin tearing the socket down.
+  /// Initiates connection teardown by feeding `protocol.Disconnect` into
+  /// `beryl_protocol`.
   StepTeardown(reason: StopReason)
-  /// Drop rate limits, close the transport, and forget the socket.
+  /// Closes the transport, clears rate limits, notifies the router with
+  /// `SocketTerminated`, and removes the socket from `State.sockets`.
   StepTeardownFinish(
     reason: StopReason,
     connected_at: Int,
     joined_channels: Int,
   )
-  /// Emit callback telemetry after every effect, including asynchronous
-  /// presence work, has reached its ordered position.
+  /// Emits message/join stop telemetry once an update's effect batch finishes.
   StepFinishUpdate(source: Source, effects: List(Effect))
-  /// Apply one callback result reported by a topic worker.
+  /// Applies one `WorkerReport` received from a topic worker.
   StepWorkerReport(
     topic: String,
     report: WorkerReport,
     continuation: Continuation,
   )
+  /// Releases the socket-queue output reservation and sends
+  /// `WorkerReportApplied` to release the worker's input reservation.
   StepAcknowledgeWorker(
     worker: Subject(WorkerMessage),
     reservation: ReportReservation,
   )
+  /// Releases a retained `work_queue.Reservation` on `state.inbox`.
   StepReleaseWork(reservation: work_queue.Reservation)
+  /// Restores a parked `WorkerWait` suspension after applying an in-flight
+  /// worker report that arrived during worker close.
   StepRestoreWorkerWait(suspension: Suspension(message))
+  /// Acknowledges `sequence` on a presence `subscription` (releasing an
+  /// initialized worker when `sequence == 0`).
   StepObserverCredit(subscription: presence.Subscription, sequence: Int)
 }
 
-/// What to do with the kicks and stop an effect list or topic close
-/// produced. This is the reified "return address" of a step.
+/// Control-flow continuation describing what `StepEffects` or
+/// `StepCloseFinish` schedules after finishing its current stage.
 type Continuation {
+  /// Acknowledges a worker report reservation before running `outer`.
   ContinueAcknowledgingWorker(
     worker: Subject(WorkerMessage),
     reservation: ReportReservation,
     outer: Continuation,
   )
-  /// Drive them as ordinary update follow-ups.
+  /// Hands accumulated `kicks` and `stop` to `StepDrive`.
   ContinueDriving
+  /// Sends presence observer credit for `sequence` before running `outer`.
   ContinueObserverCredit(
     subscription: presence.Subscription,
     sequence: Int,
     outer: Continuation,
   )
-  /// Append them to a kick queue already in progress, then drive.
+  /// Prepends remaining queued `rest` kicks ahead of any newly produced kicks.
   ContinueKicks(rest: List(String))
-  /// Continue the enclosing topic close: cleanup, then terminal frame.
+  /// Proceeds from a topic close's callback/worker phase into
+  /// `StepCloseCleanup` and then `outer`.
   ContinueClosingTopic(
     topic: String,
     close_join_ref: Option(String),
     reason: StopReason,
     outer: Continuation,
   )
-  /// Discard them (a teardown is already in progress) and close the next
-  /// topic of that teardown.
-  /// Emit an update's terminal telemetry before continuing its caller.
+  /// Emits `StepFinishUpdate` telemetry before continuing with `outer`.
   ContinueFinishingUpdate(
     source: Source,
     effects: List(Effect),
@@ -585,12 +578,12 @@ type Continuation {
   )
 }
 
-/// The result of executing one step.
+/// Result of executing one `Step` in `execute_step`.
 type Execution(model, message) {
-  /// Continue immediately with `steps` pushed onto the stack.
+  /// Step finished synchronously; prepend `steps` onto the remaining stack.
   Continue(state: State(model, message), steps: List(Step(message)))
-  /// Park the socket until `waiting` completes, then resume with `steps`
-  /// pushed onto the stack.
+  /// Step requires an asynchronous reply; park `steps ++ rest` in
+  /// `State.suspended` until `waiting` resolves or `timer` fires.
   Await(
     state: State(model, message),
     waiting: Waiting,
@@ -599,6 +592,11 @@ type Execution(model, message) {
   )
 }
 
+/// Complete per-connection state held inside a socket actor's `State.sockets`.
+///
+/// Couples the pure `beryl_protocol.State`, transport send/close callbacks,
+/// application `model`, in-flight `join_operations` and `pending_replies`,
+/// tracked `presence_refs`, and active topic `workers`.
 type SocketState(model, message) {
   SocketState(
     id: String,
@@ -606,58 +604,37 @@ type SocketState(model, message) {
     send_binary: fn(BitArray) -> Result(Nil, Nil),
     close: fn() -> Nil,
     codec: Codec,
-    /// Request data from the transport. Each topic worker receives it in
-    /// `join`. Raw dispatch gives it to `init` and does not store it.
     seed: ConnectSeed,
-    /// The app's per-socket model, threaded through `update`.
     model: model,
     subscribed_topics: Set(String),
     protocol: protocol.State,
-    join_operations: Dict(JoinReference, protocol.Operation),
-    reply_operations: Dict(ReplyReference, protocol.Operation),
+    join_operations: Dict(JoinReference, protocol.Operation(protocol.JoinKind)),
+    pending_replies: Dict(
+      ReplyReference,
+      #(protocol.Operation(protocol.ReplyKind), work_queue.Reservation),
+    ),
     join_started_at: Dict(String, Int),
     closing_topics: Set(String),
     teardown_reason: Option(StopReason),
     teardown_joined_channels: Int,
-    /// Presence refs tracked through socket effects, grouped by topic and key.
     presence_refs: Dict(String, Dict(String, #(String, Json))),
-    /// Unique reply capabilities and their reservations. Answering or closing
-    /// the receiving topic removes the capability permanently.
-    reply_reservations: Dict(ReplyReference, work_queue.Reservation),
-    /// The worker for each joined topic when the layer uses one process per
-    /// topic. The runtime removes it when the topic starts to close.
     workers: Dict(String, WorkerRef),
-    /// Native monotonic timestamp captured when the socket was accepted.
     connected_at: Int,
   )
 }
 
-/// A join delivered to `update` that has not been answered yet.
-type Pending {
-  Pending(
-    topic: String,
-    join_ref: Option(String),
-    message_ref: Option(String),
-    reference: JoinReference,
-  )
-}
-
-/// Where an event delivered to `update` (or cast to a topic worker) came
-/// from, for crash attribution and telemetry.
+/// Telemetry origin describing which callback turn produced a set of effects.
 pub type Source {
-  JoinSource(
-    topic: String,
-    join_ref: Option(String),
-    message_ref: Option(String),
-    reference: JoinReference,
-    started_at: Int,
-  )
+  /// Originated from a `phx_join` callback for `reference`.
+  JoinSource(reference: JoinReference, started_at: Int)
+  /// Originated from an inbound client message, binary frame, or worker info/presence event.
   MessageSource(topic: String, kind: telemetry.MessageKind, started_at: Int)
+  /// Originated from an `AppInfo` callback on the socket model.
   InfoSource(started_at: Int)
+  /// Originated from a topic `Closed` callback (emits no message/join stop telemetry).
   ClosedSource
 }
 
-/// Start runtime telemetry without touching the VM clock when disabled.
 fn telemetry_start(state: State(model, message)) -> Int {
   start_time_if(state.config.telemetry)
 }
@@ -714,34 +691,34 @@ fn stop_reason_to_disconnect_reason(
   }
 }
 
-/// Start the runtime actor registered under `name`.
+/// Starts the named router actor for an application instance.
 ///
-/// There is deliberately no unsupervised start: `beryl.child_spec` runs
-/// the runtime under a supervisor, and a crash restarts it with dispatch
-/// intact because the `init`/`update` closures live in the child
-/// specification. The registered name keeps transport and broadcast
-/// handles valid across restarts (per-socket state is dropped on restart).
+/// Publishes its endpoint and `RouterQueue` under `name`, attaches an
+/// `AsyncSubscriber` when `pubsub_option` is `Some(_)`, and monitors every
+/// admitted socket actor via `SocketActorDown`.
 pub fn start_named(
   config: Config,
   name name: process.Name(Message(message)),
-  pubsub pubsub_option: Option(PubSub(Json)),
+  pubsub pubsub_option: Option(Pubsub(Json)),
   init init: fn(ConnectInfo(message)) -> #(model, List(Effect)),
   update update: fn(model, Input(message)) -> Next(model),
 ) -> Result(actor.Started(Subject(Message(message))), actor.StartError) {
-  actor.new_with_initialiser(5000, fn(subject) {
+  actor.new_with_initialiser(5000, fn(named_subject) {
+    let subject = endpoint.publish(name)
+    let timer_subject = subject
     // Presence acknowledgements arrive on their own subject (the presence
     // actor knows nothing about `Message(message)`) and are folded into the
     // actor's selector.
     let acknowledgement_subject = process.new_subject()
     let inbox =
-      work_queue.new(
+      work_queue.new_with_recovery(
         config.router_queue_limits,
         overload.RouterQueue,
         config.telemetry,
-        fn() { process.send(subject, WorkAvailable) },
+        fn() { process.send(timer_subject, WorkAvailable) },
+        fn() { schedule_work_recovery(timer_subject) },
       )
     work_queue.name(inbox, name)
-    schedule_work_recovery(subject)
     let base =
       State(
         sockets: dict.new(),
@@ -751,6 +728,7 @@ pub fn start_named(
         subscriber: None,
         logger: internal.configured_logger("beryl.runtime", config.logging),
         self_subject: subject,
+        timer_subject: timer_subject,
         inbox: inbox,
         current_work: None,
         router_inbox: None,
@@ -766,10 +744,12 @@ pub fn start_named(
         queued: dict.new(),
         unacknowledged_tracks: dict.new(),
         stopping: False,
+        worker_reports: process.new_subject(),
         role: RouterRole(
           socket_actors: dict.new(),
+          socket_monitors: dict.new(),
           stop_reply: None,
-          stop_finalized: Some(set.new()),
+          stop_outstanding: Some(set.new()),
         ),
       )
     // Heartbeats are per-socket timers, so the router runs no sweep and
@@ -781,6 +761,7 @@ pub fn start_named(
     // from the router) already guarantees.
     let selector =
       process.new_selector()
+      |> process.select(named_subject)
       |> process.select(subject)
       |> process.select_map(acknowledgement_subject, PresenceAcknowledged)
       |> process.select_monitors(SocketActorDown)
@@ -809,12 +790,14 @@ pub fn start_named(
   |> actor.start
 }
 
-/// The socket factory's message type, used only as the payload of its
-/// registered name. The per-connection start argument is the router pid the
-/// transport captured before admission.
+/// Message type of the per-app `factory_supervisor` that spawns `Temporary`
+/// socket actors on demand.
 pub type SocketFactoryMessage(message) =
   factory_supervisor.Message(SocketSpawn(message), Inbox(message))
 
+/// Startup arguments passed to `start_socket_child` binding the new socket
+/// actor to a specific `router_pid`, its `router_queue`, and the pre-retained
+/// admission `reservation` (whose cleanup stops the socket actor on failure).
 pub type SocketSpawn(message) {
   SocketSpawn(
     router_pid: process.Pid,
@@ -823,7 +806,8 @@ pub type SocketSpawn(message) {
   )
 }
 
-/// The socket actor's control subject and bounded data ingress.
+/// Pair of direct `Subject` and `SocketQueue` returned by a newly spawned
+/// socket actor.
 pub type Inbox(message) {
   Inbox(
     subject: Subject(Message(message)),
@@ -831,17 +815,8 @@ pub type Inbox(message) {
   )
 }
 
-/// Build the socket factory child of the nested beryl supervisor (ADR 0005).
-///
-/// The factory is one `simple_one_for_one` supervisor for the whole system.
-/// Its child template captures the runtime configuration, the application
-/// `init` and `update`, and the optional topic-worker opener, so the only
-/// per-connection argument is the captured router pid. Socket actors are
-/// `Temporary`: a socket owns connection state that no supervisor can
-/// reconstruct, so a stopped socket is recovered by a client reconnect.
-///
-/// The template runs no application callback. It starts the actor, which
-/// runs `init` later, from the router's `AdmitSocket`.
+/// Builds the `factory_supervisor` child specification (`Temporary` restart
+/// strategy) that spawns per-connection socket actors for `router`.
 pub fn socket_factory_child(
   config config: Config,
   init init: fn(ConnectInfo(message)) -> #(model, List(Effect)),
@@ -869,15 +844,8 @@ pub fn socket_factory_child(
   |> factory_supervisor.supervised
 }
 
-/// Start one socket actor as a `Temporary` child of the named socket factory.
-///
-/// Called from the transport's connection process (through `beryl`'s
-/// admission closure), so connection setup stays parallel and the router's
-/// admission turn stays O(1). The factory is reached through its registered
-/// name rather than a captured pid, so a restarted factory is used without
-/// the caller holding a stale reference. If no factory is registered — before
-/// startup, during a factory restart window, or after shutdown — this reports
-/// the failure instead of crashing the transport process.
+/// Spawns one socket actor child under `factory` with `spawn`, rescuing
+/// lookup/supervisor exits into `Error(actor.InitFailed(crash))`.
 pub fn start_socket_child(
   factory factory: process.Name(SocketFactoryMessage(message)),
   spawn spawn: SocketSpawn(message),
@@ -895,16 +863,13 @@ pub fn start_socket_child(
   }
 }
 
-/// Start one actor to own one socket.
+/// Starts a per-connection socket actor under the socket factory supervisor.
 ///
-/// It runs the same `handle_message` on the same `State` as the router —
-/// the socket actor is the router with `sockets` capped at one entry, no
-/// topic index beyond its own memberships, no PubSub subscriber, and
-/// `router` set. That is the whole lift of `dispatch_socket_msg`.
-///
-/// This is phase one of admission: it starts the actor and its per-socket
-/// topic-worker factory and returns. It runs no application callback, so a
-/// slow `init` never holds the socket factory's start turn.
+/// Spawns `guard_socket_owner` for `router_pid`, attaches `StopSocketActor`
+/// cleanup to `admission_reservation`, optionally starts the per-socket
+/// `TopicWorkers` factory supervisor linked to this actor, schedules heartbeat
+/// and `BootTimedOut` timers, and monitors `router_pid` ahead of general
+/// worker monitors.
 fn start_socket_actor(
   config config: Config,
   init init: fn(ConnectInfo(message)) -> #(model, List(Effect)),
@@ -916,6 +881,7 @@ fn start_socket_actor(
   admission_reservation admission_reservation: work_queue.Reservation,
 ) -> Result(actor.Started(Inbox(message)), actor.StartError) {
   actor.new_with_initialiser(5000, fn(subject) {
+    guard_socket_owner(router_pid, process.self())
     use _ <- result.try(
       work_queue.attach_cleanup(router_inbox, admission_reservation, fn() {
         process.send(subject, StopSocketActor)
@@ -923,14 +889,15 @@ fn start_socket_actor(
       |> result.map_error(overload.describe),
     )
     let acknowledgement_subject = process.new_subject()
+    let worker_reports = process.new_subject()
     let inbox =
-      work_queue.new(
+      work_queue.new_with_recovery(
         config.socket_queue_limits,
         overload.SocketQueue,
         config.telemetry,
         fn() { process.send(subject, WorkAvailable) },
+        fn() { schedule_work_recovery(subject) },
       )
-    schedule_work_recovery(subject)
     // Start topic workers under a factory supervisor that links to this
     // actor. A worker crash does not stop the socket, but all workers stop
     // with the socket.
@@ -940,7 +907,7 @@ fn start_socket_actor(
         factory_supervisor.worker_child(fn(spawn) {
           start_worker(
             opener.open,
-            subject,
+            worker_reports,
             inbox,
             config.worker_queue_limits,
             config.effect_limits,
@@ -956,7 +923,7 @@ fn start_socket_actor(
         })
         |> result.map_error(fn(error) {
           error
-          |> beryl_error.from_actor_start_error
+          |> beryl_error.actor_start_error_to_start_failure
           |> beryl_error.describe_start_failure
         })
     })
@@ -970,6 +937,7 @@ fn start_socket_actor(
         subscriber: None,
         logger: internal.configured_logger("beryl.runtime", config.logging),
         self_subject: subject,
+        timer_subject: subject,
         inbox: inbox,
         current_work: None,
         router_inbox: Some(router_inbox),
@@ -985,12 +953,11 @@ fn start_socket_actor(
         queued: dict.new(),
         unacknowledged_tracks: dict.new(),
         stopping: False,
+        worker_reports: worker_reports,
         role: SocketActorRole(router:, phase: Booting, workers:),
       )
-    // Router death must take its socket actors with it: each actor
-    // monitors the router and stops on its `Down`, while a socket crash
-    // reaches the router through the router's own monitor instead of a
-    // link.
+    // Keep cooperative cleanup between turns; the guardian can kill this
+    // actor even while an application callback blocks.
     let monitor = process.monitor(router_pid)
     schedule_heartbeat_check(subject, config)
     schedule_boot_check(subject)
@@ -998,6 +965,7 @@ fn start_socket_actor(
     // `Down` message belongs to a topic worker for this socket.
     process.new_selector()
     |> process.select(subject)
+    |> process.select(worker_reports)
     |> process.select_map(acknowledgement_subject, PresenceAcknowledged)
     |> process.select_map(failures, observation_failure_message)
     |> process.select_specific_monitor(monitor, fn(_) { RouterDown })
@@ -1012,8 +980,54 @@ fn start_socket_actor(
   |> actor.start
 }
 
-/// Check at half the staleness window; `beryl.validate_config` guarantees the
-/// timeout is at least 2, so the interval is always positive.
+/// Exit order observed by `guard_socket_owner` between a socket actor and its
+/// owning router process.
+type SocketOwnerExit {
+  /// The router process exited first; allow 100 ms for `RouterDown` cleanup
+  /// before force-killing `socket_pid`.
+  SocketOwnerRouterExited
+  /// The socket actor exited first; no guardian action is needed.
+  SocketOwnerActorExited
+}
+
+/// Spawns an unlinked watchdog process that monitors both `router_pid` and
+/// `socket_pid`.
+///
+/// If the router exits first, the watchdog waits 100 ms so cooperative
+/// `RouterDown` handling can sweep presence before invoking `process.kill` on
+/// a socket actor blocked in an application callback.
+fn guard_socket_owner(router_pid: Pid, socket_pid: Pid) -> Nil {
+  let _guardian =
+    process.spawn_unlinked(fn() {
+      let router_monitor = process.monitor(router_pid)
+      let socket_monitor = process.monitor(socket_pid)
+      let exited =
+        process.new_selector()
+        |> process.select_specific_monitor(router_monitor, fn(_) {
+          SocketOwnerRouterExited
+        })
+        |> process.select_specific_monitor(socket_monitor, fn(_) {
+          SocketOwnerActorExited
+        })
+        |> process.selector_receive_forever
+      case exited {
+        SocketOwnerRouterExited -> {
+          // Let RouterDown sweep presence before killing a blocked callback.
+          let stopped =
+            process.new_selector()
+            |> process.select_specific_monitor(socket_monitor, fn(_) { Nil })
+            |> process.selector_receive(100)
+          case stopped {
+            Ok(Nil) -> Nil
+            Error(Nil) -> process.kill(socket_pid)
+          }
+        }
+        SocketOwnerActorExited -> Nil
+      }
+    })
+  Nil
+}
+
 fn schedule_heartbeat_check(
   subject: Subject(Message(message)),
   config: Config,
@@ -1027,13 +1041,8 @@ fn schedule_heartbeat_check(
   Nil
 }
 
-/// How long a socket actor may stay in `Booting` before it gives up.
-///
-/// The transport waits one second for admission and then cancels it, so an
-/// actor that is still unadmitted well past that has lost its transport: the
-/// connection process died before it reached the router, or its cancellation
-/// never arrived. The deadline is only read between turns, so it never cuts a
-/// slow application `init` short.
+/// Milliseconds a newly spawned socket actor waits in `Booting` before
+/// `BootTimedOut` stops it as unadmitted.
 const socket_boot_timeout_ms = 5000
 
 fn schedule_boot_check(subject: Subject(Message(message))) -> Nil {
@@ -1041,11 +1050,13 @@ fn schedule_boot_check(subject: Subject(Message(message))) -> Nil {
   Nil
 }
 
-fn schedule_work_recovery(subject: Subject(Message(message))) -> Nil {
-  let _timer = process.send_after(subject, 100, WorkRecoveryTick)
-  Nil
+fn schedule_work_recovery(subject: Subject(Message(message))) -> process.Timer {
+  process.send_after(subject, 100, WorkRecoveryTick)
 }
 
+/// Handles a `WorkAvailable` wakeup by checking whether an active socket's
+/// `SocketQueue` was closed with an admission error, stopping an unadmitted
+/// booting actor on close, or draining the next item via `handle_queued_work`.
 fn handle_available_work(
   state: State(model, message),
 ) -> actor.Next(State(model, message), Message(message)) {
@@ -1056,7 +1067,11 @@ fn handle_available_work(
         None -> handle_queued_work(state)
       }
     SocketActorRole(phase: Booting, ..), False -> actor.stop()
-    _, _ -> handle_queued_work(state)
+    SocketActorRole(phase: Active, ..), True
+    | SocketActorRole(phase: Booting, ..), True
+    | SocketActorRole(phase: Closing, ..), _
+    | RouterRole(..), _
+    -> handle_queued_work(state)
   }
 }
 
@@ -1070,16 +1085,30 @@ fn disconnect_socket_actor(
         socket_id,
         SocketDisconnected(socket_id),
       )
-    _, _ -> actor.stop()
+    SocketActorRole(..), []
+    | SocketActorRole(..), [_, _, ..]
+    | RouterRole(..), _
+    -> actor.stop()
   }
 }
 
+/// Dequeues and dispatches one item from `state.inbox` when no socket is
+/// suspended and no stop is draining.
+///
+/// Releases the previous turn's `current_work` reservation first, re-queues a
+/// `WorkAvailable` signal after each taken item or `Yielded` turn, and
+/// delegates to `handle_suspended_work` while a socket is parked or stopping.
 fn handle_queued_work(
   state: State(model, message),
 ) -> actor.Next(State(model, message), Message(message)) {
-  use <- bool.lazy_guard(when: dict.size(state.suspended) > 0, return: fn() {
-    handle_suspended_work(state)
-  })
+  let stopping_socket = case state.role {
+    SocketActorRole(..) -> state.stopping
+    RouterRole(..) -> False
+  }
+  use <- bool.lazy_guard(
+    when: stopping_socket || dict.size(state.suspended) > 0,
+    return: fn() { handle_suspended_work(state) },
+  )
   case state.current_work {
     Some(reservation) -> work_queue.release(state.inbox, reservation)
     None -> Nil
@@ -1092,44 +1121,92 @@ fn handle_queued_work(
     }
     Error(work_queue.Empty) ->
       case state.role, work_queue.is_open(state.inbox) {
+        RouterRole(socket_actors:, stop_reply: Some(reply), ..), _ ->
+          case dict.is_empty(socket_actors) {
+            True -> {
+              process.send(reply, app_supervisor.StopCompleted)
+              actor.stop()
+            }
+            False -> actor.continue(state)
+          }
         SocketActorRole(phase: Active, ..), False ->
           disconnect_socket_actor(state)
-        _, _ -> actor.continue(state)
+        RouterRole(stop_reply: None, ..), _
+        | SocketActorRole(phase: Active, ..), True
+        | SocketActorRole(phase: Booting, ..), _
+        | SocketActorRole(phase: Closing, ..), _
+        -> actor.continue(state)
       }
     Ok(#(reservation, message)) -> {
       process.send(state.self_subject, WorkAvailable)
-      let current = case message {
-        WorkerReport(..) -> None
-        _ -> Some(reservation)
+      let current = case is_worker_report(message) {
+        True -> None
+        False -> Some(reservation)
       }
       handle_message(State(..state, current_work: current), message)
     }
   }
 }
 
+/// Selectively pulls only broadcasts and `WorkerReport` items targeting a
+/// currently awaited `WorkerWait` from `state.inbox` while the socket actor is
+/// suspended or stopping, leaving all other work queued in FIFO order.
 fn handle_suspended_work(
   state: State(model, message),
 ) -> actor.Next(State(model, message), Message(message)) {
+  let waiting_workers =
+    state.suspended
+    |> dict.to_list
+    |> list.filter_map(fn(entry) {
+      case entry.1.waiting {
+        WorkerWait(worker:, ..) -> Ok(#(entry.0, worker.pid))
+        PresenceWait(..) -> Error(Nil)
+      }
+    })
   let next =
-    work_queue.take_matching(state.inbox, fn(message) {
+    work_queue.take_matching_for(state.inbox, waiting_workers, fn(message) {
       case message {
         Broadcast(..) | LocalBroadcast(..) -> True
         WorkerReport(socket_id, _, pid, _, _) ->
-          case dict.get(state.suspended, socket_id) {
-            Ok(Suspension(waiting: WorkerWait(worker: worker, ..), ..)) ->
-              pid == worker.pid
-            _ -> False
-          }
-        _ -> False
+          list.contains(waiting_workers, #(socket_id, pid))
+        AdmitSocket(..)
+        | SocketDisconnected(..)
+        | RouteDecoded(..)
+        | RouteDecodedBinary(..)
+        | HandleBinary(..)
+        | AppInfo(..)
+        | SocketBroadcast(..)
+        | RemoteBroadcast(..)
+        | CheckHeartbeats
+        | GetStats(..)
+        | PresenceAcknowledged(..)
+        | PresenceOperationTimedOut(..)
+        | Stop(..)
+        | IndexJoin(..)
+        | IndexLeave(..)
+        | SocketConnected(..)
+        | SocketTerminated(..)
+        | SocketClosed(..)
+        | RouterDown
+        | SocketActorDown(..)
+        | StopSocketActor
+        | StopTimedOut
+        | FinalizeForStop
+        | StopPhaseDone(..)
+        | WorkerDown(..)
+        | WorkerTerminateTimedOut(..)
+        | BootTimedOut
+        | WorkAvailable
+        | WorkRecoveryTick -> False
       }
     })
   case next {
     Error(Nil) -> actor.continue(state)
     Ok(#(reservation, message)) -> {
       let next = handle_message(state, message)
-      case message {
-        WorkerReport(..) -> Nil
-        _ -> work_queue.release(state.inbox, reservation)
+      case is_worker_report(message) {
+        True -> Nil
+        False -> work_queue.release(state.inbox, reservation)
       }
       process.send(state.self_subject, WorkAvailable)
       next
@@ -1137,6 +1214,8 @@ fn handle_suspended_work(
   }
 }
 
+/// Top-level OTP actor message handler shared by the router (`RouterRole`) and
+/// per-connection socket actors (`SocketActorRole`).
 fn handle_message(
   state: State(model, message),
   message: Message(message),
@@ -1144,8 +1223,8 @@ fn handle_message(
   case message {
     WorkAvailable -> handle_available_work(state)
     WorkRecoveryTick -> {
-      schedule_work_recovery(state.self_subject)
-      work_queue.recover(state.inbox)
+      work_queue.recover_active(state.inbox)
+      consume_work_available(state.self_subject)
       handle_available_work(state)
     }
     AdmitSocket(
@@ -1181,7 +1260,6 @@ fn handle_message(
     // queues its own messages instead of dispatching them, so its inbound
     // order survives the suspension; every other socket is unaffected.
     SocketDisconnected(socket_id)
-    | RouteText(socket_id, _)
     | RouteDecoded(socket_id, _)
     | RouteDecodedBinary(socket_id, _)
     | HandleBinary(socket_id, _)
@@ -1298,25 +1376,22 @@ fn handle_message(
     }
     StopPhaseDone(pid) ->
       case state.role {
-        RouterRole(socket_actors:, stop_reply:, stop_finalized: Some(finalized)) -> {
-          let owned =
-            dict.values(socket_actors) |> list.any(fn(ref) { ref.pid == pid })
+        RouterRole(stop_outstanding: Some(outstanding), ..) as role -> {
           use <- bool.guard(
-            when: !state.stopping || !owned,
+            when: !state.stopping || !set.contains(outstanding, pid),
             return: actor.continue(state),
           )
           let state =
             State(
               ..state,
               role: RouterRole(
-                socket_actors: socket_actors,
-                stop_reply: stop_reply,
-                stop_finalized: Some(set.insert(finalized, pid)),
+                ..role,
+                stop_outstanding: Some(set.delete(outstanding, pid)),
               ),
             )
           actor.continue(begin_stop_phase_two_if_ready(state))
         }
-        RouterRole(stop_finalized: None, ..) -> actor.continue(state)
+        RouterRole(stop_outstanding: None, ..) -> actor.continue(state)
         SocketActorRole(..) -> actor.continue(state)
       }
     StopSocketActor -> {
@@ -1348,7 +1423,11 @@ fn handle_message(
             #("socket_count", int.to_string(dict.size(socket_actors))),
           ])
           dict.values(socket_actors)
-          |> list.each(fn(ref) { process.kill(ref.pid) })
+          |> list.each(fn(ref) {
+            process.kill(ref.pid)
+            let _closer = process.spawn_unlinked(ref.close)
+            emit_abnormal_disconnect(state, ref, telemetry.ShutdownDisconnect)
+          })
           process.send(reply, app_supervisor.StopIncomplete)
           actor.stop()
         }
@@ -1371,6 +1450,57 @@ fn handle_message(
       )
       actor.continue(remove_topic_subscriber(state, socket_id, topic_name))
     }
+    SocketConnected(socket_id, pid, connected_at) ->
+      case state.role {
+        SocketActorRole(..) -> actor.continue(state)
+        RouterRole(socket_actors:, ..) as role ->
+          case dict.get(socket_actors, socket_id) {
+            Ok(ref) if ref.pid == pid && ref.connected_at == None -> {
+              telemetry.emit(state.config.telemetry, telemetry.SocketConnected)
+              actor.continue(
+                State(
+                  ..state,
+                  role: RouterRole(
+                    ..role,
+                    socket_actors: dict.insert(
+                      socket_actors,
+                      socket_id,
+                      SocketActorRef(..ref, connected_at: Some(connected_at)),
+                    ),
+                  ),
+                ),
+              )
+            }
+            Ok(_) | Error(Nil) -> actor.continue(state)
+          }
+      }
+    SocketTerminated(socket_id, pid, duration, joined_channels, reason) ->
+      case state.role {
+        SocketActorRole(..) -> actor.continue(state)
+        RouterRole(socket_actors:, ..) as role ->
+          case dict.get(socket_actors, socket_id) {
+            Ok(ref) if ref.pid == pid && ref.connected_at != None -> {
+              telemetry.emit(
+                state.config.telemetry,
+                telemetry.SocketDisconnected(duration, joined_channels, reason),
+              )
+              actor.continue(
+                State(
+                  ..state,
+                  role: RouterRole(
+                    ..role,
+                    socket_actors: dict.insert(
+                      socket_actors,
+                      socket_id,
+                      SocketActorRef(..ref, connected_at: None),
+                    ),
+                  ),
+                ),
+              )
+            }
+            Ok(_) | Error(Nil) -> actor.continue(state)
+          }
+      }
     SocketClosed(socket_id, pid) -> {
       use <- bool.guard(
         when: !owns_socket(state, socket_id, pid),
@@ -1381,8 +1511,13 @@ fn handle_message(
     SocketActorDown(down) ->
       case state.role {
         SocketActorRole(..) -> actor.continue(state)
-        RouterRole(socket_actors:, ..) ->
-          handle_router_socket_actor_down(state, down, socket_actors)
+        RouterRole(socket_actors:, socket_monitors:, ..) ->
+          handle_router_socket_actor_down(
+            state,
+            down,
+            socket_actors,
+            socket_monitors,
+          )
       }
     RouterDown -> {
       sweep_runtime_presence(state.config.presence, process.self())
@@ -1421,18 +1556,24 @@ fn handle_router_socket_actor_down(
   state: State(model, message),
   down: process.Down,
   socket_actors: Dict(String, SocketActorRef(message)),
+  socket_monitors: Dict(process.Monitor, String),
 ) -> actor.Next(State(model, message), Message(message)) {
   case down {
     process.ProcessDown(monitor: monitor, ..) ->
       case
-        dict.to_list(socket_actors)
-        |> list.find(fn(entry) {
-          let #(_, ref) = entry
-          ref.monitor == monitor || ref.admission_monitor == monitor
-        })
+        {
+          use socket_id <- result.try(dict.get(socket_monitors, monitor))
+          use ref <- result.map(dict.get(socket_actors, socket_id))
+          #(socket_id, ref)
+        }
       {
-        Ok(#(_, ref)) if ref.admission_monitor == monitor -> {
-          cancel_abandoned_socket(ref)
+        Ok(#(socket_id, ref)) if ref.admission_monitor == monitor -> {
+          case atomic_token.cancel(ref.admission) {
+            True -> process.kill(ref.pid)
+            // Claimed admissions drain through the same coalesced close as
+            // normal transport disconnects; cancelled ones can also close.
+            False -> work_queue.close_target(state.inbox, socket_id)
+          }
           actor.continue(state)
         }
         Ok(#(socket_id, ref)) -> {
@@ -1442,6 +1583,7 @@ fn handle_router_socket_actor_down(
           ])
           let _closer = process.spawn_unlinked(ref.close)
           sweep_runtime_presence(state.config.presence, ref.pid)
+          emit_abnormal_disconnect(state, ref, telemetry.SocketProcessDown)
           remove_socket_actor(state, socket_id)
         }
         // Already removed via `SocketClosed`, or never admitted.
@@ -1451,56 +1593,80 @@ fn handle_router_socket_actor_down(
   }
 }
 
-fn cancel_abandoned_socket(ref: SocketActorRef(message)) -> Nil {
-  use <- bool.guard(when: !cancel_admission(ref.admission), return: Nil)
-  process.kill(ref.pid)
+fn emit_abnormal_disconnect(
+  state: State(model, message),
+  ref: SocketActorRef(message),
+  reason: telemetry.DisconnectReason,
+) -> Nil {
+  use <- bool.guard(when: !state.config.telemetry, return: Nil)
+  // A dead actor cannot report teardown measurements; use the router's
+  // observation time and index, as documented in the observability guide.
+  case ref.connected_at {
+    None -> Nil
+    Some(connected_at) ->
+      telemetry.emit(
+        True,
+        telemetry.SocketDisconnected(
+          duration: telemetry.duration_since(connected_at),
+          joined_channels: set.size(ref.topics),
+          reason: reason,
+        ),
+      )
+  }
 }
 
-/// Drop one socket actor from the router: demonitor, sweep any topic-index
-/// entries it left behind, and keep a stop drain moving if one is in
-/// progress. Shared by the normal close (`SocketClosed`) and the crash
-/// sweep (`SocketActorDown`).
+/// Unregisters `socket_id` from the router's `socket_actors`, `socket_monitors`,
+/// `work_queue` target map, and `topics` index, sweeps any runtime-owned
+/// presence entries for the socket actor PID, and advances shutdown phase two
+/// (or completes `Stop` when no sockets remain).
 fn remove_socket_actor(
   state: State(model, message),
   socket_id: String,
 ) -> actor.Next(State(model, message), Message(message)) {
   case state.role {
     SocketActorRole(..) -> actor.continue(state)
-    RouterRole(socket_actors:, stop_reply:, stop_finalized:) -> {
+    RouterRole(socket_actors:, socket_monitors:, stop_reply:, stop_outstanding:) as role -> {
       work_queue.remove_target(state.inbox, socket_id)
-      case dict.get(socket_actors, socket_id) {
+      let #(topics, socket_monitors, stop_outstanding) = case
+        dict.get(socket_actors, socket_id)
+      {
         // Demonitoring flushes a `Down` already in the mailbox, so a normal
         // close can never be swept a second time as a crash.
         Ok(ref) -> {
           process.demonitor_process(ref.monitor)
           process.demonitor_process(ref.admission_monitor)
           sweep_runtime_presence(state.config.presence, ref.pid)
+          #(
+            ref.topics,
+            socket_monitors
+              |> dict.delete(ref.monitor)
+              |> dict.delete(ref.admission_monitor),
+            option.map(stop_outstanding, set.delete(_, ref.pid)),
+          )
         }
-        Error(Nil) -> Nil
+        Error(Nil) -> #(set.new(), socket_monitors, stop_outstanding)
       }
-      // A teardown emits `IndexLeave` per joined topic, but sweeping is
-      // cheap and makes a dropped one impossible to leak.
+      // Missing leaves remain here; late joins cannot pass owns_socket
+      // after removal. Both indexes change together in each router turn.
       let state =
-        dict.keys(state.topics)
-        |> list.fold(state, fn(st, topic_name) {
-          remove_topic_subscriber(st, socket_id, topic_name)
+        set.to_list(topics)
+        |> list.fold(state, fn(state, topic_name) {
+          remove_topic_subscriber(state, socket_id, topic_name)
         })
       let socket_actors = dict.delete(socket_actors, socket_id)
       let state =
         State(
           ..state,
           role: RouterRole(
+            ..role,
             socket_actors: socket_actors,
-            stop_reply: stop_reply,
-            stop_finalized: stop_finalized,
+            socket_monitors: socket_monitors,
+            stop_outstanding: stop_outstanding,
           ),
         )
       case stop_reply, dict.is_empty(socket_actors) {
         None, True | None, False -> actor.continue(state)
-        Some(reply), True -> {
-          process.send(reply, app_supervisor.StopCompleted)
-          actor.stop()
-        }
+        Some(_), True -> handle_queued_work(state)
         Some(_), False -> {
           // A crash during drain phase one would otherwise leave the router
           // waiting on a `StopPhaseDone` that never arrives.
@@ -1511,33 +1677,30 @@ fn remove_socket_actor(
   }
 }
 
-/// Start drain phase two once every surviving socket actor has finished
-/// phase one. Record this transition so later removals cannot send duplicates.
+/// Transitions router shutdown from phase one (`FinalizeForStop`) to phase two
+/// (`StopSocketActor`) once `stop_outstanding` empties.
 fn begin_stop_phase_two_if_ready(
   state: State(model, message),
 ) -> State(model, message) {
   case state.role {
-    SocketActorRole(..) | RouterRole(stop_finalized: None, ..) -> state
-    RouterRole(socket_actors:, stop_reply:, stop_finalized: Some(finalized)) -> {
-      let refs = dict.values(socket_actors)
-      use <- bool.guard(
-        when: !list.all(refs, fn(ref) { set.contains(finalized, ref.pid) }),
-        return: state,
-      )
-      list.each(refs, fn(ref) { process.send(ref.subject, StopSocketActor) })
-      State(
-        ..state,
-        role: RouterRole(socket_actors:, stop_reply:, stop_finalized: None),
-      )
+    SocketActorRole(..) | RouterRole(stop_outstanding: None, ..) -> state
+    RouterRole(socket_actors:, stop_outstanding: Some(outstanding), ..) as role -> {
+      use <- bool.guard(when: !set.is_empty(outstanding), return: state)
+      dict.values(socket_actors)
+      |> list.each(fn(ref) { process.send(ref.subject, StopSocketActor) })
+      State(..state, role: RouterRole(..role, stop_outstanding: None))
     }
   }
 }
 
-/// Run one socket-scoped message in a socket actor.
+/// Dispatches one socket-scoped message inside a socket actor, respecting any
+/// active `Suspension`.
 ///
-/// A suspended socket queues its messages instead of dispatching them. This
-/// preserves input order. The event that ends the suspension is the only
-/// exception.
+/// When `socket_id` is parked in `WorkerWait`, matching in-flight
+/// `WorkerReport` items apply immediately (preserving close-time effects and
+/// upgrading the close reason on crash/admission failure), and a `WorkerDown`
+/// drains committed worker reports from `state.inbox` before resolving the
+/// close. All other messages while parked are buffered in `State.queued`.
 fn socket_turn(
   state: State(model, message),
   socket_id: String,
@@ -1580,7 +1743,7 @@ fn socket_turn(
             Some(WorkerRan(effects, False, source, credit)),
             reservation,
           )
-        WorkerWait(topic, worker, join_ref, _, continuation),
+        WorkerWait(topic, worker, join_reference, _, continuation),
           WorkerReport(_, _, pid, WorkerCrashed(crash, _), reservation)
           if worker.pid == pid
         -> {
@@ -1595,7 +1758,7 @@ fn socket_turn(
               waiting: WorkerWait(
                 topic,
                 worker,
-                join_ref,
+                join_reference,
                 socket.Errored(crash),
                 continuation,
               ),
@@ -1610,7 +1773,7 @@ fn socket_turn(
             reservation,
           )
         }
-        WorkerWait(topic, worker, join_ref, _, continuation),
+        WorkerWait(topic, worker, join_reference, _, continuation),
           WorkerReport(_, _, pid, WorkerAdmissionFailed(error, _), reservation)
           if worker.pid == pid
         -> {
@@ -1625,7 +1788,7 @@ fn socket_turn(
               waiting: WorkerWait(
                 topic,
                 worker,
-                join_ref,
+                join_reference,
                 socket.AdmissionRejected(error),
                 continuation,
               ),
@@ -1640,7 +1803,40 @@ fn socket_turn(
             reservation,
           )
         }
-        _, _ -> resume_or_queue(state, socket_id, suspension, message)
+        PresenceWait(..), _
+        | WorkerWait(..), WorkerReport(..)
+        | WorkerWait(..), WorkerDown(..)
+        | WorkerWait(..), AdmitSocket(..)
+        | WorkerWait(..), SocketDisconnected(..)
+        | WorkerWait(..), RouteDecoded(..)
+        | WorkerWait(..), RouteDecodedBinary(..)
+        | WorkerWait(..), HandleBinary(..)
+        | WorkerWait(..), AppInfo(..)
+        | WorkerWait(..), Broadcast(..)
+        | WorkerWait(..), SocketBroadcast(..)
+        | WorkerWait(..), LocalBroadcast(..)
+        | WorkerWait(..), RemoteBroadcast(..)
+        | WorkerWait(..), CheckHeartbeats
+        | WorkerWait(..), GetStats(..)
+        | WorkerWait(..), PresenceAcknowledged(..)
+        | WorkerWait(..), PresenceOperationTimedOut(..)
+        | WorkerWait(..), Stop(..)
+        | WorkerWait(..), IndexJoin(..)
+        | WorkerWait(..), IndexLeave(..)
+        | WorkerWait(..), SocketConnected(..)
+        | WorkerWait(..), SocketTerminated(..)
+        | WorkerWait(..), SocketClosed(..)
+        | WorkerWait(..), RouterDown
+        | WorkerWait(..), SocketActorDown(..)
+        | WorkerWait(..), StopSocketActor
+        | WorkerWait(..), StopTimedOut
+        | WorkerWait(..), FinalizeForStop
+        | WorkerWait(..), StopPhaseDone(..)
+        | WorkerWait(..), WorkerTerminateTimedOut(..)
+        | WorkerWait(..), BootTimedOut
+        | WorkerWait(..), WorkAvailable
+        | WorkerWait(..), WorkRecoveryTick
+        -> resume_or_queue(state, socket_id, suspension, message)
       }
   }
 }
@@ -1688,8 +1884,6 @@ fn apply_report_during_close(
   after_socket_turn(state, after)
 }
 
-/// A socket actor's turn is over. If the socket is gone the actor has
-/// nothing left to own, so it tells the router and stops.
 fn after_socket_turn(
   before: State(model, message),
   after: State(model, message),
@@ -1733,9 +1927,6 @@ fn after_socket_turn(
   }
 }
 
-/// Dispatch one socket-scoped message. Called directly when the socket is
-/// running and from `drain_queue` for messages that arrived while it was
-/// suspended, so both paths share exactly one implementation.
 fn dispatch_socket_msg(
   state: State(model, message),
   socket_id: String,
@@ -1744,8 +1935,6 @@ fn dispatch_socket_msg(
   case message {
     SocketDisconnected(socket_id) ->
       handle_socket_disconnected(state, socket_id)
-    RouteText(socket_id, raw_text) ->
-      handle_route_text(state, socket_id, raw_text)
     RouteDecoded(socket_id, message) ->
       dispatch_inbound(state, socket_id, message, telemetry.TextMessage)
     RouteDecodedBinary(socket_id, message) ->
@@ -1783,6 +1972,8 @@ fn dispatch_socket_msg(
     | StopPhaseDone(..)
     | IndexJoin(..)
     | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
     | SocketClosed(..)
     | SocketActorDown(..)
     | RouterDown
@@ -1792,9 +1983,6 @@ fn dispatch_socket_msg(
   }
 }
 
-/// Defer a socket-scoped message until its socket resumes. The queue is
-/// stored newest-first and reversed once per drain, so queueing stays O(1)
-/// per message even under a flood.
 fn enqueue_socket_msg(
   state: State(model, message),
   socket_id: String,
@@ -1813,12 +2001,6 @@ fn enqueue_socket_msg(
   )
 }
 
-/// Deliver everything queued for a socket, in arrival order, stopping if
-/// another presence mutation suspends it again.
-///
-/// Leave admitted inbox work to `WorkAvailable`, which `after_socket_turn`
-/// schedules when the suspension ends. That path releases `current_work`
-/// and returns to the actor selector between items.
 fn drain_queue(
   state: State(model, message),
   socket_id: String,
@@ -1878,8 +2060,9 @@ fn reject_socket_work(
     #("socket_id", socket_id),
     #("reason", overload.describe(error)),
   ])
-  ref.close()
   process.send(ref.subject, WorkAvailable)
+  let _closer = process.spawn_unlinked(ref.close)
+  Nil
 }
 
 fn forward_socket_work(
@@ -1908,6 +2091,17 @@ fn sweep_runtime_presence(
   }
 }
 
+/// Executes phase one (in `RouterRole`) or phase two (in `SocketActorRole`) of
+/// two-phase socket admission.
+///
+/// - **Router phase one**: verifies `owner`, `stopping`, token liveness, and
+///   duplicate `socket_id`, monitors both `actor_pid` and the transport owner,
+///   registers `actor_queue` as a queue target, and forwards `AdmitSocket`
+///   without blocking.
+/// - **Socket actor phase two**: runs `register_socket` (application `init`
+///   plus atomic token claim), replies directly to the transport, transitions
+///   `Booting -> Active` on success, or sends `SocketClosed` and stops on
+///   failure.
 fn handle_admit_socket(
   state: State(model, message),
   owner: process.Pid,
@@ -1917,7 +2111,7 @@ fn handle_admit_socket(
   socket_codec: Option(Codec),
   seed: ConnectSeed,
   close: fn() -> Nil,
-  admission: AdmissionToken,
+  admission: atomic_token.Token,
   reply: fn(Bool) -> Nil,
   actor_subject: Subject(Message(message)),
   actor_pid: process.Pid,
@@ -1937,7 +2131,7 @@ fn handle_admit_socket(
           socket_codec,
           seed,
           close,
-          Some(admission),
+          admission,
         )
       reply(admitted)
       case admitted {
@@ -1969,11 +2163,11 @@ fn handle_admit_socket(
     // waits on the socket actor — the actor answers the transport itself,
     // so a slow or crashing `init` cannot block admission of other
     // sockets (and the router must never block on a socket actor).
-    RouterRole(socket_actors:, stop_reply:, stop_finalized:) -> {
+    RouterRole(socket_actors:, socket_monitors:, ..) as role -> {
       use <- bool.lazy_guard(
         when: state.stopping
           || process.self() != owner
-          || !admission_pending(admission)
+          || !atomic_token.pending_if_owner_alive(admission)
           || dict.has_key(socket_actors, socket_id),
         return: fn() {
           reply(False)
@@ -1984,7 +2178,7 @@ fn handle_admit_socket(
       // Monitor before forwarding: an actor that dies mid-registration
       // is swept by `SocketActorDown` instead of leaking its entry.
       let monitor = process.monitor(actor_pid)
-      let admission_monitor = process.monitor(admission_owner(admission))
+      let admission_monitor = process.monitor(atomic_token.owner(admission))
       work_queue.register_target(state.inbox, socket_id, actor_queue)
       case
         work_queue.send(
@@ -2022,6 +2216,7 @@ fn handle_admit_socket(
             State(
               ..state,
               role: RouterRole(
+                ..role,
                 socket_actors: dict.insert(
                   socket_actors,
                   socket_id,
@@ -2033,10 +2228,13 @@ fn handle_admit_socket(
                     admission,
                     close,
                     actor_queue,
+                    set.new(),
+                    None,
                   ),
                 ),
-                stop_reply: stop_reply,
-                stop_finalized: stop_finalized,
+                socket_monitors: socket_monitors
+                  |> dict.insert(monitor, socket_id)
+                  |> dict.insert(admission_monitor, socket_id),
               ),
             ),
           )
@@ -2073,6 +2271,10 @@ fn initialize_socket(
   #(model, effects, reservation)
 }
 
+/// Runs application `init`, initializes `beryl_protocol.State`, claims
+/// `admission` atomically if the transport owner is still alive, stores
+/// `SocketState`, notifies the router with `SocketConnected`, and schedules
+/// initial effects via `run`.
 fn register_socket(
   state: State(model, message),
   socket_id: String,
@@ -2081,12 +2283,12 @@ fn register_socket(
   socket_codec: Option(Codec),
   seed: ConnectSeed,
   close: fn() -> Nil,
-  admission: Option(AdmissionToken),
+  admission: atomic_token.Token,
 ) -> #(State(model, message), Bool) {
-  use <- bool.guard(when: !admission_is_pending(admission), return: #(
-    state,
-    False,
-  ))
+  use <- bool.guard(
+    when: !atomic_token.pending_if_owner_alive(admission),
+    return: #(state, False),
+  )
   let sender = make_socket_sender(state, socket_id)
   let info = socket.ConnectInfo(socket_id: socket_id, seed: seed, self: sender)
   let active_codec = option.unwrap(socket_codec, state.config.codec)
@@ -2106,7 +2308,7 @@ fn register_socket(
     }
     Ok(#(model, effects, reservation)), Ok(protocol) -> {
       use <- bool.lazy_guard(
-        when: !claim_pending_admission(admission),
+        when: !atomic_token.claim_if_owner_alive(admission),
         return: fn() {
           work_queue.release(state.inbox, reservation)
           #(state, False)
@@ -2128,13 +2330,12 @@ fn register_socket(
           subscribed_topics: set.new(),
           protocol: protocol,
           join_operations: dict.new(),
-          reply_operations: dict.new(),
+          pending_replies: dict.new(),
           join_started_at: dict.new(),
           closing_topics: set.new(),
           teardown_reason: None,
           teardown_joined_channels: 0,
           presence_refs: dict.new(),
-          reply_reservations: dict.new(),
           workers: dict.new(),
           connected_at: telemetry_start(state),
         )
@@ -2142,15 +2343,25 @@ fn register_socket(
       |> log.info("Socket connected", [#("socket_id", socket_id)])
       let state =
         State(..state, sockets: dict.insert(state.sockets, socket_id, socket))
-      telemetry.emit(state.config.telemetry, telemetry.SocketConnected)
+      case state.role {
+        SocketActorRole(router:, ..) ->
+          process.send(
+            router,
+            SocketConnected(socket_id, process.self(), socket.connected_at),
+          )
+        RouterRole(..) -> Nil
+      }
       // Nothing is joined yet, so kicks cannot arise and pushes to
       // unjoined topics are dropped by the interpreter.
-      #(
+      let state =
         run(state, socket_id, [
           StepEffects(effects, None, [], ContinueDriving),
           StepReleaseWork(reservation),
-        ]),
-        True,
+        ])
+      #(
+        state,
+        dict.has_key(state.sockets, socket_id)
+          && work_queue.close_reason(state.inbox) == None,
       )
     }
   }
@@ -2160,7 +2371,23 @@ fn new_protocol(
   config: Config,
   active_codec: Codec,
 ) -> Result(protocol.State, protocol.Error) {
-  use limits <- result.try(protocol.with_limits(
+  use limits <- result.try(protocol_config(config))
+  let limits =
+    protocol.with_topicless_events(limits, codec.topicless_events(active_codec))
+  let epoch =
+    crypto.strong_random_bytes(24) |> bit_array.base64_url_encode(False)
+  protocol.new(limits, epoch, monotonic_time_ms())
+}
+
+/// Translates `runtime.Config` limits into a validated `beryl_protocol.Config`.
+///
+/// Maps non-positive `max_joined_topics_per_socket` to `2^53 - 1` (unlimited)
+/// and sets `max_pending` to `overload.max_items(config.socket_queue_limits)`.
+@internal
+pub fn protocol_config(
+  config: Config,
+) -> Result(protocol.Config, protocol.Error) {
+  protocol.with_limits(
     protocol.config(),
     max_topic_bytes: int.max(0, config.max_topic_length),
     max_event_bytes: int.max(0, config.max_event_length),
@@ -2169,13 +2396,8 @@ fn new_protocol(
       False -> config.max_joined_topics_per_socket
     },
     max_pending: overload.max_items(config.socket_queue_limits),
-    heartbeat_timeout_ms: config.heartbeat_timeout_ms,
-  ))
-  let limits =
-    protocol.with_topicless_events(limits, codec.topicless_events(active_codec))
-  let epoch =
-    crypto.strong_random_bytes(24) |> bit_array.base64_url_encode(False)
-  protocol.new(limits, epoch, monotonic_time_ms())
+    heartbeat_timeout_milliseconds: config.heartbeat_timeout_ms,
+  )
 }
 
 fn protocol_reason(reason: StopReason) -> protocol.CloseReason {
@@ -2252,7 +2474,10 @@ fn advance_protocol(
                 ..state,
                 role: SocketActorRole(router:, phase: Closing, workers:),
               )
-            True, RouterRole(..) | False, _ -> state
+            True, RouterRole(..)
+            | False, RouterRole(..)
+            | False, SocketActorRole(..)
+            -> state
           }
           #(state, actions)
         }
@@ -2297,12 +2522,12 @@ fn execute_protocol_action(
     protocol.DeliverJoin(_, operation, topic_name, payload) -> {
       let metadata = {
         use socket <- result.try(dict.get(state.sockets, socket_id))
-        use #(_, join_ref, ref) <- result.map(protocol.join_wire_key(
+        use #(_, join_reference, ref) <- result.map(protocol.join_wire_key(
           socket.protocol,
           operation,
         ))
         #(
-          join_ref,
+          join_reference,
           ref,
           dict.get(socket.join_started_at, topic_name)
             |> result.unwrap(started_at),
@@ -2310,9 +2535,15 @@ fn execute_protocol_action(
       }
       case metadata {
         Error(Nil) -> Continue(state, [])
-        Ok(#(join_ref, ref, started_at)) ->
+        Ok(#(join_reference, ref, started_at)) ->
           Continue(state, [
-            StepDeliverJoin(topic_name, payload, join_ref, ref, started_at),
+            StepDeliverJoin(
+              topic_name,
+              payload,
+              join_reference,
+              ref,
+              started_at,
+            ),
           ])
       }
     }
@@ -2390,7 +2621,7 @@ fn send_protocol_frame(
     Error(Nil) -> state
     Ok(socket) ->
       case outbound {
-        protocol.ReplyMessage(join_ref, ref, topic_name, status, payload) -> {
+        protocol.ReplyMessage(join_reference, ref, topic_name, status, payload) -> {
           let status = case status {
             protocol.StatusOk -> codec.StatusOk
             protocol.StatusError -> codec.StatusError
@@ -2399,7 +2630,7 @@ fn send_protocol_frame(
             state,
             socket_id,
             topic_name,
-            join_ref,
+            join_reference,
             ref,
             status,
             payload,
@@ -2407,12 +2638,12 @@ fn send_protocol_frame(
         }
         protocol.PushMessage(topic_name, event_name, payload) ->
           send_push_frame(state, socket, topic_name, event_name, payload)
-        protocol.TerminalMessage(join_ref, topic_name, reason) ->
+        protocol.TerminalMessage(join_reference, topic_name, reason) ->
           send_terminal_frame(
             state,
             socket_id,
             topic_name,
-            join_ref,
+            join_reference,
             host_reason(reason),
           )
         protocol.HeartbeatReply(ref) -> {
@@ -2491,8 +2722,6 @@ fn release_optional_work(
   }
 }
 
-/// Build the typed `Sender` for a socket. The closure sends through the
-/// runtime's own mailbox — an ordinary typed send, usable from any process.
 fn make_socket_sender(
   state: State(model, message),
   socket_id: String,
@@ -2524,56 +2753,55 @@ fn queue_close_reason(state: State(model, message)) -> StopReason {
   }
 }
 
-/// How long the router waits for its socket actors to drain before it
-/// kills the stragglers, chosen to sit inside `beryl.stop`'s own 5s
-/// budget. Crashed actors report promptly through their monitors, so this
-/// only fires for a teardown genuinely stuck in an app callback.
+/// Maximum milliseconds the router waits for all socket actors to drain during
+/// `Stop` before `StopTimedOut` force-kills stragglers and replies.
 const stop_drain_timeout_ms = 2000
 
-/// Drain the socket actors, then stop.
-///
-/// The router casts `StopSocketActor` rather than calling, so a socket
-/// actor's teardown broadcasts and index updates still route through this
-/// mailbox. The router answers `reply` once the last `SocketClosed` lands,
-/// or kills the survivors at `stop_drain_timeout_ms`.
+/// Initiates two-phase graceful shutdown on the router: broadcasts
+/// `FinalizeForStop` to every indexed socket actor, arms `StopTimedOut` for
+/// `stop_drain_timeout_ms`, and records `stop_outstanding` PIDs.
 fn begin_router_stop(
   state: State(model, message),
   reply: Subject(app_supervisor.StopCompletion),
 ) -> actor.Next(State(model, message), Message(message)) {
   case state.role {
     SocketActorRole(..) -> handle_stop(state, Some(reply))
-    RouterRole(socket_actors:, stop_finalized:, ..) -> {
+    RouterRole(socket_actors:, ..) as role -> {
       state.logger
       |> log.info("Runtime stopping", [
         #("socket_count", int.to_string(dict.size(socket_actors))),
       ])
-      use <- bool.lazy_guard(when: dict.is_empty(socket_actors), return: fn() {
-        process.send(reply, app_supervisor.StopCompleted)
-        actor.stop()
-      })
-      dict.values(socket_actors)
+      let refs = dict.values(socket_actors)
+      refs
       |> list.each(fn(ref) { process.send(ref.subject, FinalizeForStop) })
       let _timer =
         process.send_after(
-          state.self_subject,
+          state.timer_subject,
           stop_drain_timeout_ms,
           StopTimedOut,
         )
-      actor.continue(
+      let state =
         State(
           ..state,
           stopping: True,
           role: RouterRole(
-            socket_actors: socket_actors,
+            ..role,
             stop_reply: Some(reply),
-            stop_finalized: stop_finalized,
+            stop_outstanding: Some(
+              refs |> list.map(fn(ref) { ref.pid }) |> set.from_list,
+            ),
           ),
-        ),
-      )
+        )
+      case dict.is_empty(socket_actors) {
+        True -> handle_queued_work(state)
+        False -> actor.continue(state)
+      }
     }
   }
 }
 
+/// Finalizes active suspensions, runs `StepTeardown(socket.Shutdown)` for each
+/// local socket, replies `StopCompleted` if requested, and stops the actor.
 fn handle_stop(
   state: State(model, message),
   reply: Option(Subject(app_supervisor.StopCompletion)),
@@ -2594,13 +2822,10 @@ fn handle_stop(
   actor.stop()
 }
 
-/// The pre-teardown half of a shutdown: mark the actor stopping and settle
-/// every in-flight presence mutation it still owns.
-///
-/// The shared runtime ran this for all sockets before it tore any of them
-/// down. Per-socket actors have to be told to do it as a separate phase,
-/// or a socket's shutdown leaves can be fanned out to sockets that are
-/// already gone.
+/// Executes shutdown phase one inside a socket actor: marks `stopping = True`
+/// and `phase = Closing`, resolves every parked `Suspension` without waiting
+/// for new presence acknowledgments, releases `current_work`, and sweeps
+/// `unacknowledged_tracks` in mailbox order.
 fn finalize_for_stop(state: State(model, message)) -> State(model, message) {
   // From here on there is no runtime left to receive an acknowledgement,
   // so presence mutations are sent fire-and-forget and never suspend.
@@ -2614,7 +2839,11 @@ fn finalize_for_stop(state: State(model, message)) -> State(model, message) {
   }
   let state =
     dict.keys(state.suspended)
-    |> list.fold(state, finalize_suspension)
+    |> list.fold(state, fn(state, socket_id) {
+      finalize_suspension(state, socket_id, None)
+    })
+  release_optional_work(state.inbox, state.current_work)
+  let state = State(..state, current_work: None)
   // Tracks this runtime already gave up on can still be applied by the
   // presence actor, and their acknowledgements can no longer be
   // compensated once this actor stops — so their runtime-owned refs are
@@ -2625,16 +2854,13 @@ fn finalize_for_stop(state: State(model, message)) -> State(model, message) {
   |> list.fold(state, sweep_unacknowledged_track)
 }
 
-/// Finalize a socket's in-flight presence mutation during shutdown.
-///
-/// The runtime cannot wait for its acknowledgement, but it must still publish
-/// the leave side of a pending replacement or untrack because those refs have
-/// already left the socket's bookkeeping. The mutation is finalized through
-/// the normal stopping path, then every runtime-owned ref for the socket is
-/// swept behind the in-flight mutation in the presence actor's mailbox.
+/// Resolves a parked `PresenceWait` (with `PresenceStopping`) or `WorkerWait`
+/// (giving `on_terminate` up to `stop_worker_terminate_timeout_ms`) for
+/// `socket_id`, then queues an async runtime-owner presence sweep.
 fn finalize_suspension(
   state: State(model, message),
   socket_id: String,
+  close_reason: Option(StopReason),
 ) -> State(model, message) {
   case dict.get(state.suspended, socket_id) {
     Error(Nil) -> state
@@ -2662,11 +2888,16 @@ fn finalize_suspension(
               suspended: dict.delete(state.suspended, socket_id),
               queued: dict.delete(state.queued, socket_id),
             )
-          finish_presence_operation(
-            state,
+          finalize_cancelled_steps(
+            finish_presence_operation(
+              state,
+              socket_id,
+              operation,
+              Error(PresenceStopping),
+            ),
             socket_id,
-            operation,
-            Error(PresenceStopping),
+            suspension.stack,
+            close_reason,
           )
         }
         // The worker is already running `on_terminate`. The socket sent the
@@ -2686,6 +2917,117 @@ fn finalize_suspension(
       state
     }
   }
+}
+
+fn finalize_cancelled_steps(
+  state: State(model, message),
+  socket_id: String,
+  stack: List(Step(message)),
+  close_reason: Option(StopReason),
+) -> State(model, message) {
+  list.fold(stack, state, fn(state, step) {
+    case step {
+      StepAcknowledgeWorker(..) | StepReleaseWork(..) ->
+        run(state, socket_id, [step])
+      StepProtocol(protocol.CloseChannel(..), ..)
+      | StepProtocol(protocol.CloseConnection(_), ..) ->
+        run(state, socket_id, [step])
+      StepEffects(continuation:, ..)
+      | StepInput(continuation:, ..)
+      | StepCloseTopic(continuation:, ..)
+      | StepWorkerReport(continuation:, ..) ->
+        finalize_cancelled_steps(
+          state,
+          socket_id,
+          continuation_steps(continuation, [], None),
+          close_reason,
+        )
+      StepCloseCleanup(topic, ref, reason, _, _, continuation) -> {
+        let state =
+          run(state, socket_id, [
+            StepCloseCleanup(
+              topic,
+              ref,
+              option.unwrap(close_reason, reason),
+              [],
+              None,
+              ContinueDriving,
+            ),
+          ])
+        finalize_cancelled_steps(
+          state,
+          socket_id,
+          continuation_steps(continuation, [], None),
+          close_reason,
+        )
+      }
+      StepCloseFinish(topic, ref, reason, _, _, continuation) -> {
+        let state =
+          run(state, socket_id, [
+            StepCloseFinish(
+              topic,
+              ref,
+              option.unwrap(close_reason, reason),
+              [],
+              None,
+              ContinueDriving,
+            ),
+          ])
+        finalize_cancelled_steps(
+          state,
+          socket_id,
+          continuation_steps(continuation, [], None),
+          close_reason,
+        )
+      }
+      StepRestoreWorkerWait(suspension) ->
+        case suspension.waiting {
+          WorkerWait(worker:, reason:, continuation:, ..) as waiting -> {
+            let cancelled = process.cancel_timer(suspension.timer)
+            let state =
+              finalize_worker_wait(
+                state,
+                socket_id,
+                Suspension(
+                  ..suspension,
+                  waiting: WorkerWait(
+                    ..waiting,
+                    reason: option.unwrap(close_reason, reason),
+                    continuation: ContinueDriving,
+                  ),
+                  stack: [],
+                ),
+                worker,
+                cancelled,
+              )
+            finalize_cancelled_steps(
+              state,
+              socket_id,
+              list.append(
+                continuation_steps(continuation, [], None),
+                suspension.stack,
+              ),
+              close_reason,
+            )
+          }
+          PresenceWait(..) ->
+            finalize_cancelled_steps(
+              state,
+              socket_id,
+              suspension.stack,
+              close_reason,
+            )
+        }
+      StepProtocol(..)
+      | StepDeliverJoin(..)
+      | StepBinaryTopics(..)
+      | StepDrive(..)
+      | StepTeardown(..)
+      | StepTeardownFinish(..)
+      | StepFinishUpdate(..)
+      | StepObserverCredit(..) -> state
+    }
+  })
 }
 
 fn finalize_worker_wait(
@@ -2719,10 +3061,6 @@ fn exit_reason_to_string(reason: process.ExitReason) -> String {
   }
 }
 
-/// Wait until `deadline` for the worker of a stopping socket to terminate.
-///
-/// Apply and acknowledge earlier reports while waiting. Other workers' reports
-/// remain charged and buffered for their own ordered teardown.
 fn await_worker_terminated(
   state: State(model, message),
   socket_id: String,
@@ -2732,30 +3070,18 @@ fn await_worker_terminated(
   let #(reports, others) =
     dict.get(state.queued, socket_id)
     |> result.unwrap([])
-    |> list.partition(fn(message) {
-      case message {
-        WorkerReport(worker: pid, ..) -> pid == worker.pid
-        _ -> False
-      }
-    })
+    |> list.partition(is_worker_report_from(_, worker.pid))
   let state =
     State(..state, queued: dict.insert(state.queued, socket_id, others))
   let state =
     list.reverse(reports)
     |> list.fold(state, fn(state, message) {
-      case message {
-        WorkerReport(report: WorkerTerminated(..), ..) -> state
-        _ -> apply_stopping_report(state, socket_id, worker, message)
+      case is_worker_termination_report(message) {
+        True -> state
+        False -> apply_stopping_report(state, socket_id, worker, message)
       }
     })
-  case
-    list.find(reports, fn(message) {
-      case message {
-        WorkerReport(report: WorkerTerminated(..), ..) -> True
-        _ -> False
-      }
-    })
-  {
+  case list.find(reports, is_worker_termination_report) {
     Ok(message) -> #(state, message)
     Error(Nil) ->
       case take_worker_report(state.inbox, worker.pid) {
@@ -2779,12 +3105,7 @@ fn take_worker_report(
   inbox: work_queue.Queue(Message(message)),
   pid: Pid,
 ) -> Result(#(work_queue.Reservation, Message(message)), Nil) {
-  work_queue.take_matching(inbox, fn(message) {
-    case message {
-      WorkerReport(worker: owner, ..) -> owner == pid
-      _ -> False
-    }
-  })
+  work_queue.take_matching(inbox, is_worker_report_from(_, pid))
 }
 
 fn await_worker_message(
@@ -2796,7 +3117,7 @@ fn await_worker_message(
   let awaited = worker.pid
   let received =
     process.new_selector()
-    |> process.select_map(state.self_subject, Ok)
+    |> process.select_map(state.worker_reports, Ok)
     |> process.select_specific_monitor(worker.monitor, Error)
     |> process.selector_receive(int.max(0, deadline - monotonic_time_ms()))
   case received {
@@ -2827,7 +3148,38 @@ fn await_worker_message(
         worker,
         deadline,
       )
-    Ok(Ok(_)) -> await_worker_terminated(state, socket_id, worker, deadline)
+    Ok(Ok(AdmitSocket(..)))
+    | Ok(Ok(SocketDisconnected(..)))
+    | Ok(Ok(RouteDecoded(..)))
+    | Ok(Ok(RouteDecodedBinary(..)))
+    | Ok(Ok(HandleBinary(..)))
+    | Ok(Ok(AppInfo(..)))
+    | Ok(Ok(Broadcast(..)))
+    | Ok(Ok(SocketBroadcast(..)))
+    | Ok(Ok(LocalBroadcast(..)))
+    | Ok(Ok(RemoteBroadcast(..)))
+    | Ok(Ok(CheckHeartbeats))
+    | Ok(Ok(GetStats(..)))
+    | Ok(Ok(PresenceAcknowledged(..)))
+    | Ok(Ok(PresenceOperationTimedOut(..)))
+    | Ok(Ok(Stop(..)))
+    | Ok(Ok(IndexJoin(..)))
+    | Ok(Ok(IndexLeave(..)))
+    | Ok(Ok(SocketConnected(..)))
+    | Ok(Ok(SocketTerminated(..)))
+    | Ok(Ok(SocketClosed(..)))
+    | Ok(Ok(RouterDown))
+    | Ok(Ok(SocketActorDown(..)))
+    | Ok(Ok(StopSocketActor))
+    | Ok(Ok(StopTimedOut))
+    | Ok(Ok(FinalizeForStop))
+    | Ok(Ok(StopPhaseDone(..)))
+    | Ok(Ok(WorkerDown(..)))
+    | Ok(Ok(WorkerTerminateTimedOut(..)))
+    | Ok(Ok(BootTimedOut))
+    | Ok(Ok(WorkAvailable))
+    | Ok(Ok(WorkRecoveryTick)) ->
+      await_worker_terminated(state, socket_id, worker, deadline)
     Ok(Error(down)) ->
       finish_dead_worker_reports(state, socket_id, worker, down)
     Error(Nil) -> #(state, WorkerTerminateTimedOut(socket_id, awaited))
@@ -2874,7 +3226,11 @@ fn committed_worker_report_steps(
       let report = case report {
         WorkerRan(effects, _, source, credit) ->
           WorkerRan(effects, False, source, credit)
-        _ -> report
+        WorkerPresenceReady
+        | WorkerObservationFailed(..)
+        | WorkerCrashed(..)
+        | WorkerAdmissionFailed(..)
+        | WorkerTerminated(..) -> report
       }
       let acknowledgements = case reservation {
         Some(reservation) -> [
@@ -2884,7 +3240,37 @@ fn committed_worker_report_steps(
       }
       [StepWorkerReport(topic, report, ContinueDriving), ..acknowledgements]
     }
-    _ -> []
+    AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> []
   }
 }
 
@@ -2896,12 +3282,7 @@ fn take_committed_worker_report_steps(
   let #(queued, others) =
     dict.get(state.queued, socket_id)
     |> result.unwrap([])
-    |> list.partition(fn(message) {
-      case message {
-        WorkerReport(worker: pid, ..) -> pid == worker.pid
-        _ -> False
-      }
-    })
+    |> list.partition(is_worker_report_from(_, worker.pid))
   let state =
     State(..state, queued: case others {
       [] -> dict.delete(state.queued, socket_id)
@@ -2928,11 +3309,6 @@ fn take_committed_inbox_steps(
   }
 }
 
-/// Sweep a session whose earlier, timed-out track may still land at the
-/// presence actor after this runtime is gone. Same reasoning as
-/// `finalize_suspension`: the ref was never learned here, and after
-/// shutdown never will be, so the session's runtime-owned refs are removed
-/// instead of leaving an entry nothing can remove.
 fn sweep_unacknowledged_track(
   state: State(model, message),
   socket_id: String,
@@ -2975,9 +3351,10 @@ fn handle_heartbeat(
 fn handle_check_heartbeats(
   state: State(model, message),
 ) -> State(model, message) {
+  use <- bool.guard(when: state.stopping, return: state)
   let state =
     list.fold(dict.keys(state.sockets), state, fn(state, socket_id) {
-      // Presence waits retain the host's bounded deferral before eviction.
+      // Presence waits retain the host's time-limited deferral before eviction.
       use <- bool.guard(
         when: dict.has_key(state.suspended, socket_id),
         return: state,
@@ -2996,35 +3373,6 @@ fn handle_check_heartbeats(
 
 // ── Inbound decoding and dispatch ───────────────────────────────────────────
 
-fn handle_route_text(
-  state: State(model, message),
-  socket_id: String,
-  raw_text: String,
-) -> State(model, message) {
-  let active_codec = case dict.get(state.sockets, socket_id) {
-    Ok(socket) -> socket.codec
-    Error(Nil) -> state.config.codec
-  }
-  let logging = state.config.logging
-  case codec.decode_text(active_codec)(raw_text) {
-    Error(error) -> {
-      state.logger
-      |> log.debug_lazy("Failed to decode wire protocol message", fn() {
-        list.append(
-          [
-            #("socket_id", socket_id),
-            #("error", log.field(codec.format_decode_error(error))),
-          ],
-          internal.preview_metadata("frame_preview", raw_text, logging),
-        )
-      })
-      state
-    }
-    Ok(message) ->
-      dispatch_inbound(state, socket_id, message, telemetry.TextMessage)
-  }
-}
-
 fn dispatch_inbound(
   state: State(model, message),
   socket_id: String,
@@ -3032,7 +3380,7 @@ fn dispatch_inbound(
   message_kind: telemetry.MessageKind,
 ) -> State(model, message) {
   let message_topic = codec.inbound_topic(message)
-  let message_ref = codec.inbound_ref(message)
+  let message_reference = codec.inbound_reference(message)
   case codec.inbound_kind(message) {
     codec.Join -> {
       let started_at = telemetry_start(state)
@@ -3046,8 +3394,8 @@ fn dispatch_inbound(
             socket_id,
             message_topic,
             codec.inbound_payload(message),
-            codec.inbound_join_ref(message),
-            message_ref,
+            codec.inbound_join_reference(message),
+            message_reference,
             started_at,
           )
         False -> reject_invalid_join(state, socket_id, message, started_at)
@@ -3076,8 +3424,8 @@ fn dispatch_inbound(
             state,
             socket_id,
             message_topic,
-            codec.inbound_join_ref(message),
-            message_ref,
+            codec.inbound_join_reference(message),
+            message_reference,
           )
       }
     }
@@ -3090,7 +3438,7 @@ fn dispatch_inbound(
         started_at,
         telemetry.HeartbeatMessage,
       )
-      let state = handle_heartbeat(state, socket_id, message_ref)
+      let state = handle_heartbeat(state, socket_id, message_reference)
       emit_message_stop(
         state,
         started_at,
@@ -3126,8 +3474,8 @@ fn dispatch_inbound(
             resolved,
             event_name,
             codec.inbound_payload(message),
-            codec.inbound_join_ref(message),
-            message_ref,
+            codec.inbound_join_reference(message),
+            message_reference,
             started_at,
             message_kind,
           )
@@ -3168,8 +3516,6 @@ fn dispatch_inbound(
   }
 }
 
-/// Resolve the topic for an inbound Event when the codec opted into
-/// topicless events (see `codec.with_topicless_events`).
 fn resolve_event_topic(
   state: State(model, message),
   socket_id: String,
@@ -3185,18 +3531,14 @@ fn is_valid_topic(topic_name: String, config: Config) -> Bool {
   protocol.topic_allowed(topic_name, config.max_topic_length)
 }
 
-/// Topics under the `beryl:` prefix are reserved for internal machinery.
 fn is_reserved_topic(topic_name: String) -> Bool {
   protocol.reserved_topic(topic_name)
 }
 
-/// Event names under the `phx_` prefix are reserved by the protocol.
 fn is_valid_event(event_name: String, config: Config) -> Bool {
   protocol.event_allowed(event_name, config.max_event_length)
 }
 
-/// Apply the decoded-message limiter before semantic validation. Metadata is
-/// built only on the over-rate path, and attacker-driven drops log at debug.
 fn with_message_rate_limit(
   state: State(model, message),
   socket_id: String,
@@ -3252,8 +3594,8 @@ fn reject_invalid_join(
           "reply",
           fn() {
             codec.encode_reply(socket.codec)(
-              codec.inbound_join_ref(message),
-              codec.inbound_ref(message),
+              codec.inbound_join_reference(message),
+              codec.inbound_reference(message),
               codec.inbound_topic(message),
               codec.StatusError,
               error_reason("invalid_topic"),
@@ -3273,7 +3615,7 @@ fn handle_join(
   socket_id: String,
   topic_name: String,
   payload: Dynamic,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   started_at: Int,
 ) -> State(model, message) {
@@ -3292,7 +3634,7 @@ fn handle_join(
           state,
           socket_id,
           topic_name,
-          join_ref,
+          join_reference,
           ref,
           error_reason("rate_limited"),
         )
@@ -3305,7 +3647,7 @@ fn handle_join(
         socket_id,
         topic_name,
         payload,
-        join_ref,
+        join_reference,
         ref,
         started_at,
       )
@@ -3317,7 +3659,7 @@ fn handle_join_inner(
   socket_id: String,
   topic_name: String,
   payload: Dynamic,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   started_at: Int,
 ) -> State(model, message) {
@@ -3352,7 +3694,12 @@ fn handle_join_inner(
         advance_protocol(
           state,
           socket_id,
-          protocol.Receive(protocol.Join(topic_name, payload, join_ref, ref)),
+          protocol.Receive(protocol.Join(
+            topic_name,
+            payload,
+            join_reference,
+            ref,
+          )),
         )
       let state = discard_finished_join_timing(state, socket_id, topic_name)
       let rejection_metadata = fn() {
@@ -3439,14 +3786,12 @@ fn handle_leave(
   run(state, socket_id, protocol_steps(actions, 0, telemetry.TextMessage))
 }
 
-/// A message is stale when it carries a join_ref from a previous channel
-/// instance on this topic (the client rejoined since sending it).
 fn is_stale_join_ref(
   socket: SocketState(model, message),
   topic_name: String,
   message_join_ref: Option(String),
 ) -> Bool {
-  protocol.stale_join_ref(socket.protocol, topic_name, message_join_ref)
+  protocol.stale_join_reference(socket.protocol, topic_name, message_join_ref)
 }
 
 // ── Client messages ─────────────────────────────────────────────────────────
@@ -3530,8 +3875,6 @@ fn handle_in_subscribed(
   }
 }
 
-/// Reject an event pushed to a topic the socket has not joined, replying
-/// with Phoenix's `unmatched topic` error when a ref is present.
 fn reject_unjoined_event(
   state: State(model, message),
   _socket: SocketState(model, message),
@@ -3680,7 +4023,7 @@ fn deliver_client_message(
   topic_name: String,
   event_name: String,
   payload: Dynamic,
-  operation: Option(protocol.Operation),
+  operation: Option(protocol.Operation(protocol.ReplyKind)),
   started_at: Int,
   kind: telemetry.MessageKind,
 ) -> Execution(model, message) {
@@ -3748,9 +4091,6 @@ fn handle_binary_in(
   }
 }
 
-/// Rate-limit and fan an undecoded binary frame out to each joined topic.
-/// The frame keeps binary telemetry classification; attacker-driven drops
-/// log at debug to avoid warning-level amplification.
 fn handle_undecoded_binary_in(
   state: State(model, message),
   socket_id: String,
@@ -3857,7 +4197,9 @@ fn handle_app_info(
 // `State.suspended` and is resumed, in the exact same order, when the
 // acknowledgement arrives.
 
-/// Run a socket's stack until it is empty or a presence mutation parks it.
+/// Evaluates `stack` in LIFO order for `socket_id`, prepending returned
+/// sub-steps on `Continue` and saving the remaining stack in `State.suspended`
+/// on `Await`.
 fn run(
   state: State(model, message),
   socket_id: String,
@@ -3886,6 +4228,8 @@ fn run(
   }
 }
 
+/// Dispatches one `Step` for `socket_id`, returning `Continue` with follow-up
+/// steps or `Await` to park the socket on an asynchronous wait condition.
 fn execute_step(
   state: State(model, message),
   socket_id: String,
@@ -3898,13 +4242,13 @@ fn execute_step(
       run_effects(state, socket_id, effects, pending, kicks, continuation)
     StepInput(input, source, continuation) ->
       execute_input(state, socket_id, input, source, continuation)
-    StepDeliverJoin(topic_name, payload, join_ref, ref, started_at) ->
+    StepDeliverJoin(topic_name, payload, join_reference, ref, started_at) ->
       execute_deliver_join(
         state,
         socket_id,
         topic_name,
         payload,
-        join_ref,
+        join_reference,
         ref,
         started_at,
       )
@@ -3935,13 +4279,14 @@ fn execute_step(
     StepCloseFinish(
       topic_name,
       _close_join_ref,
-      _reason,
+      reason,
       kicks,
       stop,
       continuation,
     ) ->
+      // Cleanup may still fail; consume the drain completion with its final reason.
       finish_topic_close(
-        state,
+        finish_topic_drain(state, socket_id, topic_name, reason),
         socket_id,
         topic_name,
         kicks,
@@ -3977,7 +4322,7 @@ fn execute_step(
       Continue(state, [])
     }
     StepRestoreWorkerWait(suspension) -> {
-      // A report may itself wait for presence. Replay bounded lifecycle
+      // A report may itself wait for presence. Replay the capped lifecycle
       // notifications accumulated during that wait, including its timeout.
       dict.get(state.queued, socket_id)
       |> result.unwrap([])
@@ -4001,8 +4346,9 @@ fn execute_step(
   }
 }
 
-/// The tail of a topic close, bundled so `execute_close_cleanup` does not
-/// need six positional parameters.
+/// Parameters passed from `StepCloseCleanup` into `execute_close_cleanup` so
+/// presence untracking preserves the close join ref, reason, deferred kicks,
+/// stop trigger, and outer continuation.
 type CloseOutcome {
   CloseOutcome(
     close_join_ref: Option(String),
@@ -4013,8 +4359,10 @@ type CloseOutcome {
   )
 }
 
-/// The steps that hand an effect list's (or topic close's) kicks and stop
-/// to whatever was waiting for them.
+/// Completes a topic close by reporting `protocol.CleanupFinished`, removing
+/// `topic_name` from `closing_topics`, executing any immediate terminal
+/// protocol actions, and scheduling queued replacement joins after the
+/// continuation's kicks.
 fn finish_topic_close(
   state: State(model, message),
   socket_id: String,
@@ -4131,7 +4479,7 @@ fn emit_missing_socket_telemetry(
   source: Source,
 ) -> Nil {
   case source {
-    JoinSource(_, _, _, _, started_at) ->
+    JoinSource(_, started_at) ->
       emit_join_stop(state, started_at, telemetry.JoinSocketMissing)
     MessageSource(_, kind, started_at) ->
       emit_message_stop(
@@ -4158,7 +4506,7 @@ fn emit_stopped_update_telemetry(
   source: Source,
 ) -> Nil {
   case source {
-    JoinSource(_, _, _, _, started_at) ->
+    JoinSource(_, started_at) ->
       emit_join_stop(state, started_at, telemetry.JoinHandlerRejected)
     MessageSource(_, kind, started_at) ->
       emit_message_stop(
@@ -4187,7 +4535,8 @@ fn finish_update_telemetry(
   effects: List(Effect),
 ) -> Nil {
   case source {
-    JoinSource(topic_name, _, _, _, started_at) -> {
+    JoinSource(reference, started_at) -> {
+      let topic_name = socket.join_reference_topic(reference)
       let outcome = case socket_subscribed(state, socket_id, topic_name) {
         True -> telemetry.JoinAccepted
         False -> telemetry.JoinHandlerRejected
@@ -4214,9 +4563,6 @@ fn finish_update_telemetry(
   }
 }
 
-/// Deliver one event to the app's `update`, store the new model, and start
-/// its effect list. Kick and stop follow-ups reach `continuation` only once
-/// every effect has been applied — they are never applied mid-list.
 fn execute_input(
   state: State(model, message),
   socket_id: String,
@@ -4364,11 +4710,15 @@ fn execute_update_result_with_credit(
     Ok(socket.Next(new_model, effects)) -> {
       let generated_join = case source, state.role {
         JoinSource(..), SocketActorRole(workers: Some(_), ..) -> True
-        _, _ -> False
+        JoinSource(..), SocketActorRole(workers: None, ..)
+        | JoinSource(..), RouterRole(..)
+        | MessageSource(..), _
+        | InfoSource(..), _
+        | ClosedSource, _
+        -> False
       }
       let pending = case source {
-        JoinSource(topic_name, join_ref, message_ref, reference, _) ->
-          Some(Pending(topic_name, join_ref, message_ref, reference))
+        JoinSource(reference, _) -> Some(reference)
         MessageSource(..) | InfoSource(..) | ClosedSource -> None
       }
       case admit_effects(state, effects, generated_join, credit) {
@@ -4404,8 +4754,13 @@ fn reject_unindexed_worker(
   source: Source,
 ) -> State(model, message) {
   case source {
-    JoinSource(topic, ..) -> halt_pending_worker(state, socket_id, topic)
-    _ -> state
+    JoinSource(reference, _) ->
+      halt_pending_worker(
+        state,
+        socket_id,
+        socket.join_reference_topic(reference),
+      )
+    MessageSource(..) | InfoSource(..) | ClosedSource -> state
   }
 }
 
@@ -4445,7 +4800,7 @@ fn execute_admission_failure(
     #("reason", overload.describe(error)),
   ])
   case source {
-    JoinSource(_, _, _, reference, started_at) -> {
+    JoinSource(reference, started_at) -> {
       let state =
         reject_join_callback(
           state,
@@ -4471,7 +4826,10 @@ fn execute_admission_failure(
             StepTeardown(socket.AdmissionRejected(error)),
             ..continuation_steps(continuation, [], None)
           ])
-        _ ->
+        overload.Unavailable
+        | overload.Closed
+        | overload.Overloaded(_)
+        | overload.ItemTooLarge(_) ->
           Continue(state, [
             StepCloseTopic(topic, socket.AdmissionRejected(error), continuation),
           ])
@@ -4494,10 +4852,6 @@ fn execute_admission_failure(
   }
 }
 
-/// Crash policy: joins are rejected and the socket survives; topic-scoped
-/// events close just that topic; `Info` (no topic to attribute) tears down
-/// the socket; a crash while handling `Closed` is logged and teardown
-/// continues with the last good model.
 fn execute_update_crash(
   state: State(model, message),
   socket_id: String,
@@ -4506,11 +4860,11 @@ fn execute_update_crash(
   crash: String,
 ) -> Execution(model, message) {
   case source {
-    JoinSource(topic_name, _, _, reference, started_at) -> {
+    JoinSource(reference, started_at) -> {
       state.logger
       |> log.error("Update crashed handling join", [
         #("socket_id", socket_id),
-        #("topic", topic_name),
+        #("topic", socket.join_reference_topic(reference)),
         #("crash", crash),
       ])
       let state =
@@ -4570,36 +4924,30 @@ fn execute_update_crash(
   }
 }
 
-/// Fail closed when an update returns `Stop` while handling a join.
 fn reject_stopped_join(
   state: State(model, message),
   socket_id: String,
   source: Source,
 ) -> State(model, message) {
   case source {
-    JoinSource(topic_name, join_ref, message_ref, reference, _) ->
-      reject_unanswered_join(
-        state,
-        socket_id,
-        Pending(topic_name, join_ref, message_ref, reference),
-      )
+    JoinSource(reference, _) ->
+      reject_unanswered_join(state, socket_id, reference)
     MessageSource(..) | InfoSource(..) | ClosedSource -> state
   }
 }
 
-/// Fail-closed reply for a join the update never answered.
 fn reject_unanswered_join(
   state: State(model, message),
   socket_id: String,
-  pending: Pending,
+  reference: JoinReference,
 ) -> State(model, message) {
-  case join_operation(state, socket_id, pending.reference) {
+  case join_operation(state, socket_id, reference) {
     Error(Nil) -> state
     Ok(operation) ->
       answer_protocol_join(
         state,
         socket_id,
-        pending.reference,
+        reference,
         protocol.CallbackFinished(operation),
       )
   }
@@ -4623,17 +4971,23 @@ fn reject_join_callback(
   }
 }
 
-/// Deliver a join once whatever had to happen first (the close of a
-/// duplicate instance, including its presence cleanup) has finished.
 fn execute_deliver_join(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
   payload: Dynamic,
-  join_ref: Option(String),
+  join_reference: Option(String),
   ref: Option(String),
   started_at: Int,
 ) -> Execution(model, message) {
+  use <- bool.lazy_guard(when: state.stopping, return: fn() {
+    state.logger
+    |> log.debug("Join dropped: runtime stopping", [
+      #("socket_id", socket_id),
+      #("topic", topic_name),
+    ])
+    Continue(state, [])
+  })
   // The Closed delivered for a duplicate join may have stopped the socket.
   use <- bool.lazy_guard(
     when: !dict.has_key(state.sockets, socket_id),
@@ -4647,13 +5001,13 @@ fn execute_deliver_join(
     #("socket_id", socket_id),
     #("topic", topic_name),
     #("ref", option_to_log_string(ref)),
-    #("join_ref", option_to_log_string(join_ref)),
+    #("join_ref", option_to_log_string(join_reference)),
   ])
   let pending_reference =
     socket.make_join_reference(
       topic: topic_name,
-      join_ref: join_ref,
-      message_ref: ref,
+      join_reference: join_reference,
+      message_reference: ref,
     )
   let state = case dict.get(state.sockets, socket_id) {
     Error(Nil) -> state
@@ -4681,14 +5035,12 @@ fn execute_deliver_join(
         payload: payload,
         reference: pending_reference,
       ),
-      JoinSource(topic_name, join_ref, ref, pending_reference, started_at),
+      JoinSource(pending_reference, started_at),
       ContinueDriving,
     ),
   ])
 }
 
-/// Hand an undecodable binary frame to the next joined topic. Subscription
-/// is re-checked per topic because an earlier delivery may have closed it.
 fn execute_binary_topics(
   state: State(model, message),
   socket_id: String,
@@ -4714,10 +5066,6 @@ fn execute_binary_topics(
   }
 }
 
-/// Process an update's follow-ups: tear the socket down if it returned
-/// `Stop`, otherwise close kicked topics one at a time (each `Closed`
-/// delivery may add further kicks). Terminates because every kick closes a
-/// joined topic and closed topics cannot be re-kicked.
 fn execute_drive(
   state: State(model, message),
   socket_id: String,
@@ -4739,11 +5087,6 @@ fn execute_drive(
   }
 }
 
-/// Close one topic subscription: remove the subscription state, then
-/// deliver `Closed` to the app. Subscription state is removed *before* the
-/// `Closed` delivery, so pushes to the closing topic drop while broadcasts
-/// still reach the topic's remaining subscribers. The auto-untrack and the
-/// terminal frame follow in `StepCloseCleanup`/`StepCloseFinish`.
 fn execute_close_topic(
   state: State(model, message),
   socket_id: String,
@@ -4787,7 +5130,7 @@ fn execute_close_topic(
             #("reason", stop_reason_to_string(reason)),
           ])
           let close_join_ref =
-            protocol.instance_ref(socket.protocol, topic_name)
+            protocol.instance_reference(socket.protocol, topic_name)
           let worker = dict.get(socket.workers, topic_name)
           // Host cleanup runs once. Draining workers keep their reply
           // reservations until all committed reports have been interpreted.
@@ -4800,8 +5143,7 @@ fn execute_close_topic(
           let state = store_socket(state, socket)
           let state = case worker {
             Ok(_) -> state
-            Error(Nil) ->
-              unsubscribe_topic(state, socket_id, topic_name, reason)
+            Error(Nil) -> unsubscribe_topic(state, socket_id, topic_name)
           }
           // Keep rate buckets until socket teardown so rejoining cannot refill them.
           let state = remove_topic_subscriber(state, socket_id, topic_name)
@@ -4835,13 +5177,12 @@ fn execute_close_topic(
   }
 }
 
-/// Remove a socket from a topic's subscriber set, unsubscribing from
-/// PubSub and dropping the topic entry when it was the last subscriber.
 fn remove_topic_subscriber(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
 ) -> State(model, message) {
+  let state = update_indexed_topics(state, socket_id, topic_name, set.delete)
   let subscribers =
     dict.get(state.topics, topic_name)
     |> result.unwrap(set.new())
@@ -4868,19 +5209,6 @@ fn remove_topic_subscriber(
   }
 }
 
-/// Add a socket to a topic's subscriber set, joining the pg group when the
-/// topic becomes locally active.
-///
-/// In a socket actor the set only ever holds that one socket, and the
-/// router is told so it can keep the global index and the pg
-/// subscription. That notification is a cast, not a call — neither side
-/// may ever block on the other. The router also casts membership intent to
-/// the registry, which reconciles `pg` independently. The index notification
-/// is sent from `subscribe_socket`, before the join reply frame leaves this
-/// turn, so a client that acts on its own reply cannot beat its index entry
-/// to the router. A broadcast from a third
-/// process that races the cast still misses the socket: that is decision
-/// 2's cast option and its documented window.
 fn add_topic_subscriber(
   state: State(model, message),
   socket_id: String,
@@ -4910,6 +5238,34 @@ fn add_topic_subscriber(
       set.insert(existing, socket_id),
     ),
   )
+  |> update_indexed_topics(socket_id, topic_name, set.insert)
+}
+
+fn update_indexed_topics(
+  state: State(model, message),
+  socket_id: String,
+  topic_name: String,
+  update: fn(Set(String), String) -> Set(String),
+) -> State(model, message) {
+  case state.role {
+    SocketActorRole(..) -> state
+    RouterRole(socket_actors:, ..) as role ->
+      case dict.get(socket_actors, socket_id) {
+        Error(Nil) -> state
+        Ok(ref) ->
+          State(
+            ..state,
+            role: RouterRole(
+              ..role,
+              socket_actors: dict.insert(
+                socket_actors,
+                socket_id,
+                SocketActorRef(..ref, topics: update(ref.topics, topic_name)),
+              ),
+            ),
+          )
+      }
+  }
 }
 
 fn log_membership_admission(
@@ -4963,9 +5319,6 @@ fn close_socket_for_admission(
   process.send(state.self_subject, WorkAvailable)
 }
 
-/// Notify the client that its topic ended. Phoenix clients rely on
-/// `phx_close`/`phx_error` to leave the joined state (and, for errors,
-/// schedule a rejoin). Codecs without close/error encoders skip this.
 fn send_terminal_frame(
   state: State(model, message),
   socket_id: String,
@@ -4994,12 +5347,9 @@ fn send_terminal_frame(
   }
 }
 
-/// Tear down a whole socket: close every joined topic in sorted order
-/// (delivering `Closed`), then close the transport connection and drop
-/// socket state. Nested stop requests are ignored (the socket is already
-/// tearing down), and a topic already closed by a nested kick is skipped
-/// by `execute_close_topic`'s own joined check. No topic can be joined during
-/// teardown, so the list taken up front covers every close.
+/// Transitions the socket actor to `Closing`, records the first teardown
+/// reason and joined-channel count on `SocketState`, and feeds
+/// `protocol.Disconnect` into `beryl_protocol` to close joined topics in order.
 fn execute_teardown(
   state: State(model, message),
   socket_id: String,
@@ -5051,6 +5401,10 @@ fn execute_teardown(
   }
 }
 
+/// Completes socket teardown after all topic closes and terminal frames have
+/// queued: deletes rate-limit buckets, invokes the transport `close` callback,
+/// reports `SocketTerminated` to the router, and removes `socket_id` from
+/// `State.sockets` and `State.queued`.
 fn execute_teardown_finish(
   state: State(model, message),
   socket_id: String,
@@ -5071,17 +5425,23 @@ fn execute_teardown_finish(
     Ok(socket) -> socket.close()
     Error(Nil) -> Nil
   }
-  telemetry.emit(
-    state.config.telemetry,
-    telemetry.SocketDisconnected(
-      duration: case state.config.telemetry {
-        True -> telemetry.duration_since(connected_at)
-        False -> 0
-      },
-      joined_channels: joined_channels,
-      reason: stop_reason_to_disconnect_reason(reason),
-    ),
-  )
+  case state.role {
+    SocketActorRole(router:, ..) ->
+      process.send(
+        router,
+        SocketTerminated(
+          socket_id,
+          process.self(),
+          case state.config.telemetry {
+            True -> telemetry.duration_since(connected_at)
+            False -> 0
+          },
+          joined_channels,
+          stop_reason_to_disconnect_reason(reason),
+        ),
+      )
+    RouterRole(..) -> Nil
+  }
   Continue(
     State(
       ..state,
@@ -5115,28 +5475,17 @@ fn socket_subscribed(
 
 // ── Effect interpreter ──────────────────────────────────────────────────────
 
-/// Apply an update's effects strictly in list order. Frames are written as
-/// each effect is applied and all writes go through this single actor, so
-/// list order is wire order. `Push` validity is evaluated against the
-/// subscription state *as of that point in the list*, so a `Push` ordered
-/// after its topic's `AcceptJoin` is valid.
+/// Applies `effects` in order for `socket_id`, pausing via `Await` on
+/// `PresenceTrack`, `PresenceUntrack`, or worker-spawning `AcceptJoin` effects.
 ///
-/// `PresenceTrack`/`PresenceUntrack` are asynchronous: they park the socket
-/// (`Await`) with the *rest of this list* — plus the pending join, the
-/// kicks collected so far, and the continuation — as the work to resume.
-/// Nothing after such an effect is applied before the mutation has been
-/// applied and its `presence_diff` broadcast, so an effect list still
-/// behaves exactly as if the mutation had been synchronous.
-///
-/// When the list runs out, an unanswered pending join is rejected (fail
-/// closed) and the collected kicks are handed to `continuation`.
-/// An encoding failure skips the remaining effects but retains the
-/// continuation's resource releases and topic-close bookkeeping.
+/// Aborts early if an encoding failure occurred or `state.inbox` closed with
+/// an admission error, and rejects any `pending` `JoinReference` left
+/// unacknowledged when the list finishes.
 fn run_effects(
   state: State(model, message),
   socket_id: String,
   effects: List(Effect),
-  pending: Option(Pending),
+  pending: Option(JoinReference),
   kicks: List(String),
   continuation: Continuation,
 ) -> Execution(model, message) {
@@ -5149,9 +5498,9 @@ fn run_effects(
     return: Continue(state, continuation_steps(continuation, [], None)),
   )
   let input_closed = case state.role {
-    SocketActorRole(phase: Active, ..) ->
+    SocketActorRole(phase: Active, ..) | SocketActorRole(phase: Booting, ..) ->
       work_queue.close_reason(state.inbox) != None
-    _ -> False
+    SocketActorRole(phase: Closing, ..) | RouterRole(..) -> False
   }
   use <- bool.lazy_guard(when: input_closed, return: fn() {
     Continue(
@@ -5162,13 +5511,13 @@ fn run_effects(
   case effects {
     [] -> {
       let state = case pending {
-        Some(pending_join) -> {
+        Some(reference) -> {
           state.logger
           |> log.warn("Join not acknowledged by update; rejecting", [
             #("socket_id", socket_id),
-            #("topic", pending_join.topic),
+            #("topic", socket.join_reference_topic(reference)),
           ])
-          reject_unanswered_join(state, socket_id, pending_join)
+          reject_unanswered_join(state, socket_id, reference)
         }
         None -> state
       }
@@ -5201,16 +5550,17 @@ fn run_effects(
   }
 }
 
-/// Apply one synchronous effect, returning the accumulator the fold used
-/// to thread: the next state, the still-unanswered pending join, and the
-/// kicked topics collected so far.
+/// Applies one synchronous `Effect` (`RejectJoin`, `ReplyOk`/`ReplyError`,
+/// `DiscardReply`, `Push`, `Broadcast`/`BroadcastFrom`, presence snapshots, or
+/// `KickTopic`) and returns the updated state, remaining `pending` join ref,
+/// and accumulated `kicks`.
 fn apply_effect(
   state: State(model, message),
   socket_id: String,
   effect: Effect,
-  pending: Option(Pending),
+  pending: Option(JoinReference),
   kicks: List(String),
-) -> #(State(model, message), Option(Pending), List(String)) {
+) -> #(State(model, message), Option(JoinReference), List(String)) {
   case effect {
     socket.RejectJoin(reference, reason) ->
       apply_reject_join(state, socket_id, reference, reason, pending, kicks)
@@ -5277,9 +5627,9 @@ fn apply_kick_topic(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
-  pending: Option(Pending),
+  pending: Option(JoinReference),
   kicks: List(String),
-) -> #(State(model, message), Option(Pending), List(String)) {
+) -> #(State(model, message), Option(JoinReference), List(String)) {
   use <- bool.lazy_guard(
     when: connection_is_closing(state, socket_id)
       || !socket_subscribed(state, socket_id, topic_name)
@@ -5302,7 +5652,7 @@ fn execute_accept_join(
   reference: JoinReference,
   reply: Option(Json),
   rest: List(Effect),
-  pending: Option(Pending),
+  pending: Option(JoinReference),
   kicks: List(String),
   continuation: Continuation,
 ) -> Execution(model, message) {
@@ -5348,9 +5698,9 @@ fn apply_reject_join(
   socket_id: String,
   reference: JoinReference,
   reason: Json,
-  pending: Option(Pending),
+  pending: Option(JoinReference),
   kicks: List(String),
-) -> #(State(model, message), Option(Pending), List(String)) {
+) -> #(State(model, message), Option(JoinReference), List(String)) {
   case join_operation(state, socket_id, reference) {
     Ok(operation) -> {
       state.logger
@@ -5378,7 +5728,7 @@ fn join_operation(
   state: State(model, message),
   socket_id: String,
   reference: JoinReference,
-) -> Result(protocol.Operation, Nil) {
+) -> Result(protocol.Operation(protocol.JoinKind), Nil) {
   use socket <- result.try(dict.get(state.sockets, socket_id))
   dict.get(socket.join_operations, reference)
 }
@@ -5431,9 +5781,6 @@ fn warn_unmatched_join_answer(
   ])
 }
 
-/// Commit an accepted join: record the subscription and join_ref, add the
-/// socket to the topic's subscriber set, and subscribe the runtime to
-/// PubSub when it is the topic's first local subscriber.
 fn subscribe_socket(
   state: State(model, message),
   socket_id: String,
@@ -5453,12 +5800,6 @@ fn subscribe_socket(
   }
 }
 
-/// Send a reply for a stored `ReplyReference`.
-///
-/// Reply references are single-use and only valid while their topic is open.
-/// A reference that was already answered, or whose topic has since closed (including
-/// across a leave/rejoin), is dropped rather than sent as a stale/duplicate
-/// reply.
 fn apply_reply(
   state: State(model, message),
   socket_id: String,
@@ -5475,7 +5816,6 @@ fn apply_reply(
   })
 }
 
-/// Consume a stored `ReplyReference` without sending a wire reply.
 fn apply_discard_reply(
   state: State(model, message),
   socket_id: String,
@@ -5488,13 +5828,11 @@ fn complete_reply(
   state: State(model, message),
   socket_id: String,
   reference: ReplyReference,
-  input: fn(protocol.Operation) -> protocol.Input,
+  input: fn(protocol.Operation(protocol.ReplyKind)) -> protocol.Input,
 ) -> State(model, message) {
   let pending = {
     use socket <- result.try(dict.get(state.sockets, socket_id))
-    use operation <- result.try(dict.get(socket.reply_operations, reference))
-    use reservation <- result.map(dict.get(socket.reply_reservations, reference))
-    #(operation, reservation)
+    dict.get(socket.pending_replies, reference)
   }
   case pending {
     Error(Nil) -> {
@@ -5525,7 +5863,7 @@ fn release_completed_reply(
   state: State(model, message),
   socket_id: String,
   reference: ReplyReference,
-  operation: protocol.Operation,
+  operation: protocol.Operation(protocol.ReplyKind),
   reservation: work_queue.Reservation,
 ) -> State(model, message) {
   case dict.get(state.sockets, socket_id) {
@@ -5540,24 +5878,20 @@ fn release_completed_reply(
         state,
         SocketState(
           ..socket,
-          reply_operations: dict.delete(socket.reply_operations, reference),
-          reply_reservations: dict.delete(socket.reply_reservations, reference),
+          pending_replies: dict.delete(socket.pending_replies, reference),
         ),
       )
     }
   }
 }
 
-/// Take a topic out of the joined set and drop its outstanding reply references:
-/// pushes to it drop from here on, and a reference stored across a leave/rejoin
-/// is not replied to.
-fn unsubscribe_topic(
+fn finish_topic_drain(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
   reason: StopReason,
 ) -> State(model, message) {
-  let state = case dict.get(state.sockets, socket_id) {
+  case dict.get(state.sockets, socket_id) {
     Error(Nil) -> state
     Ok(socket) ->
       case protocol.pending_cleanup(socket.protocol, topic_name) {
@@ -5573,15 +5907,23 @@ fn unsubscribe_topic(
         }
       }
   }
+}
+
+fn unsubscribe_topic(
+  state: State(model, message),
+  socket_id: String,
+  topic_name: String,
+) -> State(model, message) {
   case dict.get(state.sockets, socket_id) {
     Error(Nil) -> state
     Ok(socket) -> {
-      let kept =
-        dict.filter(socket.reply_reservations, fn(reference, reservation) {
+      let pending_replies =
+        dict.filter(socket.pending_replies, fn(reference, pending) {
           use <- bool.guard(
             when: socket.reply_reference_topic(reference) != topic_name,
             return: True,
           )
+          let #(_, reservation) = pending
           work_queue.release(state.inbox, reservation)
           False
         })
@@ -5590,25 +5932,18 @@ fn unsubscribe_topic(
         SocketState(
           ..socket,
           subscribed_topics: set.delete(socket.subscribed_topics, topic_name),
-          reply_operations: dict.filter(
-            socket.reply_operations,
-            fn(reference, _) {
-              socket.reply_reference_topic(reference) != topic_name
-            },
-          ),
-          reply_reservations: kept,
+          pending_replies:,
         ),
       )
     }
   }
 }
 
-/// Record a message reply reference as outstanding for a socket.
 fn register_reply_reference(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
-  operation: protocol.Operation,
+  operation: protocol.Operation(protocol.ReplyKind),
 ) -> Result(
   #(State(model, message), Option(ReplyReference)),
   overload.AdmissionError,
@@ -5616,15 +5951,15 @@ fn register_reply_reference(
   case dict.get(state.sockets, socket_id) {
     Error(Nil) -> Error(overload.Closed)
     Ok(socket) -> {
-      use #(_, join_ref, message_ref) <- result.try(
+      use #(_, join_reference, message_reference) <- result.try(
         protocol.reply_wire_key(socket.protocol, operation)
         |> result.replace_error(overload.Closed),
       )
       let reference =
         socket.make_reply_reference(
           topic: topic_name,
-          join_ref: join_ref,
-          message_ref: message_ref,
+          join_reference: join_reference,
+          message_reference: message_reference,
         )
       use reservation <- result.map(work_queue.retain_output(
         state.inbox,
@@ -5635,16 +5970,10 @@ fn register_reply_reference(
           state,
           SocketState(
             ..socket,
-            reply_operations: dict.insert(
-              socket.reply_operations,
-              reference,
+            pending_replies: dict.insert(socket.pending_replies, reference, #(
               operation,
-            ),
-            reply_reservations: dict.insert(
-              socket.reply_reservations,
-              reference,
               reservation,
-            ),
+            )),
           ),
         )
       #(state, Some(reference))
@@ -5652,8 +5981,6 @@ fn register_reply_reference(
   }
 }
 
-/// Push to this socket on a joined topic; pushes to unjoined topics are
-/// dropped with a warning (order pushes after their topic's `AcceptJoin`).
 fn apply_push(
   state: State(model, message),
   socket_id: String,
@@ -5698,32 +6025,25 @@ fn apply_push(
 // presence actor publishes before acknowledging — so a snapshot ordered
 // after a mutation still sees it.
 
-/// Why a presence mutation resolved without a normal, in-time
-/// acknowledgement.
-///
-/// This is distinct from `Ok`/`Error` on the mutation itself: it lets
-/// `finish_presence_operation` tell an intentional, expected non-wait
-/// (`Stopping`)
-/// apart from an actual failure (`NotRunning`, `Rejected`, `TimedOut`), so only
-/// failures are logged as errors.
+/// Reason a presence mutation ended without receiving a matching
+/// `MutationAck` from the presence actor.
 type PresenceGiveUp {
-  /// No presence actor is running; the mutation can never be acknowledged.
+  /// The configured presence actor was not running when the mutation began.
   PresenceNotRunning
-  /// The runtime is shutting down: there is no runtime left to wait for or
-  /// receive an acknowledgement, so the mutation was dispatched (or, for a
-  /// track, deliberately not attempted) fire-and-forget. Not a failure.
+  /// The runtime or socket actor entered shutdown while executing or waiting.
   PresenceStopping
-  /// The presence queue rejected the mutation before it could be dispatched.
+  /// The presence actor's work queue rejected the mutation under overload.
   PresenceRejected
-  /// The presence actor did not acknowledge within `presence_op_timeout_ms`.
+  /// `PresenceOperationTimedOut` fired after `presence_op_timeout_ms`.
   PresenceTimedOut
 }
 
-/// Send a presence mutation and park the socket on its acknowledgement.
+/// Sends an asynchronous presence mutation to `handle` and parks `socket_id`
+/// in `PresenceWait` with a `presence_op_timeout_ms` deadline.
 ///
-/// A stopped presence actor, a rejected queue admission, or runtime shutdown
-/// prevents the park. Each resolves the operation immediately rather than
-/// stranding the socket, without inventing a successful acknowledgement.
+/// When `handle` is not running or `state.stopping` is `True`, finishes the
+/// operation without parking (dropping new tracks during stop and falling back
+/// to an async runtime-owner sweep if untrack admission fails).
 fn begin_presence_operation(
   state: State(model, message),
   socket_id: String,
@@ -5838,7 +6158,11 @@ fn fail_presence_admission(
   let state = State(..state, stopping: True)
   let state = case dict.get(state.suspended, socket_id) {
     Ok(Suspension(waiting: PresenceWait(..), ..)) ->
-      finalize_suspension(state, socket_id)
+      finalize_suspension(
+        state,
+        socket_id,
+        Some(socket.AdmissionRejected(error)),
+      )
     Ok(Suspension(waiting: WorkerWait(..), ..)) | Error(Nil) -> state
   }
   // Teardown cannot restart a cleanup barrier already owned by this turn.
@@ -5851,7 +6175,7 @@ fn fail_presence_admission(
       |> list.map(fn(topic_name) {
         StepCloseCleanup(
           topic_name,
-          protocol.instance_ref(socket.protocol, topic_name),
+          protocol.instance_reference(socket.protocol, topic_name),
           socket.AdmissionRejected(error),
           [],
           None,
@@ -5872,20 +6196,6 @@ fn presence_operation_topic(operation: PresenceOperation) -> String {
   }
 }
 
-/// Apply a presence mutation's result: update the runtime's own ref
-/// bookkeeping and broadcast the `presence_diff` for it, at exactly the
-/// position in the effect list where the mutation was issued.
-///
-/// `Error(reason)` means the mutation did not resolve with a normal, in-time
-/// acknowledgement. A failed track records no ref and broadcasts no join —
-/// it is not reported as a success. A failed untrack still broadcasts its
-/// leave: the entry has already been dropped from this runtime's
-/// bookkeeping, so leaving clients showing a presence nobody can ever
-/// remove would be strictly worse. `PresenceStopping` is not a failure —
-/// the mutation was intentionally dispatched (or, for a track, dropped)
-/// fire-and-forget because the runtime is shutting down and has already
-/// logged that decision — so it is the only reason that skips the
-/// "failed"/"not acknowledged" error log.
 fn finish_presence_operation(
   state: State(model, message),
   socket_id: String,
@@ -5901,7 +6211,13 @@ fn finish_presence_operation(
       broadcast_presence_diff(
         state,
         topic_name,
-        [presence.PresenceEntry(session_id: socket_id, key: key, meta: meta)],
+        [
+          presence.PresenceEntry(
+            session_id: socket_id,
+            key: key,
+            metadata: meta,
+          ),
+        ],
         replaced,
       )
     }
@@ -5930,23 +6246,30 @@ fn finish_presence_operation(
     | TrackOperation(topic_name, key, replaced, _), Ok(presence.Untracked)
     -> failed_track(state, socket_id, topic_name, key, replaced)
     TrackOperation(topic_name, key, replaced, previous_ref),
-      Ok(presence.TrackFailed)
+      Ok(presence.TrackFailed(_))
     -> {
       state.logger
-      |> log.error("PresenceTrack rejected: invalid CRDT state", [
+      |> log.error("PresenceTrack rejected", [
         #("socket_id", socket_id),
         #("topic", topic_name),
         #("key", key),
       ])
       case previous_ref, replaced {
         Some(ref), [entry] ->
-          store_presence_ref(state, socket_id, topic_name, key, ref, entry.meta)
+          store_presence_ref(
+            state,
+            socket_id,
+            topic_name,
+            key,
+            ref,
+            entry.metadata,
+          )
         None, _ | Some(_), _ -> state
       }
     }
     UntrackOperation(topic_name, leaves, _), Ok(presence.Untracked)
     | UntrackOperation(topic_name, leaves, _), Ok(presence.Tracked(..))
-    | UntrackOperation(topic_name, leaves, _), Ok(presence.TrackFailed)
+    | UntrackOperation(topic_name, leaves, _), Ok(presence.TrackFailed(_))
     -> {
       broadcast_presence_diff(state, topic_name, [], leaves)
     }
@@ -5981,10 +6304,6 @@ fn finish_presence_operation(
   }
 }
 
-/// A track that resolved without a usable acknowledgement: log it, and
-/// publish the leave of any entry it had already handed to the presence
-/// actor as its replacement, rather than leave clients showing a presence
-/// this runtime can no longer untrack. Nothing is recorded as tracked.
 fn failed_track(
   state: State(model, message),
   socket_id: String,
@@ -6004,9 +6323,6 @@ fn failed_track(
   }
 }
 
-/// Record that a track the runtime gave up on may still be applied by the
-/// presence actor, so shutdown knows this socket can still be owed an
-/// entry whose ref nobody here will ever hold.
 fn note_unacknowledged_track(
   state: State(model, message),
   socket_id: String,
@@ -6024,8 +6340,6 @@ fn note_unacknowledged_track(
   )
 }
 
-/// One of a socket's outstanding acknowledgements has now arrived (and been
-/// compensated), so it no longer needs sweeping at shutdown.
 fn clear_unacknowledged_track(
   state: State(model, message),
   socket_id: String,
@@ -6080,18 +6394,12 @@ fn store_presence_ref(
   }
 }
 
-/// Route an acknowledgement back to the socket waiting for it, finish the
-/// mutation, resume that socket's parked work, and then deliver whatever
-/// arrived for it in the meantime.
+/// Matches an incoming `presence.MutationAck` against `State.suspended`.
 ///
-/// An acknowledgement for an operation this runtime already gave up on
-/// (timed out, or abandoned during shutdown) matches no suspension, or
-/// matches one with a different operation id, and is dropped — it can
-/// never disturb a newer operation, because operation ids only ever
-/// increase. If that dropped acknowledgement is a `Tracked`, though, the
-/// presence actor really did apply it: nothing else will ever learn that
-/// ref, so it is compensated with a precise untrack rather than left to
-/// leak (or to double up should the socket retry the same track).
+/// Cancels the operation timer and resumes the socket's step stack when the
+/// socket and `operation_id` match; otherwise invokes
+/// `compensate_stale_acknowledgement` to untrack any stale ref created by a
+/// previously timed-out track.
 fn handle_presence_acknowledgement(
   state: State(model, message),
   acknowledgement: presence.MutationAck,
@@ -6101,7 +6409,7 @@ fn handle_presence_acknowledgement(
       state.logger
       |> log.debug("Presence acknowledgement ignored: no socket waiting", [
         #("socket_id", acknowledgement.tag),
-        #("op_id", int.to_string(acknowledgement.operation_id)),
+        #("operation_id", int.to_string(acknowledgement.operation_id)),
       ])
       compensate_stale_acknowledgement(state, acknowledgement)
     }
@@ -6123,7 +6431,7 @@ fn handle_presence_acknowledgement(
           state.logger
           |> log.debug("Presence acknowledgement ignored: stale operation", [
             #("socket_id", acknowledgement.tag),
-            #("op_id", int.to_string(acknowledgement.operation_id)),
+            #("operation_id", int.to_string(acknowledgement.operation_id)),
           ])
           compensate_stale_acknowledgement(state, acknowledgement)
         }
@@ -6131,41 +6439,21 @@ fn handle_presence_acknowledgement(
   }
 }
 
-/// Compensate a stale/unmatched acknowledgement that turns out to have
-/// applied a track. The socket it was for has already moved on (timed
-/// out, superseded by a newer operation, or abandoned another way), so
-/// nothing else will ever store this ref or ever ask presence to remove
-/// it — left alone, the entry would sit there forever, or sit there
-/// twice over if the socket retried the same track after the timeout.
-///
-/// Untracking exactly this ref (never the session's other presences) nets
-/// the stale mutation out to a no-op without disturbing anything a live
-/// operation is doing. An `Untracked` acknowledgement needs no
-/// compensation — nothing was left behind — and this itself never
-/// reaches a live suspension: the operation id it is sent under is freshly
-/// drawn
-/// from the same monotonic counter as every real operation and never
-/// recorded against one, so it cannot collide with a suspension for any
-/// socket, including this one. A duplicate or repeated stale
-/// acknowledgement is therefore self-limiting: its own acknowledgement is
-/// an `Untracked`, which compensates nothing further.
-///
-/// Presence resolves the ref to its exact local CRDT tag. Runtime retries
-/// supersede only runtime-owned refs, while public synchronous refs remain
-/// independently addressable, so compensation cannot delete a newer public
-/// track even when session, topic, and key are identical.
+/// Cleans up a late `MutationAck` whose caller already timed out or moved on:
+/// decrements `unacknowledged_tracks` and issues an async untrack for any
+/// newly created presence `ref` so orphaned entries do not leak.
 fn compensate_stale_acknowledgement(
   state: State(model, message),
   acknowledgement: presence.MutationAck,
 ) -> State(model, message) {
   case acknowledgement.outcome {
     presence.Untracked -> state
-    presence.TrackFailed ->
+    presence.TrackFailed(None) ->
       clear_unacknowledged_track(state, acknowledgement.tag)
     // The acknowledgement this socket was still owed has now arrived, so
     // shutdown no longer has to sweep its session — whether or not a
     // presence actor is still around to act on the ref it carries.
-    presence.Tracked(ref, _meta) ->
+    presence.TrackFailed(Some(ref)) | presence.Tracked(ref, _) ->
       untrack_stale_ref(
         clear_unacknowledged_track(state, acknowledgement.tag),
         acknowledgement.tag,
@@ -6174,7 +6462,6 @@ fn compensate_stale_acknowledgement(
   }
 }
 
-/// Ask presence to remove exactly the ref a stale acknowledgement carried.
 fn untrack_stale_ref(
   state: State(model, message),
   socket_id: String,
@@ -6188,7 +6475,7 @@ fn untrack_stale_ref(
       let admission =
         presence.untrack_async(
           presence: handle,
-          refs: [ref],
+          references: [ref],
           tag: socket_id,
           operation_id: operation_id,
           reply: state.presence_acknowledgement,
@@ -6208,6 +6495,9 @@ fn untrack_stale_ref(
   }
 }
 
+/// Handles `PresenceOperationTimedOut` for a still-matching `PresenceWait` by
+/// resuming `socket_id` with `Error(PresenceTimedOut)` and recording any
+/// pending track in `unacknowledged_tracks` for later compensation or sweep.
 fn handle_presence_timeout(
   state: State(model, message),
   socket_id: String,
@@ -6224,7 +6514,7 @@ fn handle_presence_timeout(
           |> log.error("Presence mutation timed out", [
             #("socket_id", socket_id),
             #("topic", presence_operation_topic(operation)),
-            #("op_id", int.to_string(operation_id)),
+            #("operation_id", int.to_string(operation_id)),
             #("timeout_ms", int.to_string(state.config.presence_op_timeout_ms)),
           ])
           resume_socket(
@@ -6240,6 +6530,9 @@ fn handle_presence_timeout(
   }
 }
 
+/// Unparks `socket_id`, applies `finish_presence_operation`, executes the
+/// resumed step `stack`, and drains any messages buffered in `State.queued`
+/// until the queue empties or the socket parks again.
 fn resume_socket(
   state: State(model, message),
   socket_id: String,
@@ -6255,10 +6548,6 @@ fn resume_socket(
   drain_queue(run(state, socket_id, stack), socket_id)
 }
 
-/// Start a `PresenceTrack`. Tracking a key this socket already holds is an
-/// atomic replacement: the previous ref goes to the presence actor with
-/// the new entry, so the topic never materializes a snapshot without the
-/// key, and the replacement is published as one leave plus one join.
 fn start_presence_track(
   state: State(model, message),
   socket_id: String,
@@ -6327,7 +6616,7 @@ fn start_presence_track(
               presence.PresenceEntry(
                 session_id: socket_id,
                 key: key,
-                meta: old_meta,
+                metadata: old_meta,
               ),
             ]
             Error(Nil), False -> []
@@ -6344,7 +6633,7 @@ fn start_presence_track(
             topic: topic_name,
             key: key,
             session_id: socket_id,
-            meta: meta,
+            metadata: meta,
             replace: option.from_result(
               result.map(previous, fn(entry) { entry.0 }),
             ),
@@ -6360,8 +6649,6 @@ fn start_presence_track(
   }
 }
 
-/// Start a `PresenceUntrack`. A key the socket does not hold is ignored
-/// with a debug log and never parks the socket.
 fn start_presence_untrack(
   state: State(model, message),
   socket_id: String,
@@ -6434,14 +6721,14 @@ fn begin_key_untrack(
     UntrackOperation(
       topic: topic_name,
       leaves: [
-        presence.PresenceEntry(session_id: socket_id, key: key, meta: meta),
+        presence.PresenceEntry(session_id: socket_id, key: key, metadata: meta),
       ],
       automatic: False,
     ),
     fn(operation_id, reply) {
       presence.untrack_async(
         presence: handle,
-        refs: [ref],
+        references: [ref],
         tag: socket_id,
         operation_id: operation_id,
         reply: reply,
@@ -6451,15 +6738,6 @@ fn begin_key_untrack(
   )
 }
 
-/// Untrack every presence the runtime still holds for a closing
-/// socket/topic pair and broadcast the corresponding leaves — the
-/// Phoenix-style safety net for apps that do not untrack explicitly from
-/// their `Closed` handling. Keys already untracked by the app are gone
-/// from the map and produce no duplicate diff.
-///
-/// The whole topic is one batch: one message to the presence actor, one
-/// acknowledgement, and one aggregate `presence_diff`, however many keys
-/// the socket held.
 fn execute_close_cleanup(
   state: State(model, message),
   socket_id: String,
@@ -6480,7 +6758,7 @@ fn execute_close_cleanup(
   // topic. This is a no-op for a raw topic because `execute_close_topic`
   // already
   // removed its subscription.
-  let state = unsubscribe_topic(state, socket_id, topic_name, close.reason)
+  let state = unsubscribe_topic(state, socket_id, topic_name)
   case state.config.presence, dict.get(state.sockets, socket_id) {
     Some(handle), Ok(socket) ->
       case dict.get(socket.presence_refs, topic_name) {
@@ -6529,7 +6807,7 @@ fn begin_topic_cleanup(
       presence.PresenceEntry(
         session_id: socket_id,
         key: entry.0,
-        meta: entry.1.1,
+        metadata: entry.1.1,
       )
     })
   begin_presence_operation(
@@ -6540,7 +6818,7 @@ fn begin_topic_cleanup(
     fn(operation_id, reply) {
       presence.untrack_async(
         presence: handle,
-        refs: refs,
+        references: refs,
         tag: socket_id,
         operation_id: operation_id,
         reply: reply,
@@ -6550,14 +6828,9 @@ fn begin_topic_cleanup(
   )
 }
 
-/// Read the topic's presence entries and run the app's encoder, both at
-/// effect-application time so earlier presence effects in the same list
-/// are already reflected: the presence actor publishes a topic's read-model
-/// snapshot before acknowledging the mutation that changed it, and the
-/// socket does not resume until that acknowledgement arrives. The encoder
-/// is app code and runs inside the crash boundary (see `internal.rescue`):
-/// a crash drops the snapshot with an error log instead of taking down the
-/// runtime.
+/// Reads `topic_name` directly from the presence ETS read model and encodes
+/// the entries with `encode` inside `internal.rescue`, returning `Error(Nil)`
+/// when presence is unconfigured, unavailable, or `encode` crashes.
 fn presence_snapshot(
   state: State(model, message),
   socket_id: String,
@@ -6620,9 +6893,12 @@ fn broadcast_presence_diff(
 
 // ── Broadcasts ──────────────────────────────────────────────────────────────
 
-/// Fan a message out to the topic's local subscribers, encoding per
-/// recipient so connections with different codecs each get their own
-/// framing.
+/// Fans out a broadcast to local subscribers of `topic_name`, excluding
+/// `except` when present.
+///
+/// In `RouterRole`, forwards `Broadcast` work to each recipient socket actor
+/// so frame encoding spreads across schedulers; in `SocketActorRole`, encodes
+/// and writes directly to the local socket transport.
 fn local_broadcast(
   state: State(model, message),
   topic_name: String,
@@ -6702,8 +6978,6 @@ fn emit_broadcast(
   state
 }
 
-/// Keep local delivery independent of pg recovery, and forward to other local
-/// runtimes without echoing to this router or sending to another node.
 fn broadcast_locally(
   state: State(model, message),
   topic_name: String,
@@ -6736,10 +7010,12 @@ fn broadcast_locally(
   state
 }
 
-/// Local fan-out plus distributed forwarding when PubSub is configured.
-/// Used by the effect interpreter, which runs inside the runtime actor —
-/// the actor's own pid is the PubSub sender, so the runtime does not echo
-/// the message back to itself.
+/// Publishes a broadcast locally and across cluster PubSub.
+///
+/// A socket actor forwards the broadcast to the router via
+/// `broadcast_from_socket` (sending its own inline copy only after router
+/// admission succeeds so the sender stays in effect order without blocking
+/// other subscribers); the router fans out and publishes to `state.pubsub`.
 fn broadcast_with_pubsub(
   state: State(model, message),
   topic_name: String,
@@ -6843,12 +7119,12 @@ fn broadcast_from_router(
 }
 
 fn publish_broadcast(
-  instance: PubSub(Json),
+  instance: Pubsub(Json),
   topic_name: String,
   event_name: String,
   payload: Json,
   except: Option(String),
-) -> Result(Nil, pubsub.PubSubError) {
+) -> Result(Nil, pubsub.PubsubError) {
   case except {
     None ->
       pubsub.broadcast_from(
@@ -6873,7 +7149,7 @@ fn publish_broadcast(
 fn forward_pubsub(
   state: State(model, message),
   topic_name: String,
-  send: fn() -> Result(Nil, pubsub.PubSubError),
+  send: fn() -> Result(Nil, pubsub.PubsubError),
 ) -> Nil {
   case send() {
     Ok(Nil) -> Nil
@@ -6910,6 +7186,9 @@ fn admit_router_broadcast(
   }
 }
 
+/// Delivers a `pubsub.Message` received from another BEAM node to local topic
+/// subscribers with `telemetry.Remote` origin, honoring `FromSocket`
+/// exclusions.
 fn handle_remote_broadcast(
   state: State(model, message),
   pubsub_message: pubsub.Message(Json),
@@ -6975,8 +7254,6 @@ fn check_join_rate(
   }
 }
 
-/// Per-topic message rate limits: the first matching topic pattern wins,
-/// falling back to the global channel limits.
 fn resolve_channel_limits(
   config: Config,
   topic_name: String,
@@ -7071,21 +7348,20 @@ fn store_model(
   }
 }
 
-/// Send a `phx_reply` error to a socket (join rejections, rate limits).
 fn send_error_reply(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
-  join_ref: Option(String),
-  message_ref: Option(String),
+  join_reference: Option(String),
+  message_reference: Option(String),
   reason: Json,
 ) -> State(model, message) {
   send_status_reply(
     state,
     socket_id,
     topic_name,
-    join_ref,
-    message_ref,
+    join_reference,
+    message_reference,
     codec.StatusError,
     reason,
   )
@@ -7095,8 +7371,8 @@ fn send_status_reply(
   state: State(model, message),
   socket_id: String,
   topic_name: String,
-  join_ref: Option(String),
-  message_ref: Option(String),
+  join_reference: Option(String),
+  message_reference: Option(String),
   status: codec.ReplyStatus,
   payload: Json,
 ) -> State(model, message) {
@@ -7105,8 +7381,8 @@ fn send_status_reply(
     Ok(socket) ->
       send_encoded_frame(state, socket, topic_name, "reply", fn() {
         codec.encode_reply(socket.codec)(
-          join_ref,
-          message_ref,
+          join_reference,
+          message_reference,
           topic_name,
           status,
           payload,
@@ -7271,54 +7547,33 @@ fn joined_topics_metadata(
 // socket applies these results before it completes the close. Thus, a client
 // that sends a message and then leaves can still receive its reply.
 
-/// Maximum time for a `join` callback before the runtime rejects the join.
-///
-/// The socket actor waits for this time for each join.
-///
-/// ponytail: This fixed value matches the Phoenix start timeout. Add it to
-/// `Config` when a deployment needs a longer timeout.
+/// Milliseconds `start_worker` waits for a topic worker's `open` callback
+/// during `factory_supervisor.start_child`.
 const worker_join_timeout_ms = 5000
 
-/// Maximum time for a worker to finish queued work and `on_terminate`.
-///
-/// After this timeout, the runtime kills the worker and completes the close
-/// without its termination actions.
-///
-/// ponytail: This fixed value matches the Phoenix
-/// `Channel.Server.close/2` default. Add it to `Config` with
-/// `worker_join_timeout_ms`.
+/// Milliseconds a socket actor waits in `WorkerWait` for a topic worker's
+/// `on_terminate` callback during normal topic close.
 const worker_terminate_timeout_ms = 5000
 
-/// Maximum time a stop-driven close waits for one worker's queued work and
-/// `on_terminate`.
-///
-/// `beryl.stop` kills socket actors that have not drained at
-/// `stop_drain_timeout_ms`, so this bound sits inside the drain: the
-/// runtime kills a worker that exceeds it and completes the close without
-/// its termination actions, instead of the drain killing the whole socket
-/// actor mid-teardown. Closes outside `beryl.stop` keep
-/// `worker_terminate_timeout_ms`.
-///
-/// ponytail: A per-worker bound. A socket whose topics have several stuck
-/// workers can still exceed the drain in aggregate; track a per-socket
-/// deadline across the teardown if that ever bites.
+/// Milliseconds a socket actor waits for a topic worker's `on_terminate`
+/// callback during router shutdown so teardown fits inside
+/// `stop_drain_timeout_ms`.
 const stop_worker_terminate_timeout_ms = 1000
 
-/// The worker contract that `beryl.worker_child_spec` hands to the runtime.
-///
-/// The socket actor calls `accepts` with the topic name before it starts a
-/// worker for a join. `Error(reason)` rejects the join with that reason and
-/// spawns no process. `open` runs in the new worker process for an accepted
-/// topic.
+/// Hooks supplied by `beryl/channel` to pre-validate topic patterns (`accepts`)
+/// and initialize per-topic worker actors (`open`) inside each socket actor.
 pub type WorkerOpener {
   WorkerOpener(
+    /// Fast pre-check run before spawning a worker to reject unknown topics.
     accepts: fn(String) -> Result(Nil, Json),
+    /// Callback run inside the new worker actor's initializer to authorize
+    /// the join and build the `Worker` callbacks.
     open: fn(WorkerContext) -> WorkerOutcome,
   )
 }
 
-/// One socket actor's topic-worker machinery: the contract's pre-check and
-/// the factory that starts one worker per accepted join.
+/// Per-socket topic worker machinery stored in `SocketActorRole.workers`,
+/// pairing `accepts` with the linked `Temporary` `factory_supervisor`.
 type TopicWorkers {
   TopicWorkers(
     accepts: fn(String) -> Result(Nil, Json),
@@ -7326,7 +7581,9 @@ type TopicWorkers {
   )
 }
 
-/// The factory supervisor's child argument: one join attempt.
+/// Initialization arguments passed to `factory_supervisor.start_child` when
+/// opening a topic worker, including `reply_reservation` on the socket queue
+/// resized to cover the returned join reply and effects.
 type WorkerSpawn {
   WorkerSpawn(
     socket_id: String,
@@ -7337,11 +7594,9 @@ type WorkerSpawn {
   )
 }
 
-/// The result that `start_child` returns after the worker runs `join`.
-///
-/// The result contains the worker subject and the join response. The response
-/// is a reply with accept-time effects, or a rejection. The callbacks and
-/// channel state stay in the worker.
+/// Tuple returned from `start_worker`: the worker's control `Subject`, its
+/// `WorkerQueue`, and either `#(join_reply, initial_effects, presence_events)`
+/// or the rejection JSON payload.
 type WorkerStarted =
   #(
     Subject(WorkerMessage),
@@ -7352,63 +7607,75 @@ type WorkerStarted =
     ),
   )
 
-/// Work cast to one topic worker.
+/// Control and work messages processed by a per-topic worker actor.
 type WorkerMessage {
+  /// Wakeup sent by the worker's `WorkerQueue` when input becomes available.
   WorkerAvailable
+  /// Periodic 100 ms recovery tick reclaiming leaked producer leases on the
+  /// worker queue.
   WorkerRecoveryTick
+  /// Socket-to-worker acknowledgment releasing `reservation` on `link.input`
+  /// after the socket actor applies a `WorkerReport`.
   WorkerReportApplied(work_queue.Reservation)
-  /// A client message for `on_message`.
+  /// Inbound client event forwarded from the socket actor to the worker.
   WorkerDeliver(
     event: String,
     payload: Dynamic,
     reference: Option(ReplyReference),
     source: Source,
   )
-  /// One sealed server-side message for `on_info`.
-  ///
-  /// The `Sender` sends it to the process for its join. After the join ends,
-  /// the VM drops mail to that stopped process.
+  /// Typed server-side `Mail` enqueued through `WorkerContext.deliver`.
   WorkerInfo(mail: Mail)
+  /// Presence snapshot or diff delivered on the worker's observation subject.
   WorkerPresence(delivery: presence.Delivery)
-  /// Run `on_terminate`, report its effects, and then stop.
-  ///
-  /// Send the report to `reply` when it is present. Otherwise, send it to the
-  /// socket actor.
+  /// Socket-to-worker command to close input, run `on_terminate(reason)`,
+  /// report `WorkerTerminated`, and stop.
   WorkerTerminate(reason: StopReason)
-  /// Stop without running any callback (a refused join has no channel).
+  /// Self-sent stop signal used when `open` rejected the join (`WorkerRefusing`).
   WorkerHalt
-  /// The socket actor indexed the join. Handle held work in order, and then
-  /// handle the mailbox.
+  /// Socket-to-worker signal sent once the topic is indexed, unholding queued
+  /// work (and attaching `subscription` when observing presence).
   WorkerGo(subscription: Option(presence.Subscription))
 }
 
+/// Lifecycle state machine of a per-topic worker actor.
+///
+/// A worker starts in `WorkerHolding` after `open` accepts the join. On
+/// `WorkerGo`, workers without presence move straight to `WorkerRunning`;
+/// workers observing presence transition through `WorkerAwaitingPresence`
+/// (initial snapshot) and `WorkerInitialized` (waiting for socket
+/// acknowledgment of the initial snapshot) before replaying `held` messages
+/// and entering `WorkerRunning`.
 type WorkerState {
-  /// The socket actor accepted but did not index the join yet.
-  ///
-  /// See `release_worker`. Hold new work in newest-first order.
+  /// Initialized and waiting for `WorkerGo` after the socket indexes the topic.
   WorkerHolding(worker: Worker, link: WorkerLink, held: List(WorkerMessage))
+  /// Waiting for the initial `presence.Snapshot` before processing `held` work.
   WorkerAwaitingPresence(
     worker: Worker,
     link: WorkerLink,
     held: List(WorkerMessage),
   )
+  /// Applied initial presence snapshot; waiting for the socket actor to finish
+  /// applying its effects before entering `WorkerRunning`.
   WorkerInitialized(worker: Worker, link: WorkerLink, held: List(WorkerMessage))
+  /// Actively serving `WorkerDeliver`, `WorkerInfo`, and `WorkerPresence`.
   WorkerRunning(worker: Worker, link: WorkerLink)
-  /// A callback requested a topic close or panicked.
-  ///
-  /// Accept only the termination request in this state. Drop messages for the
-  /// closing channel. Run `on_terminate` with the state from before the panic,
-  /// or with the state returned by the callback that requested the close.
+  /// Worker requested close, crashed, or failed admission; waiting for
+  /// `WorkerTerminate` (and draining `current` acknowledgment first).
   WorkerClosing(worker: Worker, link: WorkerLink)
+  /// Join was rejected during initialization; stops immediately on `WorkerHalt`.
   WorkerRefusing
 }
 
-/// A worker's line back to its socket actor.
+/// Backpressure and reporting link connecting a topic worker actor to its
+/// owning socket actor and `SocketQueue`.
+///
+/// `current` holds the single in-flight `ReportReservation` so a worker never
+/// runs the next queued item before the socket actor applies the previous
+/// report and replies with `WorkerReportApplied`.
 type WorkerLink {
   WorkerLink(
     topic: String,
-    /// Send one report to the owning socket actor, tagged with this
-    /// worker's pid.
     report: fn(WorkerReport, Option(ReportReservation)) -> Nil,
     input: work_queue.Queue(WorkerMessage),
     subject: Subject(WorkerMessage),
@@ -7425,12 +7692,10 @@ type WorkerLink {
   )
 }
 
-/// Start one topic worker and run `join` in the new process.
-///
-/// The supervisor child template contains `open`, the socket actor subject,
-/// and the telemetry flag. `spawn` contains data for one join. If `join`
-/// panics, the worker start returns a bounded error description. The socket
-/// actor converts that error to a rejection.
+/// Starts one per-topic worker actor, executing `open(context)` synchronously
+/// inside the OTP initializer (within `worker_join_timeout_ms`), validating
+/// initial effects and resizing `spawn.reply_reservation`, and entering
+/// `WorkerHolding` on accept or `WorkerRefusing` on reject.
 fn start_worker(
   open: fn(WorkerContext) -> WorkerOutcome,
   socket: Subject(Message(message)),
@@ -7443,10 +7708,13 @@ fn start_worker(
 ) -> actor.StartResult(WorkerStarted) {
   actor.new_with_initialiser(worker_join_timeout_ms, fn(subject) {
     let input =
-      work_queue.new(limits, overload.WorkerQueue, telemetry, fn() {
-        process.send(subject, WorkerAvailable)
-      })
-    schedule_worker_recovery(subject)
+      work_queue.new_with_recovery(
+        limits,
+        overload.WorkerQueue,
+        telemetry,
+        fn() { process.send(subject, WorkerAvailable) },
+        fn() { schedule_worker_recovery(subject) },
+      )
     let events = process.new_subject()
     let context =
       socket.WorkerContext(
@@ -7523,6 +7791,11 @@ fn start_worker(
               Some(reservation),
             ),
           )
+          |> result.map(fn(reservation) {
+            // Stopping waits do not select the inbox's ordinary socket wake.
+            process.send(socket, WorkAvailable)
+            reservation
+          })
         },
         release_output: fn(reservation) {
           work_queue.release(socket_queue, reservation)
@@ -7541,6 +7814,7 @@ fn start_worker(
       socket.WorkerAccepted(reply:, effects:, worker:) ->
         case worker.on_presence, has_presence {
           Some(_), False -> {
+            work_queue.close(input)
             process.send(subject, WorkerHalt)
             #(
               WorkerRefusing,
@@ -7575,6 +7849,9 @@ fn start_worker(
   |> actor.start
 }
 
+/// OTP message handler driving the topic worker state machine across
+/// `WorkerHolding`, presence initialization, `WorkerRunning`, `WorkerClosing`,
+/// and `WorkerRefusing`.
 fn handle_worker_msg(
   state: WorkerState,
   message: WorkerMessage,
@@ -7586,11 +7863,18 @@ fn handle_worker_msg(
         | WorkerAwaitingPresence(_, link, _)
         | WorkerInitialized(_, link, _)
         | WorkerRunning(_, link)
-        | WorkerClosing(_, link) -> schedule_worker_recovery(link.subject)
+        | WorkerClosing(_, link) -> work_queue.recover_active(link.input)
         WorkerRefusing -> Nil
       }
     }
-    _ -> Nil
+    WorkerAvailable
+    | WorkerReportApplied(_)
+    | WorkerDeliver(..)
+    | WorkerInfo(..)
+    | WorkerPresence(..)
+    | WorkerTerminate(..)
+    | WorkerHalt
+    | WorkerGo(_) -> Nil
   }
   case serve(state, message) {
     Ok(state) -> actor.continue(state)
@@ -7598,12 +7882,10 @@ fn handle_worker_msg(
   }
 }
 
-fn schedule_worker_recovery(subject: Subject(WorkerMessage)) -> Nil {
-  let _timer = process.send_after(subject, 100, WorkerRecoveryTick)
-  Nil
+fn schedule_worker_recovery(subject: Subject(WorkerMessage)) -> process.Timer {
+  process.send_after(subject, 100, WorkerRecoveryTick)
 }
 
-/// Serve one message; `Error(Nil)` once the worker has stopped.
 fn serve(
   state: WorkerState,
   message: WorkerMessage,
@@ -7669,7 +7951,7 @@ fn serve(
               work_queue.release(link.input, input)
               serve_worker_queue(worker, WorkerLink(..link, current: None))
             }
-            _ -> Ok(state)
+            Some(_) | None -> Ok(state)
           }
         WorkerDeliver(event, payload, reference, source) ->
           Ok(
@@ -7717,7 +7999,7 @@ fn serve(
               work_queue.release(link.input, input)
               finish_closing_worker(worker, WorkerLink(..link, current: None))
             }
-            _ -> Ok(state)
+            Some(_) | None -> Ok(state)
           }
         WorkerTerminate(reason) -> {
           let link = case link.current {
@@ -7770,7 +8052,7 @@ fn finish_closing_worker(
 ) -> Result(WorkerState, Nil) {
   case link.current, link.terminate {
     None, Some(reason) -> terminate_worker(worker, link, reason)
-    _, _ -> Ok(WorkerClosing(worker, link))
+    None, None | Some(_), _ -> Ok(WorkerClosing(worker, link))
   }
 }
 
@@ -7950,6 +8232,10 @@ fn presence_source(link: WorkerLink) -> Source {
   )
 }
 
+/// Closes `link.input`, runs `worker.on_terminate(reason)` inside
+/// `internal.rescue`, publishes any returned effects (or reports
+/// `TerminationCrashed` / `TerminationOutputRejected`), and signals the worker
+/// actor to stop.
 fn terminate_worker(
   worker: Worker,
   link: WorkerLink,
@@ -7995,12 +8281,9 @@ fn publish_termination_effects(
   }
 }
 
-/// Run one callback inside the crash boundary and report its result.
-///
-/// A panic keeps the state from before the callback. The socket actor closes
-/// the topic and runs `on_terminate` with that state. A `WorkerClose` result
-/// also keeps the worker alive until it receives the termination request.
-/// The worker accepts no other work while it waits.
+/// Executes one rescued worker callback turn, validates and publishes the
+/// resulting `WorkerReport` using `link.current`, and transitions to
+/// `WorkerRunning` or `WorkerClosing` on close, crash, or admission failure.
 fn worker_step(
   worker: Worker,
   link: WorkerLink,
@@ -8069,7 +8352,11 @@ fn publish_worker_report(
         WorkerRan(effects, _, _, _) ->
           validate_effects(effects, link.effect_limits)
           |> result.try(fn(_) { link.publish_output(reservation, report) })
-        _ -> link.publish_output(reservation, report)
+        WorkerPresenceReady
+        | WorkerObservationFailed(..)
+        | WorkerCrashed(..)
+        | WorkerAdmissionFailed(..)
+        | WorkerTerminated(..) -> link.publish_output(reservation, report)
       }
       case admitted {
         Ok(_) -> True
@@ -8085,14 +8372,6 @@ fn publish_worker_report(
   }
 }
 
-/// Start the worker for a join and answer the join from its outcome.
-///
-/// The contract's `accepts` runs first: a refused topic is rejected with
-/// its reason and no worker is spawned.
-///
-/// The accept-time effects are lowered behind the `AcceptJoin` in the
-/// same list, so the acknowledgment precedes the join's own pushes and
-/// the subscription exists when they are applied.
 fn execute_worker_join(
   state: State(model, message),
   socket_id: String,
@@ -8189,7 +8468,7 @@ fn execute_accepted_worker_join(
           Ok(socket.Next(socket.model, [socket.RejectJoin(reference, reason)])),
         )
         // A panicking `join` failed the start with the crash boundary's
-        // bounded description; the other failures are described here.
+        // length-limited description; the other failures are described here.
         Error(actor.InitFailed(crash)) -> #(state, Error(crash))
         Error(actor.InitTimeout) -> #(
           state,
@@ -8216,10 +8495,6 @@ fn execute_accepted_worker_join(
   }
 }
 
-/// Let a joined topic worker handle its mailbox.
-///
-/// The runtime has indexed the join. Thus, actions from the worker can reach
-/// the topic subscribers. This includes mail that `join` sent to itself.
 fn release_worker(
   state: State(model, message),
   socket_id: String,
@@ -8432,7 +8707,6 @@ fn observation_failed(
   }
 }
 
-/// Apply a worker's report if the worker still owns its topic.
 fn handle_worker_report(
   state: State(model, message),
   socket_id: String,
@@ -8444,7 +8718,11 @@ fn handle_worker_report(
   let state = case report {
     WorkerPresenceReady ->
       mark_presence_ready(state, socket_id, topic_name, pid)
-    _ -> state
+    WorkerRan(..)
+    | WorkerObservationFailed(..)
+    | WorkerCrashed(..)
+    | WorkerAdmissionFailed(..)
+    | WorkerTerminated(..) -> state
   }
   case dict.get(state.sockets, socket_id) {
     Error(Nil) -> state
@@ -8509,8 +8787,12 @@ fn execute_worker_report(
             ContinueObserverCredit(subscription, sequence, outer),
           )
         }
-        Some(#(subscription, sequence)), _ ->
-          ContinueObserverCredit(subscription, sequence, continuation)
+        Some(#(subscription, sequence)), ContinueDriving
+        | Some(#(subscription, sequence)), ContinueObserverCredit(..)
+        | Some(#(subscription, sequence)), ContinueKicks(..)
+        | Some(#(subscription, sequence)), ContinueClosingTopic(..)
+        | Some(#(subscription, sequence)), ContinueFinishingUpdate(..)
+        -> ContinueObserverCredit(subscription, sequence, continuation)
       }
       Continue(state, [
         StepEffects(
@@ -8528,7 +8810,12 @@ fn execute_worker_report(
             StepAcknowledgeWorker(worker, reservation),
             StepWorkerReport(topic_name, report, outer),
           ])
-        _ -> execute_update_crash(state, socket_id, source, continuation, crash)
+        ContinueDriving
+        | ContinueObserverCredit(..)
+        | ContinueKicks(..)
+        | ContinueClosingTopic(..)
+        | ContinueFinishingUpdate(..) ->
+          execute_update_crash(state, socket_id, source, continuation, crash)
       }
     WorkerAdmissionFailed(error, source) ->
       case continuation {
@@ -8537,7 +8824,11 @@ fn execute_worker_report(
             StepAcknowledgeWorker(worker, reservation),
             StepWorkerReport(topic_name, report, outer),
           ])
-        _ ->
+        ContinueDriving
+        | ContinueObserverCredit(..)
+        | ContinueKicks(..)
+        | ContinueClosingTopic(..)
+        | ContinueFinishingUpdate(..) ->
           execute_admission_failure(
             state,
             socket_id,
@@ -8555,11 +8846,6 @@ fn execute_worker_report(
   }
 }
 
-/// Handle a worker that stopped.
-///
-/// If an active worker stops, close its topic with an error. The runtime
-/// cannot run `on_terminate` because the worker held the channel state. The
-/// `phx_error` tells the client to rejoin.
 fn handle_worker_down(
   state: State(model, message),
   socket_id: String,
@@ -8659,12 +8945,14 @@ fn handle_source_down(
   }
 }
 
-/// Route a close to the topic's worker.
+/// Stops presence observation on `worker` and initiates graceful worker
+/// teardown for `topic_name`.
 ///
-/// Usually, the socket waits asynchronously for the worker to terminate.
-///
-/// During shutdown, the socket cannot resume another turn. It uses a bounded
-/// synchronous receive on a reply subject that the worker answers directly.
+/// If the worker already exited, drains committed reports from `state.inbox`
+/// and continues closing without waiting. During normal operation, sends
+/// `WorkerTerminate(reason)` and parks in `WorkerWait` for
+/// `worker_terminate_timeout_ms`; during shutdown, waits synchronously up to
+/// `stop_worker_terminate_timeout_ms`.
 fn close_worker_topic(
   state: State(model, message),
   socket_id: String,
@@ -8759,12 +9047,11 @@ fn close_worker_topic(
   }
 }
 
-/// Finish a topic close when `message` reports the expected worker
-/// termination. Return `None` for a different message.
-///
-/// The queue contains results that the worker reported before termination.
-/// These results can use reply refs that the close has not removed. Apply
-/// them in order, and then continue the close.
+/// Resolves a parked `WorkerWait` when `WorkerTerminated`, `WorkerDown`, or
+/// `WorkerTerminateTimedOut` arrives: extracts any in-flight `WorkerReport`
+/// messages buffered in `State.queued` or committed to `state.inbox`, folds
+/// failure reasons into the close reason, applies termination effects, and
+/// schedules `ContinueClosingTopic` followed by the rest of `suspension.stack`.
 fn resume_worker_close(
   state: State(model, message),
   socket_id: String,
@@ -8814,7 +9101,6 @@ fn resume_worker_close(
             WorkerReport(..)
             | AdmitSocket(..)
             | SocketDisconnected(..)
-            | RouteText(..)
             | RouteDecoded(..)
             | RouteDecodedBinary(..)
             | HandleBinary(..)
@@ -8830,6 +9116,8 @@ fn resume_worker_close(
             | Stop(..)
             | IndexJoin(..)
             | IndexLeave(..)
+            | SocketConnected(..)
+            | SocketTerminated(..)
             | SocketClosed(..)
             | RouterDown
             | SocketActorDown(..)
@@ -8844,6 +9132,10 @@ fn resume_worker_close(
             | WorkRecoveryTick -> #(split.0, [message, ..split.1])
           }
         })
+      let others = case state.stopping {
+        True -> list.filter(others, is_worker_report)
+        False -> others
+      }
       let state =
         State(
           ..state,
@@ -8876,8 +9168,128 @@ fn resume_worker_close(
           ),
           ..list.append(report_release_steps(message), suspension.stack)
         ])
-      drain_queue(run(state, socket_id, steps), socket_id)
+      let state = run(state, socket_id, steps)
+      case state.stopping {
+        True -> state
+        False -> drain_queue(state, socket_id)
+      }
     }
+  }
+}
+
+fn is_worker_report(message: Message(message)) -> Bool {
+  case message {
+    WorkerReport(..) -> True
+    AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> False
+  }
+}
+
+fn is_worker_report_from(message: Message(message), pid: Pid) -> Bool {
+  case message {
+    WorkerReport(worker: owner, ..) -> owner == pid
+    AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> False
+  }
+}
+
+fn is_worker_termination_report(message: Message(message)) -> Bool {
+  case message {
+    WorkerReport(report: WorkerTerminated(..), ..) -> True
+    WorkerReport(report: WorkerRan(..), ..)
+    | WorkerReport(report: WorkerPresenceReady, ..)
+    | WorkerReport(report: WorkerObservationFailed(..), ..)
+    | WorkerReport(report: WorkerCrashed(..), ..)
+    | WorkerReport(report: WorkerAdmissionFailed(..), ..)
+    | AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> False
   }
 }
 
@@ -8907,7 +9319,26 @@ fn closing_worker_report_step(
         continuation_steps(continuation, [], None),
       )
     }
-    _ -> #(reason, [step])
+    StepWorkerReport(_, WorkerRan(..), _)
+    | StepWorkerReport(_, WorkerPresenceReady, _)
+    | StepWorkerReport(_, WorkerObservationFailed(..), _)
+    | StepWorkerReport(_, WorkerTerminated(..), _)
+    | StepProtocol(..)
+    | StepEffects(..)
+    | StepInput(..)
+    | StepDeliverJoin(..)
+    | StepBinaryTopics(..)
+    | StepCloseTopic(..)
+    | StepCloseCleanup(..)
+    | StepCloseFinish(..)
+    | StepDrive(..)
+    | StepTeardown(..)
+    | StepTeardownFinish(..)
+    | StepFinishUpdate(..)
+    | StepAcknowledgeWorker(..)
+    | StepReleaseWork(..)
+    | StepRestoreWorkerWait(..)
+    | StepObserverCredit(..) -> #(reason, [step])
   }
 }
 
@@ -8916,7 +9347,38 @@ fn report_release_steps(message: Message(message)) -> List(Step(message)) {
     WorkerReport(reservation: Some(reservation), ..) -> [
       StepReleaseWork(reservation.output),
     ]
-    _ -> []
+    WorkerReport(reservation: None, ..)
+    | AdmitSocket(..)
+    | SocketDisconnected(..)
+    | RouteDecoded(..)
+    | RouteDecodedBinary(..)
+    | HandleBinary(..)
+    | AppInfo(..)
+    | Broadcast(..)
+    | SocketBroadcast(..)
+    | LocalBroadcast(..)
+    | RemoteBroadcast(..)
+    | CheckHeartbeats
+    | GetStats(..)
+    | PresenceAcknowledged(..)
+    | PresenceOperationTimedOut(..)
+    | Stop(..)
+    | IndexJoin(..)
+    | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
+    | SocketClosed(..)
+    | RouterDown
+    | SocketActorDown(..)
+    | StopSocketActor
+    | StopTimedOut
+    | FinalizeForStop
+    | StopPhaseDone(..)
+    | WorkerDown(..)
+    | WorkerTerminateTimedOut(..)
+    | BootTimedOut
+    | WorkAvailable
+    | WorkRecoveryTick -> []
   }
 }
 
@@ -8957,7 +9419,6 @@ fn worker_termination_effects(
     | WorkerTerminateTimedOut(..)
     | AdmitSocket(..)
     | SocketDisconnected(..)
-    | RouteText(..)
     | RouteDecoded(..)
     | RouteDecodedBinary(..)
     | HandleBinary(..)
@@ -8973,6 +9434,8 @@ fn worker_termination_effects(
     | Stop(..)
     | IndexJoin(..)
     | IndexLeave(..)
+    | SocketConnected(..)
+    | SocketTerminated(..)
     | SocketClosed(..)
     | RouterDown
     | SocketActorDown(..)

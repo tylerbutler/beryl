@@ -1,7 +1,7 @@
 //// Cursor-channel logic for app-side dispatch.
 ////
 //// This example deliberately uses raw dispatch. It shows
-//// `beryl.child_spec` driven by direct `socket.Input` matching, with
+//// `beryl.supervised` driven by direct `socket.Input` matching, with
 //// `beryl/topic` matching topics and the app owning its own model.
 //// Applications composing several channels should prefer `beryl/channel`
 //// (see the showcase example), which keeps each channel's state and
@@ -13,7 +13,7 @@
 ////   actual cursor logic.
 //// - A socket-wide `CursorRooms` model plus `cursor_rooms_init`/
 ////   `cursor_rooms_update` wrappers that drive the standalone cursors server
-////   through a `beryl.child_spec` runtime, reusing that per-topic surface.
+////   through a `beryl.supervised` runtime, reusing that per-topic surface.
 
 import beryl/overload
 import beryl/socket.{type Effect, type JoinReference}
@@ -26,7 +26,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/io
 import gleam/json
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{Some}
 import gleam/result
 
 /// Per-topic state for one socket in a cursor room.
@@ -140,7 +140,7 @@ pub type CursorRooms {
   )
 }
 
-/// `init` for the `beryl.child_spec` runtime.
+/// `init` for the `beryl.supervised` runtime.
 pub fn cursor_rooms_init(
   info: socket.ConnectInfo(Note),
 ) -> #(CursorRooms, List(Effect)) {
@@ -205,11 +205,11 @@ pub fn cursor_rooms_update(
                 ..state,
                 topics: dict.insert(state.topics, topic_name, model),
               ),
-              list.append(discard_reply(reference), effects),
+              list.append(socket.discard_reply(reference), effects),
             )
           }
           False, Ok(_) | False, Error(_) | True, Error(_) ->
-            socket.Next(state, discard_reply(reference))
+            socket.Next(state, socket.discard_reply(reference))
         }
 
       socket.Closed(topic_name, _reason) ->
@@ -241,13 +241,6 @@ pub fn cursor_rooms_update(
 
 fn unknown_topic() -> json.Json {
   json.object([#("reason", json.string("unknown_topic"))])
-}
-
-fn discard_reply(reply: Option(socket.ReplyReference)) -> List(Effect) {
-  case reply {
-    Some(reference) -> [socket.DiscardReply(reference)]
-    None -> []
-  }
 }
 
 fn decode_reaction(payload: Dynamic) -> Result(#(String, Float, Float), Nil) {

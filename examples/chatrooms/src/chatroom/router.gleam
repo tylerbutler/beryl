@@ -1,6 +1,7 @@
 import beryl
 import beryl/error
 import beryl/group
+import ewe.{type Body, type Connection}
 import example_helper/session_presence
 import example_helper/static
 import gleam/http/request.{type Request}
@@ -10,7 +11,6 @@ import gleam/json
 import gleam/list
 import gleam/set
 import gleam/string
-import mist.{type Connection, type ResponseData}
 
 pub type Context {
   Context(
@@ -25,7 +25,7 @@ pub type Context {
 pub fn handle_request(
   http_request: Request(Connection),
   context: Context,
-) -> Response(ResponseData) {
+) -> Response(Body) {
   use <- static.serve_static(
     http_request,
     under: context.base_path <> "/static",
@@ -34,12 +34,38 @@ pub fn handle_request(
 
   case static.match_prefix(http_request, context.base_path) {
     Ok([]) -> index_page(context)
+    Ok(["phoenix"]) if context.base_path == "" -> phoenix_tutorial_page(context)
     Ok(["api", "rooms"]) -> rooms_api(context)
     Error(_) | Ok(_) -> static.not_found()
   }
 }
 
-fn rooms_api(context: Context) -> Response(ResponseData) {
+fn phoenix_tutorial_page(context: Context) -> Response(Body) {
+  static.html_response("<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"UTF-8\">
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">
+  <title>Phoenix Channels tutorial on beryl</title>
+</head>
+<body>
+  <main>
+    <h1>Phoenix Channels tutorial on beryl</h1>
+    <p>Open this page in two tabs. Enter a message and press Enter.</p>
+    <p>The official Phoenix client talks to a beryl server.
+      <a href=\"https://phoenix.hexdocs.pm/channels.html#tying-it-all-together\">Read the original Channels tutorial</a>
+      or <a href=\"" <> context.base_path <> "/static/phoenix_tutorial.js\">view this client</a>.</p>
+    <div id=\"messages\" role=\"log\" aria-live=\"polite\"></div>
+    <label for=\"chat-input\">Message</label>
+    <input id=\"chat-input\" type=\"text\" autocomplete=\"off\">
+    <noscript>This chat needs JavaScript enabled.</noscript>
+  </main>
+  <script type=\"module\" src=\"" <> context.base_path <> "/static/phoenix_tutorial.js\"></script>
+</body>
+</html>")
+}
+
+fn rooms_api(context: Context) -> Response(Body) {
   use topics <- with_public_topics(context)
   let rooms =
     topics
@@ -61,7 +87,7 @@ fn rooms_api(context: Context) -> Response(ResponseData) {
   static.json_response(body)
 }
 
-fn index_page(context: Context) -> Response(ResponseData) {
+fn index_page(context: Context) -> Response(Body) {
   // Build room list for initial render
   use topics <- with_public_topics(context)
   let rooms =
@@ -134,8 +160,8 @@ fn index_page(context: Context) -> Response(ResponseData) {
 
 fn with_public_topics(
   context: Context,
-  render: fn(set.Set(String)) -> Response(ResponseData),
-) -> Response(ResponseData) {
+  render: fn(set.Set(String)) -> Response(Body),
+) -> Response(Body) {
   case group.topics(context.groups, "public") {
     Ok(topics) -> render(topics)
     Error(group.GroupAlreadyExists(_)) | Error(group.GroupNotFound(_)) ->

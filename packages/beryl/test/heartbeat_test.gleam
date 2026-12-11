@@ -1,7 +1,7 @@
 //// Heartbeat behavior on the app runtime: replies, staleness eviction at
 //// the server-derived check interval (`heartbeat_timeout_ms / 2`), closer
 //// invocation on eviction, `Closed(HeartbeatTimeout)` delivery, and
-//// `child_spec` config validation.
+//// `supervised` config validation.
 
 import app_test_helper
 import beryl
@@ -24,7 +24,7 @@ fn start_heartbeat_app(
   let assert Ok(channels) =
     app_test_helper.start_app(
       beryl.config(wire.phoenix_codec())
-        |> beryl.with_heartbeat(timeout_ms: timeout_ms),
+        |> beryl.with_heartbeat(timeout_milliseconds: timeout_ms),
       init: fn(_info) { #(Nil, []) },
       update: fn(model, event) {
         process.send(events, event)
@@ -265,7 +265,7 @@ pub fn eviction_cleans_topic_but_keeps_other_members_test() -> Nil {
 //
 // The server derives its check interval as `heartbeat_timeout_ms / 2`
 // (integer division), so a timeout of 1 would round the check interval down
-// to 0 and silently disable eviction. `child_spec` rejects timeouts below 2.
+// to 0 and silently disable eviction. `supervised` rejects timeouts below 2.
 
 pub fn start_app_rejects_timeout_of_one_test() -> Nil {
   start_trivial(1)
@@ -302,7 +302,7 @@ pub fn start_app_accepts_default_timeout_test() -> Nil {
 fn start_trivial(timeout_ms: Int) -> Result(beryl.Sockets, beryl.ConfigError) {
   app_test_helper.start_app(
     beryl.config(wire.phoenix_codec())
-      |> beryl.with_heartbeat(timeout_ms: timeout_ms),
+      |> beryl.with_heartbeat(timeout_milliseconds: timeout_ms),
     init: fn(_info: socket.ConnectInfo(Nil)) { #(Nil, []) },
     update: fn(model, _event) { Next(model, []) },
   )

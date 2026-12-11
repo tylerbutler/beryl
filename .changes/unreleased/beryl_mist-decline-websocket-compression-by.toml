@@ -1,3 +1,9 @@
 package = "beryl_mist"
 kind = "Security"
-body = "Decline WebSocket compression by default; require explicit opt-in to accept unbounded transport inflation."
+body = '''
+#### The Mist adapter declines WebSocket compression by default.
+
+Clients can still connect without compression. Use `server.with_compression`
+only if you accept that Mist can inflate messages without an output cap
+before beryl checks their size.
+'''

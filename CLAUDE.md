@@ -4,17 +4,19 @@
 
 Type-safe real-time channels and presence for Gleam, targeting the Erlang
 (BEAM) runtime. The repository is a [trellis](https://trellis.tylerbutler.com)-managed
-monorepo with four releasable packages:
+monorepo with three releasable packages and two bundled workspace packages:
 
 - **`packages/beryl_protocol`**: Pure channel protocol transitions for Erlang
   and JavaScript. Hosts own I/O, authorization, scheduling, and application work.
+- **`packages/beryl_heirloom`**: Typed ETS tables, heirs, and ownership transfers
+  for Erlang. No beryl dependency; bundled with beryl without a separate release.
 - **`packages/beryl`** — raw app dispatch plus `beryl/channel` (runtime,
   typed events/effects, presence, PubSub, wire protocol, abuse controls,
   transport SPI)
 - **`packages/beryl_mist`** — Mist WebSocket transport (module `beryl_mist`),
-  built on the public `beryl/transport` SPI
+  built on the public `beryl/transport` SPI and `beryl/transport/server`
 - **`packages/beryl_ewe`** — Ewe WebSocket transport (module `beryl_ewe`),
-  built on the public `beryl/transport` SPI; mirrors the `beryl_mist` API
+  built on the same public transport SPI; mirrors the `beryl_mist` API
 
 The root `gleam.toml` is workspace configuration only (`[tools.trellis]`);
 per-package manifests live in each package directory.
@@ -72,33 +74,47 @@ measurement limits.
 ```
 gleam.toml                         # Workspace config only ([tools.trellis])
 packages/
+├── beryl_heirloom/                # Typed ETS ownership (bundled with beryl)
 ├── beryl_protocol/                # Portable protocol core (Erlang and JavaScript)
 ├── beryl/                         # Core library package
 │   ├── gleam.toml
 │   ├── src/
-│   │   ├── beryl.gleam            # Main public API (config, child_spec, stop, broadcast)
-│   │   ├── beryl_ffi.erl          # Erlang FFI (timing, admission atomics, validated PubSub coercion)
+│   │   ├── beryl.gleam            # Main public API (config, supervised, stop, broadcast)
+│   │   ├── beryl_error_ffi.erl    # Erlang error descriptions
+│   │   ├── beryl_ffi.erl          # Erlang process and callback helpers
+│   │   ├── beryl_presence_read_ffi.erl  # ETS presence read model
+│   │   ├── beryl_presence_state_ffi.erl # Presence state interop
 │   │   ├── beryl_pubsub_ffi.erl   # Small PubSub startup and OTP compatibility FFI
+│   │   ├── beryl_pubsub_supervisor.erl # PubSub scope supervision
+│   │   ├── beryl_telemetry_ffi.erl # Telemetry and mailbox measurements
+│   │   ├── beryl_work_queue_ffi.erl # Work queue storage and accounting
 │   │   └── beryl/
-│   │       ├── bridge.gleam       # Forward external actor streams to typed socket Senders
+│   │       ├── app_supervisor.gleam # App supervision (internal)
+│   │       ├── atomic_token.gleam # Single-use admission tokens (internal)
+│   │       ├── channel.gleam      # Typed channel composition API
 │   │       ├── connection_limit.gleam  # Connection limit enforcement (internal)
 │   │       ├── error.gleam        # Shared error types/helpers
-│   │       ├── event.gleam        # Typed app-dispatch events, effects, refs, and senders
 │   │       ├── group.gleam        # Named channel groups
 │   │       ├── internal.gleam     # Internal helpers (internal)
 │   │       ├── log.gleam          # Logging helpers (internal)
+│   │       ├── outbound_budget.gleam # Outbound frame/byte accounting (internal)
+│   │       ├── overload.gleam     # Admission errors and queue limits
 │   │       ├── presence.gleam     # Presence tracking (CRDT-backed actor)
 │   │       ├── pubsub.gleam       # Public PubSub abstraction (pg-based)
-│   │       ├── pubsub_memberships.gleam # Typed membership and recovery actor
-│   │       ├── pubsub_native.gleam # Internal pg and raw-send wrappers
+│   │       ├── pubsub_membership.gleam # Membership and recovery actor (internal)
+│   │       ├── pubsub_native.gleam # pg and raw-send wrappers (internal)
 │   │       ├── rate_limit.gleam   # Rate limiting helpers (internal)
 │   │       ├── runtime.gleam      # App-dispatch socket/topic runtime (internal)
 │   │       ├── snapshot.gleam     # Runtime snapshot API
-│   │       ├── telemetry.gleam    # Internal telemetry schema
+│   │       ├── socket.gleam       # Typed app-dispatch events, effects, refs, and senders
+│   │       ├── telemetry.gleam    # Telemetry schema (internal)
 │   │       ├── topic.gleam        # Topic pattern matching
 │   │       ├── transport.gleam    # Public transport SPI (used by beryl_mist/beryl_ewe)
 │   │       ├── wire.gleam         # Wire protocol (JSON encode/decode)
+│   │       ├── work_queue.gleam   # Work admission and lifecycle (internal)
 │   │       ├── presence/wire.gleam    # Presence wire format helpers
+│   │       ├── transport/origin.gleam # Origin policies and checks
+│   │       ├── transport/server.gleam # Shared upgrade, connection, and frame lifecycle
 │   │       └── wire/codec.gleam   # Wire codec helpers
 │   └── test/                      # Core tests + Erlang test FFI helpers
 ├── beryl_mist/                    # Mist WebSocket transport package
@@ -121,12 +137,14 @@ website/                           # Astro/Starlight docs site (not a member)
 
 ### Core Layers
 
-1. **App Dispatch Runtime** (`beryl`, `beryl/event`, internal `beryl/runtime`)
+1. **App Dispatch Runtime** (`beryl`, `beryl/socket`, internal `beryl/runtime`)
 2. **PubSub** (`beryl/pubsub`) - pg-based process groups
 3. **Presence** - CRDT-backed actor using `lattice_presence/presence_state` (`beryl/presence`)
 4. **Groups** (`beryl/group`) - Named channel groups for broadcast
-5. **Transport SPI** (`beryl/transport`) - public contract for transports;
-   `beryl_mist` and `beryl_ewe` consume only public beryl API
+5. **Transport SPI** (`beryl/transport` and its submodules) - public contract
+   for transports; `beryl_ewe` and `beryl_mist` use `beryl/transport/server`
+   for shared upgrade, connection, and frame handling. See the Transport SPI
+   Contract in `AGENTS.md` for the lifecycle and lower-level ownership rules.
 
 ### Dependencies
 
@@ -148,7 +166,8 @@ website/                           # Astro/Starlight docs site (not a member)
 #### Development
 - `gleeunit` - Testing framework
 - git-sourced test helpers: `phoenix_channel_fixtures` (beryl),
-  `aquamarine`, `gluegun` (beryl_mist)
+  `aquamarine` (beryl_mist)
+- `gluegun` 1.x from Hex - WebSocket test client (beryl_mist)
 
 ## Testing
 
@@ -167,7 +186,7 @@ Managed via `.mise.toml`:
 
 CI matrix-tests Erlang 27 and 28.
 
-trellis (0.10.3) is pinned in `.mise.toml` for local development and
+trellis (1.8.2) is pinned in `.mise.toml` for local development and
 installed in CI via `.github/actions/mise`.
 
 ## CI/CD
@@ -177,23 +196,29 @@ installed in CI via `.github/actions/mise`.
   docs job (website reference must be up to date), examples job (Playwright)
 - **pr.yml**: PR title validation (commitlint), `trellis doctor`,
   `trellis changelog check`
-- **release.yml**: `trellis release pr` on push to main
+- **release.yml**: mode-preserving release PR preparation on push to main;
+  manual `pre` and package/version targets enter RCs or promote them
 - **publish.yml**: on release-PR merge — `trellis tag create --push
-  --github-release` (Hex.pm publishing via `trellis publish` is temporarily
-  disabled)
+  --github-release`; GitHub marks candidates as prereleases. All released
+  packages use `git_only` and cannot publish to Hex.pm
 
 ### Release Flow
 1. Push commits with conventional commit messages
-2. Add changelog fragments with `just change <package> <kind> "<body>"`.
-   Fragments apply only to what a released package ships (`src/`,
-   `gleam.toml`, `manifest.toml`). Website, `docs/`, examples, and
-   dev-tooling changes get no fragment — see the "Changelog Fragments"
-   section in `AGENTS.md` for the full rule
+2. Use the `changelog-authoring` skill whenever creating or editing required
+   changelog entries. Follow the "Changelog Fragments" policy in `AGENTS.md`;
+   documentation-only and development-only changes get no fragment
 3. `trellis release pr` maintains a release PR (branch `release/pending`)
-   with version bumps and CHANGELOGs
+   with version bumps and CHANGELOGs, preserving its release mode and targets.
+   Manual workflow inputs select a label such as `rc`, `none` (promotion), or empty (automatic).
+   Preview with `just version-plan --pre rc` or `just version-plan --pre none`.
+   Native settings resume intent, continue candidates, and skip unchanged
+   content. Commit candidate fragment archives; promotion rolls up the target
+   version's candidate changes. Trellis reads release inputs from Git history,
+   not `.changes/release.toml`.
 4. Merge the release PR → per-package tags (`beryl-v1.2.3`) and GitHub
-   releases are created (Hex.pm publishing is temporarily disabled — see
-   `.github/workflows/publish.yml`)
+   releases are created. Hex.pm publishing is disabled for candidates and
+   stable releases; do not add publication commands or Hex write credentials
+   to the release workflows. See DEV.md for candidate preparation.
 
 ## Conventions
 
@@ -206,9 +231,11 @@ installed in CI via `.github/actions/mise`.
   in headings; preserve exact code identifiers and quoted text
 - Use sentence case for website page titles, section headings, callout titles,
   and sidebar labels
-- beryl's internal modules (`connection_limit`, `internal`, `log`,
-  `rate_limit`, `runtime`, `telemetry`) must not be imported by other
-  packages; transports use the `beryl/transport` SPI
+- beryl's internal modules (`app_supervisor`, `atomic_token`,
+  `connection_limit`, `internal`, `log`, `outbound_budget`,
+  `pubsub_membership`, `pubsub_native`, `rate_limit`, `runtime`, `telemetry`,
+  `work_queue`) must not be imported by other packages; transports use only
+  `beryl/transport` and its public submodules
 
 ## Commit Messages
 

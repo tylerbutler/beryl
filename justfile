@@ -18,14 +18,14 @@ deps: deps-gleam
     pnpm -C examples install
     pnpm -C website install
 
-# Download gleam dependencies for every workspace member
+# Download Gleam dependencies for default workspace members and standalone fixtures
 deps-gleam:
     node scripts/prepare-gleam-deps.mjs
     node website/scripts/check-snippets.mjs --deps-only
 
-# Check dependency preparation and cache reuse
+# Check dependency preparation, cache reuse, artifact transfer, and docs policy
 deps-test:
-    node --test scripts/prepare-gleam-deps.test.mjs
+    node --test scripts/prepare-gleam-deps.test.mjs scripts/archive-gleam-deps.test.mjs scripts/docs-tender.test.mjs
 
 # === BUILD ===
 
@@ -45,14 +45,20 @@ test *PACKAGES:
     @packages='{{ PACKAGES }}'; case " $packages " in "  "|*" beryl "*) cd packages/beryl && gleam test -- --tag serial ;; esac
     @packages='{{ PACKAGES }}'; case " $packages " in "  "|*" beryl "*) just test-distributed ;; esac
 
-# Real-node PubSub and presence recovery, including the 60-second retirement policy
+# Presence dependency compatibility and real-node recovery, including retirement
 test-distributed:
-    cd packages/beryl && gleam build && erl +S 4:4 -noshell -pa build/dev/erlang/*/ebin -eval 'case eunit:test(beryl_presence_distributed_test, [verbose]) of ok -> halt(0); _ -> halt(1) end.'
+    cd packages/beryl && gleam build && erl +S 4:4 -noshell -pa build/dev/erlang/*/ebin -eval 'case eunit:test([beryl_presence_state_compatibility_test, beryl_presence_distributed_test], [verbose]) of ok -> halt(0); _ -> halt(1) end.'
 
 # Build and run the same portable protocol cases on both targets
 protocol-test:
     trellis run build --strict --target all beryl_protocol
     trellis run test --target all beryl_protocol
+    node --test scripts/protocol-operation-kinds.test.mjs
+
+# Exercise extracted ETS ownership alongside consumer-owned heirloom modules
+namespace-test:
+    node scripts/prepare-gleam-deps.mjs heirloom_namespace
+    cd scripts/fixtures/heirloom_namespace && gleam format --check src && gleam clean && gleam build --warnings-as-errors && gleam run
 
 # Test Phoenix framing and the Durable Object host in the Cloudflare runtime
 portable-host-test:
@@ -93,17 +99,21 @@ beam-check: dialyzer xref
 doctor:
     trellis doctor
 
-# Report locked dependency licences (defaults to the four library packages)
-audit-licences *PACKAGES="beryl_protocol beryl beryl_mist beryl_ewe":
+# Report locked dependency licences (defaults to the library packages)
+audit-licences *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
     mise exec -- trellis run audit-licences --serial {{ PACKAGES }}
 
 # Report known vulnerabilities; findings do not fail this task
-audit-vulns *PACKAGES="beryl_protocol beryl beryl_mist beryl_ewe":
+audit-vulns *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
     mise exec -- trellis run audit-vulns --serial {{ PACKAGES }}
 
 # Enforce each package's licence policy and vulnerability threshold
-audit-check *PACKAGES="beryl_protocol beryl beryl_mist beryl_ewe":
+audit-check *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
     mise exec -- trellis run audit-check --serial --keep-going {{ PACKAGES }}
+
+# Generate reproducible CycloneDX SBOMs in each package's build directory
+sbom *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
+    mise exec -- trellis run sbom --serial {{ PACKAGES }}
 
 # === DOCUMENTATION ===
 
@@ -130,8 +140,12 @@ changelog-check:
     trellis changelog check --base origin/main
 
 # Preview the next versions computed from unreleased fragments
-version-plan:
-    trellis version plan
+version-plan *ARGS:
+    trellis version plan {{ ARGS }}
+
+# Prepare a release PR from main; this pushes release/pending
+release-pr *ARGS:
+    trellis release pr {{ ARGS }} --prepare-command "just namespace-test && just site-reference"
 
 # === WEBSITE ===
 
@@ -150,8 +164,13 @@ site-reference: docs
 site-reference-test:
     pnpm -C website test:reference
 
-# Type-check every Gleam snippet in the docs against the real packages
-site-snippets: gleam-docs
+# Test snippet extraction, source-region excerpts, and strict compilation regressions
+site-snippets-test:
+    pnpm -C website test:snippets
+    pnpm -C website test:regions
+
+# Type-check documentation fragments and complete published quick starts
+site-snippets: gleam-docs site-snippets-test
     pnpm -C website check:snippets
 
 # Build website
@@ -198,20 +217,22 @@ examples-test: examples-build
     pnpm -C examples/collab_docs test
     pnpm -C examples/lustre_presence test
     pnpm -C examples/showcase test
+    cd examples/live_poll && LIVE_POLL_STEP=4 node ../node_modules/@playwright/test/cli.js test
+    cd examples/live_poll && LIVE_POLL_STEP=5 node ../node_modules/@playwright/test/cli.js test
 
 # Build the cursors example Docker image (must run from repo root for path-based beryl dep)
 examples-cursors-docker tag="beryl-cursors":
     docker build -f examples/cursors/Dockerfile -t {{ tag }} .
 
-# Run the headless benchmark target with Mist or Ewe.
-load-server-mist:
-    cd examples/load_test && gleam run -m load_test_mist
-
+# Run the headless benchmark target with Ewe or Mist.
 load-server-ewe:
-    cd examples/load_test && gleam run -m load_test_ewe
+    cd examples/load_test && gleam run -m load_test/ewe_server
 
-# Build the benchmark image from the repository root. Select SERVER=mist|ewe.
-load-server-docker server="mist" tag="beryl-load-test":
+load-server-mist:
+    cd examples/load_test && gleam run -m load_test/mist_server
+
+# Build the benchmark image from the repository root. Select SERVER=ewe|mist.
+load-server-docker server="ewe" tag="beryl-load-test":
     docker build -f examples/load_test/Dockerfile --build-arg SERVER={{ server }} -t {{ tag }} .
 
 # === MAINTENANCE ===
@@ -224,7 +245,7 @@ clean:
 # === CI ===
 
 # Run all CI checks (format, check, test, build, examples)
-ci: format-check docs site-snippets beam-check test protocol-test portable-host-test examples-test site-demos-test
+ci: deps-test audit-check namespace-test format-check docs site-snippets beam-check test protocol-test portable-host-test examples-test site-demos-test
 
 # Alias for PR checks
 alias pr := ci

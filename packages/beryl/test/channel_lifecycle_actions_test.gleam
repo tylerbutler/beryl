@@ -24,7 +24,7 @@ import gleam/string
 import gleeunit/should
 
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
-  json.object(list.map(entries, fn(entry) { #(entry.key, entry.meta) }))
+  json.object(list.map(entries, fn(entry) { #(entry.key, entry.metadata) }))
 }
 
 fn start(handlers: List(channel.Handler)) -> beryl.Sockets {

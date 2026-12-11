@@ -4,8 +4,8 @@
 
 beryl is a Gleam library for type-safe real-time channels and presence on the
 Erlang/BEAM runtime, with a portable protocol core. It's a trellis-managed monorepo
-with three releasable packages, a bundled protocol package, runnable examples,
-and an Astro/Starlight documentation website.
+with three releasable packages, bundled protocol and ETS ownership packages,
+runnable examples, and an Astro/Starlight documentation website.
 
 ## Essential Commands
 
@@ -52,6 +52,7 @@ type-check. Use `just build-strict` when Gleam warnings must fail the check.
 
 ```
 packages/
+  beryl_heirloom/  # typed ETS ownership primitives (Erlang, bundled with beryl)
   beryl_protocol/  # pure channel lifecycle core (Erlang and JavaScript)
   beryl/           # core library (app dispatch, presence, pubsub, wire, transport SPI)
   beryl_mist/      # Mist WebSocket transport (depends on beryl via path)
@@ -65,13 +66,19 @@ docs/              # ADRs, design docs, architecture deck, security docs
 ### Strict Import Boundaries
 
 **Transport packages (`beryl_mist`, `beryl_ewe`) MUST only import from the
-public `beryl/transport` SPI module.** They must never import:
+public transport SPI (`beryl/transport` and its submodules).** They must never import:
+- `beryl/app_supervisor`
+- `beryl/atomic_token`
 - `beryl/connection_limit`
 - `beryl/internal`
 - `beryl/log`
+- `beryl/outbound_budget`
+- `beryl/pubsub_membership`
+- `beryl/pubsub_native`
 - `beryl/rate_limit`
 - `beryl/runtime`
 - `beryl/telemetry`
+- `beryl/work_queue`
 
 These modules are declared as `internal_modules` in `packages/beryl/gleam.toml`
 and are hidden from the public API. Functions in `beryl/transport` that are
@@ -80,14 +87,14 @@ because they appear unused within beryl itself.
 
 **`beryl/channel` MUST stay layered on beryl's public core APIs.** Do not
 import `beryl/runtime` or the other internal modules listed above. Keep its
-private routing machinery behind the module's internal seam, and preserve the
+private routing machinery inside the module, and preserve the
 raw-dispatch/channel Phoenix parity matrix in `packages/beryl/test/`.
 
 ## Architecture (Non-Obvious)
 
 ### Typed App Dispatch
 
-`beryl.child_spec` captures the app's generic `model`, `msg`, `init`, and
+`beryl.supervised` captures the app's generic `model`, `msg`, `init`, and
 `update` types in monomorphic closures behind the opaque `Sockets` handle. The
 runtime stores each socket's typed model and delivers `Join`, `Message`,
 `Binary`, `Closed`, and typed `Info` events without socket-dispatch casts or
@@ -99,17 +106,28 @@ reference in `AcceptJoin` or `RejectJoin`.
 
 ### Transport SPI Contract
 
-A transport implementation must follow this lifecycle:
-1. **Admit**: call `transport.acquire_connection_slot` +
-   `transport.bind_connection_slot`
-2. **Own**: capture `transport.connection_owner` and monitor an `OwnerAlive` pid
-3. **Register atomically**: call `transport.admit_socket` with the captured
-   owner and closer; close on failure
-4. **Route**: decode inbound frames with `transport.active_codec`, route via
-   `transport.route_decoded` / `transport.route_binary`, shed over-rate frames
-   with `transport.new_message_limiter` / `transport.take_token`
-5. **Disconnect**: `transport.socket_disconnected` +
-   `transport.release_connection_slot`
+Use `beryl/transport/server` (imported as `server`) for the shared lifecycle:
+1. **Admit**: call `server.upgrade` for path, origin, version, client IP,
+   connection-limit, and `on_connect` checks. Pass the held connection permit
+   from its accept callback to the WebSocket connection process.
+2. **Initialize**: call `server.init_connection` in the connection process
+   with the permit, a `server.connect_seed`, and a `force_close` callback that
+   closes the underlying socket. It binds the permit, captures and monitors
+   the runtime, and registers the socket and closer against that runtime.
+   Select on the returned selector and handle its `server.SendRequest` values.
+3. **Route**: pass inbound frames to `server.handle_text_frame` /
+   `server.handle_binary_frame` for size checks, frame-rate limiting, decoding,
+   and routing. Keep the updated state on `server.Continue`; close on `server.Stop`.
+4. **Write**: send `server.SendText` / `server.SendBinary` frames and pass each
+   write result and its unchanged `bytes` charge to `server.finish_outbound_write`.
+   Handle its `Continue` / `Stop` result as above; close on `server.Close`.
+5. **Disconnect**: call `server.close_connection` from the close callback to
+   cancel outbound reservations, release the permit, and report the disconnect.
+
+For lower-level adapters, `transport.runtime_pid` returns the runtime PID to
+monitor before calling `transport.admit_socket`. Pass that exact PID as `owner`;
+refuse the connection on `Error(Nil)` and close it on the monitor's `Down`.
+Admission must not switch to a replacement runtime after a restart.
 
 ### Wire Protocol
 
@@ -125,12 +143,12 @@ default.
 
 PubSub broadcasts are sent **raw between BEAM nodes** via `pg` as the scope
 atom followed by the four `pubsub.Message(payload)` fields. This five-element
-tuple is a frozen wire contract. The scoped and previously unscoped shapes do
+tuple is a frozen wire contract. The scoped and previously unscoped formats do
 not interoperate during a rolling upgrade.
 
 ### Opaque Types with Builder Pattern
 
-Configuration types (`Config`, `LoggingConfig`, `PubSubConfig`, and presence
+Configuration types (`Config`, `LoggingConfig`, `PubsubConfig`, and presence
 `Config`) are opaque. Construct them with their factory functions and adjust
 them with `with_*` builders. Never expose or match on their internal fields.
 
@@ -140,10 +158,16 @@ them with `with_*` builders. Never expose or match on their internal fields.
 
 This is the **most critical testing gotcha**. Tests that run near PubSub,
 heartbeat, or WebSocket assertions must:
-- Select the **exact** message shape they expect
+- Select the **exact** message pattern they expect
 - Consume or drain messages they create
 - **Never** use broad "any message" selectors — a stale queued message from a
   prior test can cause nondeterministic failures
+
+Use `test_helper.with_isolated_caller` for exact caller mailbox/monitor counts
+and asynchronous fixtures that need cleanup on assertion failure. Start the
+fixture app inside that caller, stop it before returning, and consume its
+expected terminal messages. The helper kills the private caller on failure or
+timeout and terminates its linked app supervisors.
 
 ### Polling Over Sleeping
 
@@ -190,7 +214,7 @@ it.
 - **`@internal` annotation** — hides functions from public docs while keeping
   them accessible to sibling modules within the same package
 - **App dispatch changes** — follow the existing event and effect handling
-  patterns in `beryl/event` and `beryl/runtime`
+  patterns in `beryl/socket` and `beryl/runtime`
 - **glinter** is enforced with `warnings_as_errors = true`. Key rules:
   `thrown_away_error`, `discarded_result`, `unused_exports`, `deep_nesting`,
   `prefer_guard_clause`, `error_context_lost`, `unqualified_import`,
@@ -229,45 +253,33 @@ Header max 72 chars. Body max line length 100 chars.
 
 ### Changelog Fragments
 
-Create a fragment with `just change <package> <kind> "<body>"`. Kinds:
-`Initial Release` (major), `Added`/`Changed`/`Removed` (minor),
-`Fixed`/`Performance`/`Deprecated`/`Security`/`Dependencies` (patch).
+Use the `changelog-authoring` skill whenever creating or editing required
+changelog entries. Its source is
+`.apm/skills/changelog-authoring/SKILL.md`; it defines the fragment format,
+entry prose, package and kind choices, and preview commands.
 
-**A fragment applies only to what a released package ships** — its `src/`,
-`gleam.toml`, or `manifest.toml`. The fragment describes what a consumer of
-the published package receives. Write a fragment when you change a released
-package's:
-
-- public API (types, functions, labels, or signatures)
-- observable runtime behavior, or a bug in that behavior
-- dependency requirements in `gleam.toml` or `manifest.toml`
-- `///` or `////` doc comments, because these ship in the API reference
-
-**Do not write a fragment** for anything a package does not ship. The website,
-`docs/`, examples, and dev tooling reach no consumer, so a fragment for them
-bumps a version that nobody sees:
-
-- `website/` content, components, styles, or generator scripts
-- `docs/` ADRs, design notes, and decks
-- `examples/` (release-excluded workspace members)
-- `benchmarks/` (release-excluded development tools)
-- root config, `justfile`, `.github/` workflows, and audit or lint settings
-- `packages/*/test/`, internal refactors, and formatting that keep the
-  consumer-visible behavior the same
-
-`beryl`, `beryl_mist`, and `beryl_ewe` each take their own fragments.
-`beryl_protocol` ships inside beryl; write its consumer-visible changes as
-`beryl` fragments. `examples/**` and `benchmarks/**` are release-excluded.
-
-PR CI enforces fragments via `trellis changelog check`. Preview the effect of
-the current fragments with `just version-plan`.
+Add entries for user-facing code/API changes. Do not add entries for
+documentation-only changes (including `///` and `////` source comments),
+or development, test, CI, or tooling changes. In a mixed PR, exclude its
+documentation-only parts from entries. Each entry needs a sentence heading
+and one or more explanatory paragraphs; code samples are only for API changes
+when useful. The skill is the detailed source of truth for this policy.
 
 ### Release Flow
 
 1. Push commits with conventional messages + changelog fragments
 2. `trellis release pr` maintains a release PR (branch `release/pending`)
+   and preserves its mode and package targets across pushes. Manual workflow
+   inputs select a label such as `rc`, `none` (promotion), or empty (automatic). Preview with
+   `just version-plan --pre rc` or `just version-plan --pre none`.
+   Native release settings resume intent, continue candidates, and skip
+   unchanged content. Candidate fragments move into `.changes/<package>/`
+   archives for the final rollup; commit those archives. Trellis reads release
+   inputs from Git history, not `.changes/release.toml`.
 3. Merge release PR → per-package tags (`beryl-v1.2.3`) + GitHub releases
-4. Hex.pm publishing is temporarily disabled
+4. All released packages use `git_only`; Hex.pm publishing is disabled for
+   candidates and stable releases. Do not add publication commands or Hex
+   write credentials to release workflows. See DEV.md for candidate preparation.
 
 ### Staging Discipline
 
@@ -299,10 +311,10 @@ CI additionally matrix-tests Erlang **27 and 28** (see `.github/workflows/ci.yml
 
 `examples/**` and `benchmarks/**` are excluded from release (`@release` key
 in the root `gleam.toml`). Examples are built and tested, but they get no
-changelog, version, tag, or fragment. `beryl_protocol` uses the `workspace`
-lifecycle and ships inside beryl through `publish.bundle`, without separate
-releases. `beryl` uses the `hex` lifecycle; `beryl_mist` and `beryl_ewe` use
-`git_only`. CI creates tags and GitHub releases but keeps Hex.pm uploads disabled.
+changelog, version, tag, or fragment. `beryl_protocol` and `beryl_heirloom` use
+the `workspace` lifecycle and ship inside beryl through `publish.bundle`,
+without separate releases. `beryl`, `beryl_mist`, and `beryl_ewe` use `git_only`. CI creates
+tags and GitHub releases; candidates do not update moving series tags.
 
 Benchmarks are workspace members with opt-in dependencies and execution.
 Default build, check, test, lint, docs, and deps tasks exclude them, while
@@ -310,6 +322,14 @@ format and clean include them. `scripts/prepare-gleam-deps.mjs` also omits
 them unless selected by package name. Use `just bench-codec-deps`,
 `just bench-codec-check`, and `just bench-codec`; see
 `benchmarks/codec/README.md` for scope and measurement limits.
+
+`just deps-gleam` also prepares standalone consumers under `scripts/fixtures/`,
+including `heirloom_namespace`, outside the Trellis workspace/release graph.
+Register standalone consumers in `scripts/prepare-gleam-deps.mjs`, including
+their transitive local dependencies in the preparation pass budget. Keep their
+locks and fingerprints in the dependency artifact. `just namespace-test`
+refreshes its fixture lock with Gleam before building; release validation runs
+it after version bumps and commits that lock with the generated reference docs.
 
 ## Examples
 

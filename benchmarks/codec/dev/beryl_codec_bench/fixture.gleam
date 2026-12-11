@@ -70,8 +70,8 @@ pub fn text() -> Result(List(TextFixture), Failure) {
         <> int.to_string(string_bytes(frame)),
       payload: payload,
       inbound: codec.inbound(
-        join_ref: Some("j1"),
-        ref: Some("r1"),
+        join_reference: Some("j1"),
+        reference: Some("r1"),
         topic: "bench:codec",
         kind: codec.Event("echo"),
         payload: dynamic_payload,
@@ -216,8 +216,8 @@ fn check_binary(input: BinaryFixture) -> Result(Nil, Failure) {
   )
   use _ <- result.try(expect(
     input.label,
-    codec.inbound_join_ref(inbound) == Some("j1")
-      && codec.inbound_ref(inbound) == Some("r1")
+    codec.inbound_join_reference(inbound) == Some("j1")
+      && codec.inbound_reference(inbound) == Some("r1")
       && codec.inbound_topic(inbound) == "bench:codec"
       && codec.inbound_kind(inbound) == codec.Event("echo")
       && decode.run(codec.inbound_payload(inbound), decode.bit_array)

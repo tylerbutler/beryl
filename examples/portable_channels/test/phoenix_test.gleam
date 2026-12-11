@@ -13,7 +13,7 @@ pub fn client_fixtures_decode_through_the_host_adapter_test() -> Nil {
   phoenix_channel_fixtures.client_outbound()
   |> list.each(fn(example) {
     let assert Ok(decoded) = phoenix.decode(frame.TextData(example.encoded))
-    decoded.join_ref |> should.equal(example.join_ref)
+    decoded.join_reference |> should.equal(example.join_ref)
     decoded.ref |> should.equal(example.ref)
     decoded.topic |> should.equal(example.topic)
     decoded.event |> should.equal(example.event)
@@ -73,7 +73,7 @@ pub fn binary_client_push_uses_phoenix_v2_headers_test() -> Nil {
     255,
   >>
   let assert Ok(decoded) = phoenix.decode(frame.BinaryData(bytes))
-  decoded.join_ref |> should.equal(Some("j"))
+  decoded.join_reference |> should.equal(Some("j"))
   decoded.ref |> should.equal(Some("r"))
   decoded.topic |> should.equal("room:a")
   decoded.event |> should.equal("upload")
@@ -118,9 +118,9 @@ pub fn binary_server_reply_keeps_its_direction_specific_header_test() -> Nil {
     2,
     255,
   >>)
-  let assert Ok(frame.Reply(join_ref, ref, topic, status, response)) =
+  let assert Ok(frame.Reply(join_reference, ref, topic, status, response)) =
     roost.decode(frame.BinaryData(bytes), frame.ServerToClient)
-  #(join_ref, ref, topic, status)
+  #(join_reference, ref, topic, status)
   |> should.equal(#(Some("j"), "r", "room:a", frame.StatusOk))
   response |> should.equal(frame.BinaryPayload(<<1, 2, 255>>))
 }

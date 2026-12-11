@@ -12,6 +12,7 @@ import gleam/dynamic
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
+import gleam/list
 import gleam/option
 import gleam/otp/actor
 import gleam/string
@@ -49,7 +50,7 @@ pub fn main() -> Nil {
       )
       |> unitest.run
     }
-    _ -> unitest.main()
+    Ok(_) | Error(Nil) -> unitest.main()
   }
 }
 
@@ -103,6 +104,66 @@ pub fn single_trailing_wildcard_keeps_prefix_pattern_test() -> Nil {
   |> should.equal(topic.Wildcard("document:tenant-a:"))
 }
 
+pub fn topic_unsupported_wildcards_parse_as_exact_test() -> Nil {
+  [
+    "room:*:sub*",
+    "room:*:*:sub*",
+    "room:sub*:*",
+    "room:sub*:ops",
+    "room:sub**",
+    "room:**:ops",
+  ]
+  |> list.each(fn(pattern) {
+    topic.parse_pattern(pattern) |> should.equal(topic.Exact(pattern))
+  })
+}
+
+pub fn topic_unsupported_wildcards_match_only_the_literal_test() -> Nil {
+  let pattern = topic.parse_pattern("room:*:sub*")
+  topic.matches(pattern, "room:*:sub*") |> should.be_true
+  topic.matches(pattern, "room:*:subscription") |> should.be_false
+  topic.matches(pattern, "room:lobby:subscription") |> should.be_false
+  topic.extract_id(pattern, "room:*:sub*")
+  |> should.equal(Error(topic.NoWildcard))
+}
+
+pub fn topic_zero_wildcard_extract_id_returns_no_wildcard_test() -> Nil {
+  [topic.SegmentWildcard(["room", "lobby"]), topic.SegmentWildcard([])]
+  |> list.each(fn(pattern) {
+    ["room:lobby", "room:other", ""]
+    |> list.each(fn(name) {
+      topic.extract_id(pattern, name) |> should.equal(Error(topic.NoWildcard))
+    })
+  })
+}
+
+pub fn topic_supported_wildcards_keep_their_captures_test() -> Nil {
+  [
+    #("*", "room:lobby", ["room:lobby"]),
+    #("room:sub*", "room:subscription:ops", ["scription:ops"]),
+    #("room:*:ops", "room:lobby:ops", ["lobby"]),
+    #("room:*:*", "room:lobby:ops", ["lobby", "ops"]),
+    #("room:*:*:ops", "room:lobby:sub:ops", ["lobby", "sub"]),
+    #("room:*:ops", "room::ops", [""]),
+    #("room:*", "room:", [""]),
+  ]
+  |> list.each(fn(entry) {
+    let #(pattern, name, captures) = entry
+    let parsed = topic.parse_pattern(pattern)
+    topic.matches(parsed, name) |> should.be_true
+    topic.extract_wildcards(parsed, name) |> should.equal(Ok(captures))
+  })
+
+  topic.extract_wildcards(topic.Exact("room:lobby"), "room:lobby")
+  |> should.equal(Ok([]))
+  topic.extract_wildcards(topic.Exact("room:lobby"), "room:other")
+  |> should.equal(Error(topic.TopicMismatch))
+  topic.extract_id(topic.parse_pattern("room:*:ops"), "room:lobby:view")
+  |> should.equal(Error(topic.TopicMismatch))
+  topic.extract_id(topic.parse_pattern("room:*:*"), "room:lobby:ops")
+  |> should.equal(Error(topic.ExpectedOneWildcard(2)))
+}
+
 pub fn validate_pattern_rejects_empty_test() -> Nil {
   topic.validate_pattern("")
   |> should.equal(Error(topic.EmptyTopic))
@@ -154,6 +215,25 @@ pub fn segment_wildcard_matches_same_shape_topics_test() -> Nil {
 
   topic.matches(pattern, "document:tenant-a:doc-1:ops")
   |> should.be_false
+}
+
+pub fn segment_wildcard_preserves_utf_and_empty_segment_matching_test() -> Nil {
+  let pattern = topic.SegmentWildcard(["\u{623f}", "*", "ops"])
+  [
+    #("\u{623f}:\u{1f600}:ops", True),
+    #("\u{623f}::ops", True),
+    #("\u{623f}:ops", False),
+    #("\u{623f}:a:ops:extra", False),
+    #("other:a:ops", False),
+    #("\u{623f}:a:view", False),
+  ]
+  |> list.each(fn(input) {
+    topic.matches(pattern, input.0) |> should.equal(input.1)
+  })
+  topic.matches(topic.SegmentWildcard([]), "") |> should.be_false()
+  topic.matches(topic.SegmentWildcard(["*"]), "") |> should.be_true()
+  topic.extract_wildcards(pattern, "\u{623f}:\u{1f600}:ops")
+  |> should.equal(Ok(["\u{1f600}"]))
 }
 
 pub fn tenant_trailing_wildcard_matches_documents_test() -> Nil {
@@ -287,6 +367,9 @@ pub fn sanitize_for_log_test() -> Nil {
   topic.sanitize_for_log("room:\u{007F}lobby")
   |> should.equal("room:?lobby")
 
+  topic.sanitize_for_log("\u{007e}\u{0080}\u{009f}\u{00a0}")
+  |> should.equal("\u{007e}??\u{00a0}")
+
   topic.sanitize_for_log("")
   |> should.equal("")
 }
@@ -297,8 +380,8 @@ pub fn decode_valid_message_test() -> Nil {
   let assert Ok(message) =
     wire.decode_message("[\"j1\",\"r1\",\"room:lobby\",\"phx_join\",{}]")
 
-  codec.inbound_join_ref(message) |> should.equal(option.Some("j1"))
-  codec.inbound_ref(message) |> should.equal(option.Some("r1"))
+  codec.inbound_join_reference(message) |> should.equal(option.Some("j1"))
+  codec.inbound_reference(message) |> should.equal(option.Some("r1"))
   codec.inbound_topic(message) |> should.equal("room:lobby")
   codec.inbound_kind(message) |> should.equal(codec.Join)
 }
@@ -307,8 +390,8 @@ pub fn decode_message_with_null_refs_test() -> Nil {
   let assert Ok(message) =
     wire.decode_message("[null,\"ref\",\"topic\",\"event\",{}]")
 
-  codec.inbound_join_ref(message) |> should.equal(option.None)
-  codec.inbound_ref(message) |> should.equal(option.Some("ref"))
+  codec.inbound_join_reference(message) |> should.equal(option.None)
+  codec.inbound_reference(message) |> should.equal(option.Some("ref"))
   codec.inbound_topic(message) |> should.equal("topic")
   codec.inbound_kind(message) |> should.equal(codec.Event("event"))
 }
@@ -319,8 +402,8 @@ pub fn decode_message_both_refs_null_test() -> Nil {
       "[null,null,\"room:lobby\",\"new_msg\",{\"text\":\"hi\"}]",
     )
 
-  codec.inbound_join_ref(message) |> should.equal(option.None)
-  codec.inbound_ref(message) |> should.equal(option.None)
+  codec.inbound_join_reference(message) |> should.equal(option.None)
+  codec.inbound_reference(message) |> should.equal(option.None)
   codec.inbound_topic(message) |> should.equal("room:lobby")
   codec.inbound_kind(message) |> should.equal(codec.Event("new_msg"))
 }
@@ -370,8 +453,8 @@ pub fn encode_with_object_payload_roundtrip_test() -> Nil {
 pub fn encode_rejects_unsupported_dynamic_payload_test() -> Nil {
   let message =
     codec.inbound(
-      join_ref: option.None,
-      ref: option.None,
+      join_reference: option.None,
+      reference: option.None,
       topic: "room:lobby",
       kind: codec.Event("unsupported"),
       payload: dynamic.bit_array(<<1:size(1)>>),
@@ -387,8 +470,8 @@ pub fn encode_rejects_excessively_nested_payload_test() -> Nil {
     json.parse(from: nested_payload, using: decode.dynamic)
   let message =
     codec.inbound(
-      join_ref: option.None,
-      ref: option.None,
+      join_reference: option.None,
+      reference: option.None,
       topic: "room:lobby",
       kind: codec.Event("nested"),
       payload: payload,
@@ -478,7 +561,7 @@ pub fn start_failure_description_is_public_test() -> Nil {
 
 pub fn start_failure_description_retains_abnormal_exit_reason_test() -> Nil {
   actor.InitExited(process.Abnormal(dynamic.string("worker exploded")))
-  |> beryl_error.from_actor_start_error
+  |> beryl_error.actor_start_error_to_start_failure
   |> beryl_error.describe_start_failure
   |> string.contains("worker exploded")
   |> should.be_true
@@ -487,7 +570,7 @@ pub fn start_failure_description_retains_abnormal_exit_reason_test() -> Nil {
 pub fn start_failure_description_bounds_large_exit_reasons_test() -> Nil {
   let description =
     actor.InitExited(process.Abnormal(dynamic.string(string.repeat("x", 4096))))
-    |> beryl_error.from_actor_start_error
+    |> beryl_error.actor_start_error_to_start_failure
     |> beryl_error.describe_start_failure
   let prefix = "actor init exited: abnormal: "
 

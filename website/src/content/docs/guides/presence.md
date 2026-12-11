@@ -1,363 +1,74 @@
 ---
-title: Presence
+title: Track presence
 description: Track connected users, publish Phoenix-compatible updates, and replicate presence across nodes.
 ---
 
-beryl can track connected users and their metadata. It uses a
-`lattice_presence` conflict-free replicated data type (CRDT), which merges
-concurrent changes from Erlang nodes without a central coordinator.
+Presence tracks who is connected to each topic along with per-connection
+metadata. beryl stores this state in an add-wins, observed-remove CRDT from
+`lattice_presence`, letting connected nodes merge concurrent changes without a
+leader or consensus.
 
-## How beryl tracks presence
+Most applications track presence from channel handlers or raw dispatch so the
+runtime manages tracking, emits `presence_diff` events, and cleans up entries
+automatically when a topic closes or a socket disconnects. Code outside the
+socket runtime uses the public `beryl/presence` API directly.
 
-Presence uses an **add-wins observed-remove set** (AWORSet) with causal context.
-When a user joins or leaves, nodes merge their state without coordination. The
-system does not need a leader or consensus.
+## Start the presence actor
 
-The presence API has two main parts:
-
-1. **`beryl/presence`**: an OTP actor that manages the CRDT and PubSub replication
-2. **`beryl/presence.Diff`**: a change value for `on_diff`, with functions that read changed topics, joins, and leaves
-
-## Starting presence
-
-```gleam
-import beryl/presence
-import beryl/pubsub
-import gleam/otp/static_supervisor
-
-// Without PubSub (single-node only)
-let #(presence_handle, presence_specification) =
-  presence.child_spec(presence.default_config("node1"))
-
-// With PubSub for cross-node replication
-let assert Ok(pubsub_handle) = pubsub.start(pubsub.default_config())
-let config =
-  presence.default_config("node1")
-  |> presence.with_pubsub(pubsub_handle)
-  |> presence.with_broadcast_interval(1500)
-let #(presence_handle, presence_specification) = presence.child_spec(config)
-
-let assert Ok(_root) =
-  static_supervisor.new(static_supervisor.OneForOne)
-  |> static_supervisor.add(presence_specification)
-  |> static_supervisor.start()
-```
-
-Presence mutations wait up to 5 seconds for the actor by default. Use
-`with_call_timeout` to configure their timeout:
-
-```gleam
-let config =
-  presence.default_config("node1")
-  |> presence.with_call_timeout(10_000)
-let #(presence_handle, presence_specification) = presence.child_spec(config)
-let assert Ok(_root) =
-  static_supervisor.new(static_supervisor.OneForOne)
-  |> static_supervisor.add(presence_specification)
-  |> static_supervisor.start()
-```
-
-Mutations return typed admission, owner-exit, or timeout errors. `track`
-wraps call failures in `TrackRequestFailed`; `update` wraps them in
-`RequestFailed` and also reports `UnknownRef`. A failed CRDT clock lookup returns
-`TrackInvalidCrdtState` or `UpdateInvalidCrdtState` without changing entries.
-A timeout cancels pending work, but a running mutation may still complete.
-Reads bypass the mutation queue. See [overload handling](/guides/overload/).
-
-## Track connected users
-
-Track a user's presence when they join a channel:
-
-```gleam
-import gleam/json
-
-// Track a user in a topic
-let assert Ok(ref) = presence.track(
-  presence_handle,
-  "room:lobby",   // topic
-  "user:alice",    // key (groups multiple connections)
-  socket_id,       // session ID (unique per connection)
-  json.object([    // metadata
-    #("status", json.string("online")),
-    #("joined_at", json.int(1234567890)),
-  ]),
-)
-```
-
-The **key** groups connections from one user. The **session ID** identifies one
-connection and is usually the socket ID.
-
-## Updating metadata
-
-Replace one presence entry's metadata without removing its key from the roster:
-
-```gleam
-let assert Ok(new_ref) =
-  presence.update(
-    presence_handle,
-    ref,
-    json.object([#("status", json.string("away"))]),
-  )
-```
-
-`update` emits the old ref's leave and the new ref's join in one diff, while
-leaving other refs for the same key unchanged. Keep the returned ref for the
-next `update` or `untrack`; the previous ref becomes stale. An unknown, removed,
-or non-public ref returns `Error(presence.UnknownRef(ref))`.
-
-## Remove presence entries
-
-```gleam
-// Remove a specific presence, using the ref returned by `track`
-let assert Ok(Nil) = presence.untrack(presence_handle, new_ref)
-
-// Remove all presences for a session ID / socket (e.g., on disconnect)
-let assert Ok(Nil) = presence.untrack_all(presence_handle, socket_id)
-```
-
-`track` returns a ref for the new presence entry. Keep the ref if you must
-remove that entry with `untrack`. To clear all entries for a disconnected
-socket, call `untrack_all` with the session ID. The `session_id` string
-identifies the logical session, not a BEAM process.
-
-## Read presence
-
-```gleam
-// Get all presences in a topic
-let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
-// Returns: [PresenceEntry(session_id: "socket_1", key: "user:alice", meta: ...)]
-
-// Get presences for a specific key
-let assert Ok(alice_sessions) =
-  presence.get_by_key(presence_handle, "room:lobby", "user:alice")
-// Returns: [#("socket_1", meta), #("socket_2", meta)]
-
-// Count without materializing the entry list
-let assert Ok(online_count) = presence.count(presence_handle, "room:lobby")
-```
-
-`list`, `get_by_key`, and `count` read a snapshot from an ETS table owned by the
-actor. They do not wait in the actor mailbox. Synchronous changes update the
-snapshot before replying, so the next read sees the change. `count` reads a
-stored count in O(1).
-
-The table lifetime follows the actor. Before startup, after the actor stops, or
-during the brief window before a supervisor starts its replacement,
-`list`, `get_by_key`, and `count` return `Error(Nil)` rather than a misleading
-empty result. Other presence actors own independent tables and remain
-unaffected.
-
-Both the stable actor name and the read model's ETS table are node-local, so a
-`Presence` handle must stay on the node where its child specification runs.
-From another BEAM node, `track`/`update`/`untrack`/`untrack_all` cannot reach
-the owning actor and return a call error, while `list`/`get_by_key`/`count`
-return `Error(Nil)`. Use PubSub replication (`with_pubsub`) to share presence
-state across nodes instead of moving the handle itself.
-
-The handle is backed by stable process and ETS names, so it reaches the
-replacement actor and read model after a supervised restart. Presence entries
-and tracking refs are in-memory state and reset on restart; connected clients
-must re-track their presence.
-
-## Use presence for online state, not ownership
-
-Presence tracks who is online now. It does not lock anything. Do not use it as
-an authorization source, a durable membership record, or an atomic capacity
-limiter. A `count` read followed by `track` can race with another join.
-
-If you need a hard room limit or another shared invariant, serialize that
-decision in application-owned state. The
-[`session_presence.track_if_below`](https://github.com/tylerbutler/beryl/blob/main/examples/example_helpers/src/example_helper/session_presence.gleam)
-helper checks the count and inserts the session in one tracker call. The
-showcase test
-[`a_full_room_rejects_the_next_join_test`](https://github.com/tylerbutler/beryl/blob/main/examples/showcase/test/channels_test.gleam#L438-L465)
-starts 21 concurrent joins and admits exactly 20.
-
-Use the tracker, or another domain owner, only for invariants that must be
-shared. Keep per-join data in channel state.
-
-## Handle presence changes
-
-Use `on_diff` to receive presence changes.
-
-The presence actor calls the callback for local changes and remote merges. It
-calls the function before it publishes new read-model snapshots and before it
-replies to the source call. If the callback calls `list`, `get_by_key`, or
-`count` for an affected topic, it reads the previous snapshot. Read the change
-from the `Diff` argument with `diff_joins` and `diff_leaves`.
-
-Keep the callback bounded and non-blocking. Enqueue a small message to a
-bounded application-owned worker and return. Do not make network calls or
-synchronously mutate the same presence actor. A slow callback delays snapshot
-publication, the source call reply or runtime mutation acknowledgement, and
-all later actor messages, including mutations for unrelated topics.
-
-beryl catches and logs callback exceptions, exits, and throws. The callback is
-a notification, not a veto: an otherwise successful local mutation or remote
-merge still publishes its snapshot and replies or acknowledges. beryl does not
-retry the callback and cannot roll back effects that completed before it
-failed. Treat delivery as a notification, not exactly-once application
-processing.
-
-Presence queue snapshots and `[beryl, queue, occupancy]` telemetry show an
-admitted local mutation while its callback runs. These controls do not set a
-callback deadline, apply to remote sync, or bound an application worker's
-mailbox. See [Handle overload](/guides/overload/#observe-capacity) and the
-[queue contract in #397](https://github.com/tylerbutler/beryl/issues/397).
-For the exact `on_diff` latency and failure contract, track
-[#398](https://github.com/tylerbutler/beryl/issues/398).
-
-```gleam
-let config =
-  presence.default_config("node1")
-  |> presence.with_pubsub(pubsub_handle)
-  |> presence.with_broadcast_interval(1500)
-  |> presence.with_on_diff(fn(diff) {
-    diff
-    |> presence.diff_topics
-    |> list.each(fn(topic) {
-      io.println("Topic changed: " <> topic)
-      io.println("Joins: " <> string.inspect(presence.diff_joins(diff, topic)))
-      io.println("Leaves: " <> string.inspect(presence.diff_leaves(diff, topic)))
-    })
-  })
-```
-
-The actor calls `on_diff` after a local change or a remote merge produces a
-non-empty diff. It calls the function for each change, so rapid changes do not
-lose diffs.
-
-## Send Phoenix-compatible `presence_diff` events
-
-Use `beryl.broadcast_presence_diff` to send a `presence_diff` event to sockets
-on the changed topic:
+Start `presence.supervised` under your application supervisor and attach the
+returned handle to your `beryl.Config`. For a single node, pass
+`presence.default_config` directly:
 
 ```gleam
 import beryl
-import beryl/overload
-import gleam/io
+import beryl/presence
+import beryl/wire
+import gleam/otp/static_supervisor
 
-let config =
-  presence.default_config("node1")
-  |> presence.with_pubsub(pubsub_handle)
-  |> presence.with_broadcast_interval(1500)
-  |> presence.with_on_diff(fn(diff) {
-    // Keep the original diff so the helper can apply its delivery scope.
-    case beryl.broadcast_presence_diff(channels, "room:lobby", diff) {
-      Ok(Nil) -> Nil
-      Error(reason) -> io.println(overload.describe(reason))
-    }
-  })
+let #(presence_handle, presence_specification) =
+  presence.supervised(presence.default_config("node1"))
+
+let beryl_config =
+  beryl.config(wire.phoenix_codec())
+  |> beryl.with_presence_handle(presence_handle)
+
+let assert Ok(_root) =
+  static_supervisor.new(static_supervisor.OneForOne)
+  |> static_supervisor.add(presence_specification)
+  |> static_supervisor.start()
 ```
 
-`broadcast_presence_diff` broadcasts to a single topic. The `diff` passed to `on_diff` may span multiple topics; if you track presence across several topics, iterate over the affected topics:
+For multi-node replication, attach a dedicated PubSub scope and a sync
+interval:
 
 ```gleam
-|> presence.with_on_diff(fn(diff) {
-  diff
-  |> presence.diff_topics
-  |> list.each(fn(topic) {
-    case beryl.broadcast_presence_diff(channels, topic, diff) {
-      Ok(Nil) -> Nil
-      Error(reason) -> io.println(overload.describe(reason))
-    }
-  })
-})
+import beryl/pubsub
+
+let replication = pubsub.config_with_scope("my_app_presence")
+let clustered_config =
+  presence.default_config("node1")
+  |> presence.with_pubsub(replication)
+  |> presence.with_broadcast_interval(1500)
+let #(_clustered_handle, _clustered_specification) =
+  presence.supervised(clustered_config)
 ```
 
-Passing the full diff on each iteration is safe: `broadcast_presence_diff` encodes only the named topic's entries from the diff, so unrelated topics are never included in a broadcast.
+Pass `presence.with_pubsub` a `pubsub.PubsubConfig` rather than a running
+PubSub handle so presence can rejoin its own scope after a restart. Reserve a
+dedicated fixed scope for presence instead of sharing the JSON broadcast scope
+passed to `beryl.with_pubsub`.
 
-The payload matches Phoenix Presence's shape, with joins and leaves grouped by presence key:
-
-```json
-{
-  "joins": { "user:alice": { "metas": [{ "status": "online" }] } },
-  "leaves": { "user:bob": { "metas": [{ "status": "offline" }] } }
-}
-```
-
-For direct integrations, `beryl/presence/wire.encode_diff(diff, topic)`
-returns the encoded JSON payload without broadcasting it. The JSON contains
-no delivery-scope metadata. `beryl.broadcast_presence_diff` reads
-`presence.diff_scope(diff)` before encoding:
-
-| Diff source | Scope | Socket delivery |
-|---|---|---|
-| Application mutations or `presence.diff(...)` | `Cluster` | Normal local and cross-node PubSub delivery |
-| Remote snapshots, replica failure, and recovery | `LocalNode` | Local socket subscribers, including other local runtimes in the same PubSub scope |
-
-A node's failure detector reports its own view, not a cluster-wide leave.
-For example, B can hide A during a presence-scope outage while A still has
-live sessions. The local diff must not remove those sessions from A's clients.
-Normal application track/untrack diffs still cross the application PubSub
-scope even while presence replication is unavailable.
-
-:::caution[Preserve the diff's scope]
-Use the callback above on each presence node. Do not replace the helper with
-`encode_diff` followed by an unconditional `beryl.broadcast`, or rebuild a
-received diff through `presence.diff(...)`: both discard its local scope.
-Custom publishers must inspect `diff_scope` and publish `LocalNode` diffs
-only on the observing node. A local worker may handle the callback; do not
-forward a local-view diff to another node for publication.
-:::
-
-Application mutations publish cluster-wide at their source. Replication
-callbacks repair each receiver's local clients; they are not cluster-wide
-relays. Publish application changes at their source. Do not use one receiver's
-callback as the sole global publisher.
-
-## Replicate presence across nodes
-
-When you configure PubSub, the presence actor:
-
-1. Requests full owner snapshots from the current `pg` members at startup and
-   every configured interval (1500 ms by default).
-2. Replies to peer requests even when local state has not changed.
-3. Merges remote state with the AWORSet merge algorithm.
-4. Calls `on_diff` for changes from the merge.
-
-Requests exclude the actor itself and carry a unique reply ref. Periodic
-requests repair missed delivery and late joins without a new `track`. The
-interval is a repair cadence, not a maximum convergence time; membership and
-delivery must recover, and actors must finish processing their work.
-
-During local PubSub scope recovery, presence hides remote replicas and retains
-their causal history under the normal retention policy. It retries membership
-checks on scheduled repair and retirement ticks. Local entries remain available.
-
-A non-positive interval disables periodic requests, not the initial exchange
-or replies. Keep a positive interval for quiet recovery. Presence sync
-version 2 does not interoperate with version 1; upgrade all replicas in one
-presence scope together. The outer PubSub wire format has not changed.
-
-Remote entries disappear, with leave diffs, when beryl detects their actor
-exit, node disconnection, or loss of sync-group membership. This also applies
-to temporary partitions: your local sessions remain available, but peers can
-show them as offline. beryl retains their causal history for 60 seconds.
-A fresh snapshot after reconnect restores the source actor's current entries,
-without first exposing obsolete retained entries. See
-[replica availability](/architecture/presence/#replica-availability).
-
-Use one live actor per replica base. beryl orders receiver-issued requests to
-reject delayed old-incarnation replies, and accepts only the answering
-owner's entries and clocks. A confirmed replacement retires its predecessor.
-After the retention window, beryl invalidates outstanding requests before
-compacting unavailable history; a returning actor must provide a new full
-snapshot. See [safe retirement](/architecture/presence/#incarnation-freshness-and-retirement)
-for the conditions and bounds. Remote visibility requires a direct node
-connection, not a snapshot relayed by another peer.
-
-The underlying CRDT state is intentionally internal. Applications should use PubSub replication rather than constructing or merging raw presence state values.
+Synchronous presence mutations time out after 5 seconds by default; change the
+limit with `presence.with_call_timeout`. See
+[Track presence from other processes](#track-presence-from-other-processes)
+below and [Presence calls and timeouts](/guides/overload/#presence-calls-and-timeouts)
+for mutation error handling.
 
 ## Add presence to a channel
 
-`channel.with_presence` is a shorthand for the existing track and snapshot
-actions. It saves you from choosing the Phoenix event name and encoder for
-each channel. It does not add a new presence lifecycle or component system.
-
-Start and supervise a presence actor as shown above, then attach its handle to
-the channel system's config with `beryl.with_presence_handle`. Use
-`channel.with_presence` on an accepted join:
+Attach `channel.with_presence` to an accepted join to track the connection and
+push a Phoenix-compatible `presence_state` snapshot immediately after the join
+acknowledgment:
 
 ```gleam
 import beryl/channel
@@ -368,63 +79,47 @@ pub fn room() -> channel.Handler {
     channel.accept(Nil)
     |> channel.with_presence(
       key: context.socket_id,
-      meta: json.object([#("status", json.string("online"))]),
+      metadata: json.object([#("status", json.string("online"))]),
     )
   })
 }
 ```
 
-The builder tracks this connection on the joined topic, then sends it a
-Phoenix-compatible `presence_state` snapshot. Use an authenticated user ID as
-the key to group that user's connections under one roster entry. Each
-connection has its own metadata and tracking ref.
-
-### Equivalent actions
-
-`channel.with_presence(key: key, meta: meta)` adds exactly these actions:
+Use an authenticated user ID as `key` when you want multiple browser tabs from
+the same user grouped under one roster entry; each connection still keeps its
+own metadata and tracking reference. `channel.with_presence` is shorthand for
+adding `channel.presence_track(key, metadata)` followed by
+`channel.push_presence("presence_state", presence_wire.encode_state)`, so use
+the explicit actions whenever you want a custom snapshot event name or encoder:
 
 ```gleam
 import beryl/presence/wire as presence_wire
 
 channel.accept(state)
 |> channel.with_actions([
-  channel.presence_track(key, meta),
+  channel.presence_track(key, metadata),
   channel.push_presence("presence_state", presence_wire.encode_state),
 ])
 ```
 
-Both forms use the same tracking, diff delivery, and automatic cleanup.
-Existing channels that assemble these actions do not need to change. Keep
-the explicit actions when you need a custom snapshot event name or encoder.
-
-### Lifecycle and updates
-
-The runtime sends the join acknowledgment first. Tracking emits a
-`presence_diff`, which can arrive before the snapshot; Phoenix Presence
-clients buffer these diffs until `presence_state`. The runtime removes this
-connection's tracked entries when the topic closes or the socket disconnects.
-No `on_terminate` callback is needed for presence cleanup.
-
-To change metadata, return `channel.presence_track(key, new_meta)` from a
-callback with the same key. To stop tracking while the channel stays joined,
-return `channel.presence_untrack(key)`. State changes alone do not update
-presence. Add `channel.on_presence` to react to changes on the server.
-
-`with_presence` appends to existing join actions and leaves rejected joins
-unchanged. It requires the same presence handle as other presence actions;
-without one, the runtime logs warnings and skips tracking and the snapshot.
-It does not reserve capacity: a presence count followed by a track is not an
-atomic room-limit check.
+To update metadata while joined, return `channel.presence_track(key, new_meta)`
+for the same key; to stop tracking while remaining joined, return
+`channel.presence_untrack(key)`. When you pass a JSON object as metadata, beryl
+injects a unique `"phx_ref"` string field automatically so Phoenix clients can
+match individual leaves and updates, and it rejects object metadata nested
+deeper than 64 containers. When the topic closes or the socket disconnects, the
+runtime removes all tracked entries for that join automatically without needing
+an `on_terminate` callback.
 
 ## React to presence changes in a channel
 
-`channel.on_presence` gives a channel its topic's initial roster, then sends
-joins, leaves, and metadata changes to the same callback. It runs in the
-channel worker with the channel's private state, not in the shared presence
-actor.
+`channel.on_presence` delivers the topic's initial `presence.Snapshot` followed
+by topic-scoped `presence.Changed(joins, leaves)` updates inside the channel
+worker, where the callback can update private state and return normal channel
+actions. Every list holds `presence.PresenceEntry(session_id:, key:, metadata:)`
+records:
 
 ```gleam
-import beryl/presence
 import gleam/list
 
 pub fn observed_room() -> channel.Handler {
@@ -444,75 +139,43 @@ pub fn observed_room() -> channel.Handler {
 }
 ```
 
-This example counts connections, not distinct users. It observes without
-tracking itself. Add `with_presence` to track the connection as well; either
-builder order works. Neither builder creates an extra process.
+Observation works with or without `with_presence` (in either builder order) and
+adds no extra process. Keep these practical rules in mind when maintaining a
+roster in `on_presence`:
 
-### Snapshot and change ordering
+- **Apply `leaves` before `joins`**, because a metadata update arrives as one
+  `Changed` event containing the old entry in `leaves` and the replacement in
+  `joins`.
+- **Expect either arrival order for your own join:** when you combine
+  `with_presence` and `on_presence`, this connection's initial track may appear
+  inside `Snapshot` or arrive in a following `Changed` event depending on actor
+  scheduling, so key your local state by `session_id` rather than assuming one
+  order.
+- **Avoid update loops:** calling `presence_track` unconditionally inside
+  `on_presence` triggers another change event, so update metadata only when it
+  genuinely changes.
+- **Expect topic close on observer errors:** `on_presence` rejects the join if
+  no presence handle is configured, and closes only that topic with `phx_error`
+  if the presence actor restarts, the callback panics, or the observer's
+  pending queue overflows. Rejoining fetches a fresh snapshot.
 
-The actor registers the subscription and captures its snapshot in one turn.
-The callback receives one `Snapshot`, even when the topic is empty, followed
-by non-empty `Changed` events. Changes cannot fall between registration and
-the snapshot. Ordinary message and info callbacks wait until the initial
-callback's effects finish. The join reply and existing join actions keep
-their wire order.
-
-Events contain only this topic's entries, including changes from this
-connection. When combined with `with_presence`, the connection's initial
-track can be in the snapshot or a later change, depending on actor ordering.
-It is not counted twice.
-
-A metadata update is one change with the old entry in `leaves` and the new
-entry in `joins`. Apply leaves before joins when maintaining a roster. A user
-key can have several sessions, and each session retains its own metadata.
-
-The stream includes standalone presence mutations and committed remote
-merges. It reflects the local replica, not a globally consistent cluster
-roster or every intermediate mutation on a remote node. Separate calls to
-`presence.list` can see a newer state than the current callback event.
-
-:::caution[Avoid update loops]
-A callback that returns `presence_track` can trigger another presence
-callback. Change metadata only when needed; do not write it unconditionally
-in response to every presence event.
-:::
-
-### Failure and cleanup
-
-`on_presence` requires a configured presence handle. Without one, the join is
-rejected. A source exit, subscription timeout, callback panic, or full pending
-queue closes only the affected topic with `phx_error`. Rejoin to obtain a
-fresh snapshot. A stable handle does not reconnect an existing observer to a
-replacement presence actor.
-
-The runtime allows one outstanding callback event and up to 64 pending change
-batches per observer. It returns credit after the callback's effects finish,
-including asynchronous presence effects. It does not silently drop changes
-when the queue fills. This limit bounds batches, not bytes: applications must
-still limit large rosters and metadata values.
-
-Subscription startup has a five-second timeout. This is not a callback
-execution timeout. Callback failures use the existing topic termination path.
-
-The runtime removes subscriptions on topic close and monitors workers to
-clean up after abrupt exits. Events from an old join cannot reach a later
-join. No `on_terminate` cleanup is needed for the subscription.
-
-This API does not replace `presence.with_on_diff`. That callback still runs
-in the presence actor before read-model publication; `channel.on_presence`
-receives committed changes asynchronously in each observing worker.
+Unlike `presence.with_on_diff`, which runs inside the shared presence actor,
+`on_presence` runs asynchronously in each observing topic worker after read
+models are published. See
+[Channel observers](/architecture/presence/#channel-observers) for snapshot
+capture, queue credits, and backpressure mechanics.
 
 ## Use presence from raw dispatch
 
-Start and supervise the standalone presence actor, then attach its handle with
-`beryl.with_presence_handle`. In `update`, use presence effects rather than
-calling the synchronous public mutation functions:
+In raw dispatch, attach the handle with `beryl.with_presence_handle` and return
+presence effects from `update` instead of calling synchronous presence
+functions:
 
 ```gleam
 socket.Join(topic, _payload, reference) ->
   socket.Next(model, [
     socket.AcceptJoin(reference, option.None),
-    socket.PresenceTrack(topic, model.user_id, meta),
+    socket.PresenceTrack(topic, model.user_id, metadata),
     socket.BroadcastPresence(topic, "presence_list", encode_presence),
   ])
 
@@ -520,35 +183,272 @@ socket.Message(topic, "offline", _payload, reference) ->
   socket.Next(model, [
     socket.PresenceUntrack(topic, model.user_id),
     socket.BroadcastPresence(topic, "presence_list", encode_presence),
-    ..case reference {
-      option.Some(reference) -> [socket.DiscardReply(reference)]
-      option.None -> []
-    }
+    ..socket.discard_reply(reference)
   ])
 ```
 
-The runtime sends each mutation asynchronously and suspends only that socket
-until presence acknowledges that the CRDT and ETS read model are current. The
-rest of the effect list then resumes in order, so the snapshot above sees the
-track or untrack it follows. Other sockets, broadcasts, heartbeats, and
-shutdown handling continue while one socket waits.
+The runtime applies each mutation asynchronously while pausing only that socket
+until the update finishes, so snapshot effects placed later in the same list
+always observe the preceding track or untrack. Repeating `PresenceTrack` for
+the same topic and key atomically replaces metadata, and closing the topic
+removes all runtime-owned references for that join.
 
-With `beryl/channel`, use the corresponding
-`channel.presence_track`, `presence_untrack`, `push_presence`, and
-`broadcast_presence` actions. They convert to the same effects, preserve the
-same order, and wait for asynchronous presence changes.
+## Track presence from other processes
 
-The runtime owns refs created by `PresenceTrack` and automatically removes any
-remaining refs when the topic closes. Public synchronous `presence.track`
-calls remain available to application actors and code outside the socket runtime;
-their refs are independently addressable and are not part of runtime cleanup.
-Repeating `PresenceTrack` for the same topic and key replaces the runtime-owned
-metadata atomically. Code outside the socket runtime should use
-`presence.update` with the
-ref returned by `presence.track`.
+Application actors and background workers outside the socket runtime call the
+public `beryl/presence` API directly. Never call these synchronous mutation
+functions from `init`, `update`, or a channel callback. Entries created through
+the public API are not runtime-owned, so you must untrack them yourself and
+forward their diffs via [`with_on_diff`](#send-presence_diff-events).
+
+### Track, update, and remove entries
+
+```gleam
+import gleam/json
+
+// Track a connection (key groups connections for one user; session_id is unique)
+let assert Ok(reference) = presence.track(
+  presence_handle,
+  "room:lobby",
+  "user:alice",
+  socket_id,
+  json.object([
+    #("status", json.string("online")),
+    #("joined_at", json.int(1234567890)),
+  ]),
+)
+
+// Replace metadata without removing the key from the roster
+let assert Ok(new_reference) =
+  presence.update(
+    presence_handle,
+    reference,
+    json.object([#("status", json.string("away"))]),
+  )
+
+// Remove one tracked reference (store the replacement ref returned by `update`)
+let assert Ok(Nil) = presence.untrack(presence_handle, new_reference)
+
+// Remove every local entry for a logical session ID, including runtime-owned ones
+let assert Ok(Nil) = presence.untrack_all(presence_handle, socket_id)
+```
+
+`presence.update` emits the old reference's leave and the new reference's join
+in a single diff and returns a replacement reference. `presence.untrack`
+removes only public references and returns `Ok(Nil)` without modifying
+runtime-owned entries.
+
+Handle validation and call failures on `presence.track` (`PresenceTrackError`)
+and `presence.update` (`PresenceUpdateError`):
+
+- `TrackInvalidMetadata` / `UpdateInvalidMetadata`: metadata is invalid JSON or
+  an object field exceeds 64 nested containers. Nothing changes and an existing
+  reference stays valid.
+- `TrackInvalidCrdtState` / `UpdateInvalidCrdtState`: the internal CRDT clock
+  could not be read after joining. Nothing changes.
+- `UnknownReference(reference)` (`update` only): the reference was already
+  removed, is unknown, or belongs to the socket runtime rather than the public
+  API.
+- `TrackRequestFailed(overload.CallError)` / `RequestFailed(overload.CallError)`:
+  the presence actor was unavailable, rejected queue admission, timed out, or
+  received an invalid timeout. See
+  [Presence calls and timeouts](/guides/overload/#presence-calls-and-timeouts).
+
+### Read presence
+
+`presence.list` returns `List(presence.PresenceEntry)`, where each record has
+`session_id: String`, `key: String`, and `metadata: json.Json` (including the
+injected `"phx_ref"` string on JSON object metadata):
+
+```gleam
+// All entries in a topic
+let assert Ok(entries) = presence.list(presence_handle, "room:lobby")
+let _roster =
+  list.map(entries, fn(entry) {
+    let presence.PresenceEntry(session_id:, key:, metadata:) = entry
+    #(key, session_id, metadata)
+  })
+
+// All #(session_id, metadata) pairs for one key
+let assert Ok(alice_sessions) =
+  presence.get_by_key(presence_handle, "room:lobby", "user:alice")
+
+// O(1) entry count without building the list
+let assert Ok(online_count) = presence.count(presence_handle, "room:lobby")
+```
+
+Reads query the actor's ETS read model directly without waiting in its mailbox
+and return `Error(Nil)` before the actor starts or while supervision restarts
+it. Synchronous mutations update the read model before returning, so an
+immediate read sees the change.
+
+## Use presence for online state, not ownership
+
+Presence answers who is online right now, not who owns a lock or a seat. Never
+use presence as an authorization source, a durable membership record, or an
+atomic room-capacity check, because a `count` followed by a `track` races with
+concurrent joins.
+
+When you need a strict capacity limit or another shared invariant, serialize it
+in an application-owned actor. For example,
+[`session_presence.track_if_below`](https://github.com/tylerbutler/beryl/blob/main/examples/example_helpers/src/example_helper/session_presence.gleam)
+checks the count and inserts the session in one call, keeping the showcase test
+[`a_full_room_rejects_the_next_join_test`](https://github.com/tylerbutler/beryl/blob/main/examples/showcase/test/channels_test.gleam#L438-L465)
+at exactly 20 admitted joins under 21 concurrent requests.
+
+## Send `presence_diff` events
+
+How you configure `presence.with_on_diff` depends on whether presence entries
+come from runtime actions (`channel.with_presence`, `channel.presence_track`,
+`socket.PresenceTrack`) or from the public `presence.track` API:
+
+- **Single node, runtime tracking only:** you do not need `with_on_diff`. The
+  runtime already broadcasts a `presence_diff` frame for every runtime track,
+  update, untrack, and close cleanup.
+- **Multiple nodes, runtime tracking only:** configure `with_on_diff`, but
+  forward **only `presence.LocalNode` diffs**. Runtime actions already
+  broadcast local tracks and untracks across PubSub, while the presence actor
+  also passes those mutations to `on_diff` with `Cluster` scope. Forwarding
+  `Cluster` diffs would broadcast every runtime track and untrack twice, while
+  forwarding `LocalNode` diffs delivers remote node disconnects, partitions,
+  and snapshot merges to local clients.
+- **Public `presence.track` / `update` / `untrack` API (single or multi-node):**
+  the runtime does not broadcast diffs for public-API mutations, so forward
+  every diff to `beryl.broadcast_presence_diff`. Avoid mixing runtime tracking
+  and public `presence.track` on the same unconditional `on_diff` broadcaster,
+  because `Diff` does not distinguish runtime-originated `Cluster` diffs from
+  public-API `Cluster` diffs.
+
+Because `on_diff` runs inside the shared presence actor, keep it short and
+non-blocking: send the `Diff` to a separate publisher actor rather than calling
+`presence.list` or doing I/O in the callback. Using a publisher actor also
+breaks the startup cycle between `presence.supervised` (which needs the
+`on_diff` callback first) and `channel.supervised` / `beryl.supervised` (which
+needs `presence_handle` before returning `sockets`). See
+[Presence architecture](/architecture/presence/#on_diff-publication-order-and-isolation)
+for snapshot publication ordering and callback error isolation.
+
+### Wire a non-blocking `presence_diff` publisher
+
+Start a small publisher actor first, pass its subject to `presence.with_on_diff`,
+and bind `sockets` once `channel.supervised` or `beryl.supervised` returns it.
+Pass the original `Diff` to `beryl.broadcast_presence_diff` so the helper
+encodes each topic in Phoenix Presence format and applies its delivery scope:
+
+```gleam
+import beryl/overload
+import gleam/erlang/process
+import gleam/io
+import gleam/option
+import gleam/otp/actor
+
+type DiffPublisherMsg {
+  BindSockets(beryl.Sockets)
+  PublishDiff(presence.Diff)
+}
+
+fn start_diff_publisher(
+  forward_cluster_diffs: Bool,
+) -> Result(actor.Started(process.Subject(DiffPublisherMsg)), actor.StartError) {
+  actor.new(option.None)
+  |> actor.on_message(fn(maybe_sockets, msg) {
+    case msg {
+      BindSockets(sockets) -> actor.continue(option.Some(sockets))
+      PublishDiff(diff) -> {
+        let should_publish = case presence.diff_scope(diff) {
+          presence.LocalNode -> True
+          presence.Cluster -> forward_cluster_diffs
+        }
+        case maybe_sockets, should_publish {
+          option.Some(sockets), True ->
+            diff
+            |> presence.diff_topics
+            |> list.each(fn(topic) {
+              // Pass the original diff so the helper keeps its delivery scope.
+              case beryl.broadcast_presence_diff(sockets, topic, diff) {
+                Ok(Nil) -> Nil
+                Error(reason) -> io.println(overload.describe(reason))
+              }
+            })
+          _, _ -> Nil
+        }
+        actor.continue(maybe_sockets)
+      }
+    }
+  })
+  |> actor.start
+}
+
+// 1. Start the publisher first. Pass `False` when using runtime presence
+//    tracking (`channel.with_presence` / `PresenceTrack`) so `Cluster` diffs
+//    are not broadcast twice; pass `True` when tracking via `presence.track`.
+let assert Ok(publisher) = start_diff_publisher(False)
+
+// 2. Wire `with_on_diff` to send asynchronously, then create presence.
+let synced_presence_config =
+  presence.default_config("node1")
+  |> presence.with_pubsub(replication)
+  |> presence.with_on_diff(fn(diff) {
+    process.send(publisher.data, PublishDiff(diff))
+  })
+let #(synced_presence, _synced_spec) =
+  presence.supervised(synced_presence_config)
+
+// 3. Build beryl with `synced_presence`, then bind the returned `sockets`.
+let assert Ok(#(sockets, _beryl_spec)) =
+  channel.supervised(
+    beryl.config(wire.phoenix_codec())
+      |> beryl.with_presence_handle(synced_presence),
+    handlers: [room()],
+  )
+process.send(publisher.data, BindSockets(sockets))
+```
+
+`beryl.broadcast_presence_diff` inspects `presence.diff_scope(diff)` so each
+node's local failure detector cannot broadcast false leaves to healthy peers:
+
+| Diff source | Scope | Socket delivery |
+|---|---|---|
+| Application mutations or `presence.diff(...)` | `Cluster` | Local and cross-node PubSub delivery |
+| Remote snapshots, replica failure, and recovery | `LocalNode` | Local socket subscribers only (including sibling local runtimes in the same PubSub scope) |
+
+:::caution[Preserve the diff's scope]
+Do not encode a received diff manually with `beryl/presence/wire.encode_diff`
+and `beryl.broadcast`, or rebuild it with `presence.diff(...)`, because both
+discard its `LocalNode` scope. Custom publishers must inspect `diff_scope` and
+keep `LocalNode` diffs on the observing node.
+:::
+
+## Replicate presence across nodes
+
+With `presence.with_pubsub` configured, each node exchanges full snapshots with
+its peers at startup and on every broadcast interval (1500 ms by default, or
+disabled with a non-positive interval while keeping startup and peer-reply
+exchanges). Give each node a unique replica name and run one live presence
+actor per replica name.
+
+When a remote actor exits, a node disconnects, or a partition breaks direct
+sync-group membership, beryl hides the unreachable replica's entries and emits
+local leave diffs while keeping local sessions available; a fresh snapshot
+after reconnect restores current entries. See
+[Sync between nodes](/architecture/presence/#sync-between-nodes) for snapshot
+ordering, retention windows, and incarnation retirement.
+
+## Restarts and node limits
+
+The `Presence` handle uses stable process and ETS names, so it keeps working on
+the same node after a supervised restart, though in-memory entries and tracking
+references reset and connected clients must track again. If the underlying
+PubSub membership registry is replaced, supervision restarts presence with a
+fresh subscription.
+
+Keep each `Presence` handle on the node where its child specification runs:
+calls from another BEAM node fail with a call error and reads return
+`Error(Nil)`. Share presence across nodes through PubSub replication rather
+than sending handles between nodes.
 
 ## Next steps
 
-- [PubSub guide](/guides/pubsub/): configure PubSub for cross-node presence replication
-- [Client compatibility](/reference/#client-compatibility): clients that handle `presence_diff` events
-- [Troubleshooting](/troubleshooting/#presence-is-stale-or-incorrect): diagnose stale entries, missing diffs, and cross-node synchronization failures
+- [PubSub guide](/guides/pubsub/): configure PubSub scopes for multi-node presence replication
+- [Presence architecture](/architecture/presence/): CRDT sync, observer backpressure, and incarnation retirement
+- [Troubleshooting](/troubleshooting/#presence-is-stale-or-incorrect): diagnose stale rosters and missing cross-node diffs

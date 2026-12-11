@@ -39,7 +39,9 @@ channel.push("increment", { command_id: crypto.randomUUID() });
 ```
 
 Put credentials in the join payload. The worker permits only Phoenix's `vsn`
-query parameter. This example's token represents the fixed principal `demo`;
+query parameter. A missing version or a value starting with `2.` is accepted;
+other versions return 403 before a Durable Object session is created.
+This example's token represents the fixed principal `demo`;
 a production host must validate a user credential and derive its principal
 from that credential.
 
@@ -55,6 +57,11 @@ It accounts for elapsed time before processing new commands. It requires a
 rejoin for unrecoverable application work and a reconnect for invalid
 attachments or backward clock data. Each rejoin validates the credential and
 returns a fresh authoritative snapshot.
+
+Malformed frames are dropped without closing a healthy session. Fatal protocol
+errors or attachment-write failures remove and close only the affected session,
+without requiring a final checkpoint. Other sockets keep their membership and
+can continue to send commands.
 
 The object uses one alarm for the earliest connection deadline. Heartbeats
 refresh that connection's deadline; application messages do not. Channel
@@ -81,12 +88,16 @@ just portable-host-test
 The pure suite runs on Erlang and JavaScript. The host suite uses Cloudflare's
 local runtime, actual hibernatable WebSockets, and the official Phoenix
 client. It forces Durable Object eviction to test restoration, lost work,
-heartbeats, and command retries. Shared Phoenix fixtures check Roost framing.
+heartbeats, and command retries. It also checks version rejection before
+upgrade and the exact leave-reply and terminal references. Shared Phoenix
+fixtures check Roost framing.
+Host regressions cover malformed frames, backward-clock heartbeats, and failed
+attachment writes without interrupting unrelated sockets.
 No test needs a Cloudflare account.
 
 ## Subdirectories and boundaries
 
-- [Protocol bridge](./src/README.md): bounded Gleam transitions, host actions,
+- [Protocol bridge](./src/README.md): Gleam protocol transitions, host actions,
   JSON FFI, and the Roost framing adapter.
 
 ## Interface

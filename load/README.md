@@ -92,6 +92,48 @@ erl -noshell -pa build/dev/erlang/*/ebin \
   > ../../load/results/admission-bounds.json
 ```
 
+### Router socket-cleanup fixture
+
+The core fixture isolates router cleanup from network and socket-actor work.
+It holds four departing sockets at two memberships each, then varies unrelated
+actors and unrelated topics separately through 0, 100, and 1000. Each
+configuration has one warm-up and five fresh-app repeats. It covers normal
+disconnect, actor kill, admission-owner exit, and telemetry-enabled actor kill.
+
+From the repository root:
+
+```sh
+cd packages/beryl
+BERYL_CLEANUP_GLEAM_VERSION="$(gleam --version)" \
+BERYL_CLEANUP_HARDWARE="CPU model, RAM bytes, OS notes" \
+ERL_FLAGS='+S 4:4' gleam run -m runtime_cleanup_workload
+```
+
+Replace the hardware note with the target's actual configuration. The command
+prints one JSON line with `fixture` set to `router_cleanup_reductions_v1`;
+application logs can surround that line. Retain the JSON and the tested source
+revision when comparing implementations.
+
+Each sample counts router reductions between acknowledged OTP suspensions.
+The final suspension follows terminal removal, not just deletion of the queue
+target. Setup, global stats reads, healthy-peer checks, and shutdown are outside
+the interval. Queue wake/recovery turns and OTP suspension work are included.
+Every sample also checks exact topic/socket counts, healthy delivery, closer
+notifications, and monitor cleanup.
+
+The preselected growth bound is: the largest-population median must not exceed
+twice the zero-population median plus 2000 reductions, for each axis/mode.
+The command prints raw samples, medians, ranges, spread, and nearest-rank p95
+and p99 before failing if a bound is exceeded. With five repeats, p95 and p99
+are both the maximum; they are not statistical tail guarantees. This fixture
+makes no elapsed-time, throughput, or connection-capacity claim.
+
+[`results/runtime-cleanup.json`](./results/runtime-cleanup.json) records the
+same fixture on starting main `bd786f5f` and the indexed implementation. It
+includes source hashes, raw samples, and the unchanged growth checks. The
+baseline exceeds seven of eight bounds; the indexed implementation passes all
+eight. This is local reduction evidence, not a general performance envelope.
+
 ### k6 setup
 
 Install Erlang 27+, Gleam 1.16+, `rebar3`, `just`, `trellis`, `pnpm`,
@@ -101,16 +143,16 @@ Node.js 22, and Docker. Then, from the repository root:
 just deps
 just load-check
 
-# Terminal 1: choose one
-just load-server-mist
+# Terminal 1
 just load-server-ewe
 
 # Terminal 2
-just load-run protocol-smoke ws://127.0.0.1:8000/socket mist
+just load-run protocol-smoke ws://127.0.0.1:8000/socket ewe
 ```
 
-The servers default to `127.0.0.1:8000`, with WebSockets at `/socket` and JSON
-at `/health` and `/stats`. For `mixed-ws-http`, also set
+To compare Mist, use `just load-server-mist` and pass `mist` instead of `ewe`
+to `just load-run`. The servers default to `127.0.0.1:8000`, with WebSockets
+at `/socket` and JSON at `/health` and `/stats`. For `mixed-ws-http`, also set
 `HTTP_TARGET_URL=http://127.0.0.1:8000/health`. `just load-check [profile]`
 runs Node syntax and helper/profile/lifecycle checks, then uses the pinned
 `grafana/k6:2.1.0` image to inspect the selected profile without contacting a
@@ -231,8 +273,8 @@ and `guardrail:forbidden` rejects joins.
 ## Metrics
 
 Every custom metric carries client tags including `transport`; scenario
-clients also add `scenario_operation`. Error and presence metrics add bounded
-operation-specific tags.
+clients also add `scenario_operation`. Error and presence metrics add
+low-cardinality operation-specific tags.
 
 | Type | Metrics |
 |---|---|
@@ -277,13 +319,13 @@ distribute VUs round-robin:
 
 ```sh
 GIT_SHA="$(git rev-parse HEAD)" \
-RUNTIME="OTP 28; Gleam 1.16.0" \
+RUNTIME="OTP 28; Gleam 1.19.2" \
 HARDWARE="8 vCPU, 16 GiB, Linux kernel x.y" \
 SOURCE_IP="198.51.100.10" \
 CLUSTER="2 nodes, round-robin load balancer" \
-TARGET_LABEL="staging-a" RUN_ID="mist-001" \
+TARGET_LABEL="staging-a" RUN_ID="ewe-001" \
 just load-run push-round-trip \
-  wss://node-a.example/socket,wss://node-b.example/socket mist
+  wss://node-a.example/socket,wss://node-b.example/socket ewe
 ```
 
 For multiple generators, use disjoint k6 execution segments. Every host must
@@ -293,14 +335,14 @@ use the same sequence, profile, target list, and effective settings:
 # Generator 0
 EXECUTION_SEGMENT="0:1/2" EXECUTION_SEGMENT_SEQUENCE="0,1/2,1" \
 LOAD_GENERATOR="load-a" LOAD_GENERATOR_INDEX=0 LOAD_GENERATOR_COUNT=2 \
-SOURCE_IP="198.51.100.10" RUN_ID="mist-002" \
-just load-run idle-connections wss://target.example/socket mist
+SOURCE_IP="198.51.100.10" RUN_ID="ewe-002" \
+just load-run idle-connections wss://target.example/socket ewe
 
 # Generator 1
 EXECUTION_SEGMENT="1/2:1" EXECUTION_SEGMENT_SEQUENCE="0,1/2,1" \
 LOAD_GENERATOR="load-b" LOAD_GENERATOR_INDEX=1 LOAD_GENERATOR_COUNT=2 \
-SOURCE_IP="198.51.100.11" RUN_ID="mist-002" \
-just load-run idle-connections wss://target.example/socket mist
+SOURCE_IP="198.51.100.11" RUN_ID="ewe-002" \
+just load-run idle-connections wss://target.example/socket ewe
 ```
 
 `EXECUTION_SEGMENT` partitions work. `LOAD_GENERATOR_INDEX` only namespaces

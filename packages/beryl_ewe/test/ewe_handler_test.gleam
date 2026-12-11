@@ -9,6 +9,7 @@ import app_test_helper
 import beryl
 import beryl/snapshot
 import beryl/socket
+import beryl/transport
 import beryl/transport/server
 import beryl/wire
 import beryl/wire/codec
@@ -114,6 +115,45 @@ fn suspend_server_peer(client: WebsocketClient) -> Result(process.Pid, Nil)
 
 @external(erlang, "beryl_ewe_transport_test_ffi", "outbound_queue_usage")
 fn outbound_queue_usage(pid: process.Pid) -> #(Int, Int)
+
+// Typed Ewe/Glisten/alpacki APIs cover configuration and all wire exchanges.
+// Only Ewe's opaque callback metadata and BEAM stack/monitor introspection
+// need test FFI; gleam_erlang does not expose those process_info fields.
+@external(erlang, "beryl_ewe_transport_test_ffi", "with_http2_fixture")
+fn with_http2_fixture(action: fn() -> Nil) -> Nil
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "observe_http2_worker")
+fn observe_http2_worker(
+  response: response.Response(ewe.Body),
+  observer: process.Pid,
+  path: String,
+) -> response.Response(ewe.Body)
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "observe_http2_worker_before_init")
+fn observe_http2_worker_before_init(
+  response: response.Response(ewe.Body),
+  observer: process.Pid,
+  path: String,
+  before_init: fn() -> Nil,
+) -> response.Response(ewe.Body)
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "with_runtime_unavailable")
+fn with_runtime_unavailable(runtime: process.Pid, action: fn() -> a) -> a
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "receive_http2_worker")
+fn receive_http2_worker(path: String) -> Result(process.Pid, Nil)
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "http2_writer_waiting")
+fn http2_writer_waiting(worker: process.Pid, binary: Bool) -> Bool
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "lifecycle_watcher")
+fn lifecycle_watcher(
+  runtime: process.Pid,
+  owner: process.Pid,
+) -> Result(process.Pid, Nil)
+
+@external(erlang, "beryl_ewe_transport_test_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int
 
 // Runtime log capture distinguishes edge shedding from runtime shedding.
 type CapturedLog {
@@ -308,11 +348,11 @@ pub fn handler_routes_websocket_upgrade_to_upgrade_test() -> Nil {
   stop_supervisor(server_pid)
 }
 
-pub fn handler_http2_connect_same_origin_nondefault_port_test() -> Nil {
+pub fn handler_http2_connect_same_authority_nondefault_port_test() -> Nil {
   check_http2_connect("127.0.0.1", "127.0.0.1", 0, "/socket", "200")
 }
 
-pub fn handler_http2_connect_same_origin_ipv6_authority_test() -> Nil {
+pub fn handler_http2_connect_same_authority_ipv6_authority_test() -> Nil {
   // Authority parsing is independent of the TCP peer: no IPv6 listener needed.
   check_http2_connect("[::1]", "[::1]", 0, "/socket", "200")
 }
@@ -389,6 +429,25 @@ fn http2_connect(
   )
   // RFC 8441: do not send extended CONNECT until the server advertises it.
   use _ <- result.try(http2_wait(client, 4, 16))
+  let block = http2_connect_headers(authority, origin, path)
+  use _ <- result.try(http2_send(client, http2_frame(1, 4, 1, block)))
+  use block <- result.try(http2_wait(client, 1, 16))
+  use #(status, _) <- result.try(http2_status(block, alpacki.new_dynamic(4096)))
+  case status {
+    "200" -> {
+      use _ <- result.try(http2_send_heartbeat(client, 1))
+      use reply <- result.try(http2_heartbeat_reply(client, <<>>, 16))
+      Ok(#(status, reply))
+    }
+    _ -> Ok(#(status, ""))
+  }
+}
+
+fn http2_connect_headers(
+  authority: String,
+  origin: String,
+  path: String,
+) -> BitArray {
   let fields =
     [
       #(":method", "CONNECT"),
@@ -409,10 +468,15 @@ fn http2_connect(
   // Deliberately no Host, Upgrade, Connection, or sec-websocket-key headers.
   let #(block, _) =
     alpacki.encode_header_block(fields, alpacki.new_dynamic(4096), False)
-  use _ <- result.try(http2_send(client, http2_frame(1, 4, 1, block)))
-  use block <- result.try(http2_wait(client, 1, 16))
+  block
+}
+
+fn http2_status(
+  block: BitArray,
+  decoder: alpacki.DynamicTable,
+) -> Result(#(String, alpacki.DynamicTable), Http2TestError) {
   use decoded <- result.try(
-    alpacki.decode_header_block(block, alpacki.new_dynamic(4096))
+    alpacki.decode_header_block(block, decoder)
     |> result.map_error(HpackFailure),
   )
   use status <- result.try(case decoded.remaining {
@@ -425,24 +489,23 @@ fn http2_connect(
     bit_array.to_string(status)
     |> result.replace_error(InvalidHttp2Response(status)),
   )
-  case status {
-    "200" -> {
-      let heartbeat = "[null,\"hb\",\"phoenix\",\"heartbeat\",{}]"
-      // A masked, final text frame. The fixed zero mask is valid for this
-      // deterministic test fixture, not for a production WebSocket client.
-      let frame = <<
-        0x81,
-        1:1,
-        string.byte_size(heartbeat):7,
-        0:32,
-        heartbeat:utf8,
-      >>
-      use _ <- result.try(http2_send(client, http2_frame(0, 0, 1, frame)))
-      use reply <- result.try(http2_heartbeat_reply(client, <<>>, 16))
-      Ok(#(status, reply))
-    }
-    _ -> Ok(#(status, ""))
-  }
+  Ok(#(status, decoded.dynamic_table))
+}
+
+fn http2_send_heartbeat(
+  client: tcp_socket.Socket,
+  stream: Int,
+) -> Result(Nil, Http2TestError) {
+  let heartbeat = "[null,\"hb\",\"phoenix\",\"heartbeat\",{}]"
+  // A fixed zero mask is valid for this deterministic fixture only.
+  let frame = <<
+    0x81,
+    1:1,
+    string.byte_size(heartbeat):7,
+    0:32,
+    heartbeat:utf8,
+  >>
+  http2_send(client, http2_frame(0, 0, stream, frame))
 }
 
 fn http2_frame(
@@ -470,11 +533,17 @@ fn http2_wait(
   wanted: Int,
   remaining: Int,
 ) -> Result(BitArray, Http2TestError) {
-  use <- bool.guard(remaining <= 0, Error(Http2FrameLimit))
+  http2_wait_stream(client, wanted, 1, remaining)
+}
+
+fn http2_read(
+  client: tcp_socket.Socket,
+  timeout: Int,
+) -> Result(#(Int, Int, Int, BitArray), Http2TestError) {
   use header <- result.try(
-    tcp.receive_timeout(client, 9, 1000) |> result.map_error(TcpFailure),
+    tcp.receive_timeout(client, 9, timeout) |> result.map_error(TcpFailure),
   )
-  use frame <- result.try(case header {
+  case header {
     <<length:24, kind, flags, 0:1, stream:31>> if length <= 16_384 -> {
       let payload = case length {
         0 -> Ok(<<>>)
@@ -485,24 +554,44 @@ fn http2_wait(
       result.map(payload, fn(payload) { #(kind, flags, stream, payload) })
     }
     _ -> Error(UnexpectedHttp2Frame(header))
-  })
+  }
+}
+
+fn http2_wait_stream(
+  client: tcp_socket.Socket,
+  wanted: Int,
+  stream: Int,
+  remaining: Int,
+) -> Result(BitArray, Http2TestError) {
+  use <- bool.guard(remaining <= 0, Error(Http2FrameLimit))
+  use frame <- result.try(http2_read(client, 1000))
   case frame {
     #(4, 0, 0, payload) -> {
       use _ <- result.try(http2_send(client, http2_frame(4, 1, 0, <<>>)))
       case wanted == 4 && enables_connect(payload) {
         True -> Ok(payload)
-        False -> http2_wait(client, wanted, remaining - 1)
+        False -> http2_wait_stream(client, wanted, stream, remaining - 1)
       }
     }
     #(4, 1, 0, <<>>) | #(8, 0, _, _) ->
-      http2_wait(client, wanted, remaining - 1)
+      http2_wait_stream(client, wanted, stream, remaining - 1)
     #(6, 0, 0, payload) -> {
       use _ <- result.try(http2_send(client, http2_frame(6, 1, 0, payload)))
-      http2_wait(client, wanted, remaining - 1)
+      http2_wait_stream(client, wanted, stream, remaining - 1)
     }
-    #(1, 4, 1, payload) | #(1, 5, 1, payload) if wanted == 1 -> Ok(payload)
-    #(0, 0, 1, payload) if wanted == 0 -> Ok(payload)
-    _ -> Error(UnexpectedHttp2Frame(header))
+    #(1, 4, received, payload)
+      | #(1, 5, received, payload)
+      if wanted == 1 && received == stream
+    -> Ok(payload)
+    #(0, 0, received, payload) if wanted == 0 && received == stream ->
+      Ok(payload)
+    #(3, 0, received, payload) if wanted == 3 && received == stream ->
+      Ok(payload)
+    #(6, 1, 0, payload) if wanted == 6 -> Ok(payload)
+    _ ->
+      Error(
+        UnexpectedHttp2Frame(http2_frame(frame.0, frame.1, frame.2, frame.3)),
+      )
   }
 }
 
@@ -528,6 +617,578 @@ fn http2_heartbeat_reply(
       use data <- result.try(http2_wait(client, 0, 16))
       http2_heartbeat_reply(client, <<buffered:bits, data:bits>>, remaining - 1)
     }
+  }
+}
+
+pub fn admitted_runtime_remains_bound_to_successful_owner_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  let channels = start_channels()
+  let assert Ok(original) = transport.runtime_pid(channels)
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(channels, "127.0.0.1")
+  let #(accepted, selector) =
+    server.init_connection(
+      sockets: channels,
+      seed: socket.empty_seed(),
+      connection_permit: permit,
+      base_selector: process.new_selector(),
+      config: server.default_config("/socket"),
+      force_close: fn() { Ok(Nil) },
+      logger_name: "beryl_ewe",
+      telemetry: transport.telemetry(channels, transport.Ewe),
+      codec: option.None,
+    )
+  server.admitted_runtime(accepted) |> should.equal(option.Some(original))
+  let monitor = process.monitor(original)
+  process.kill(original)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down.reason })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(process.Killed))
+  process.demonitor_process(monitor)
+  process.selector_receive(selector, 1000) |> should.equal(Ok(server.Close))
+  server.close_connection(accepted)
+  wait_http2_condition(
+    fn() {
+      case transport.runtime_pid(channels) {
+        Ok(current) -> current != original
+        Error(Nil) -> False
+      }
+    },
+    monotonic_ms() + 2000,
+  )
+  let assert Ok(restarted) = transport.runtime_pid(channels)
+  server.admitted_runtime(accepted) |> should.equal(option.Some(original))
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(channels, "127.0.0.1")
+  let #(replacement, _) =
+    server.init_connection(
+      sockets: channels,
+      seed: socket.empty_seed(),
+      connection_permit: permit,
+      base_selector: process.new_selector(),
+      config: server.default_config("/socket"),
+      force_close: fn() { Ok(Nil) },
+      logger_name: "beryl_ewe",
+      telemetry: transport.telemetry(channels, transport.Ewe),
+      codec: option.None,
+    )
+  server.admitted_runtime(replacement) |> should.equal(option.Some(restarted))
+  server.close_connection(replacement)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
+
+pub fn http2_watcher_starts_after_successful_admission_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  let entered = process.new_subject()
+  let assert Ok(channels) =
+    app_test_helper.start(
+      beryl.config(wire.phoenix_codec()),
+      init: fn(_) {
+        let release = process.new_subject()
+        process.send(entered, release)
+        process.receive_forever(release)
+        #(Nil, [])
+      },
+      update: fn(model: Nil, _: socket.Input(Nil)) { socket.Next(model, []) },
+    )
+  let healthy = start_channels()
+  let assert Ok(runtime) = beryl.app_runtime_pid(channels)
+  let #(port, listener) = start_http2_flow_server(channels, healthy)
+  let client = open_http2_client(port)
+  let _decoder =
+    http2_open(client, port, 1, "/slow", "200", alpacki.new_dynamic(4096))
+  let assert Ok(owner) = receive_http2_worker("/slow")
+  let assert Ok(release) = process.receive(entered, 1000)
+  // Admission is still pending, so no extra lifecycle watcher may exist.
+  let deadline = monotonic_ms() + 100
+  wait_http2_condition(
+    fn() {
+      lifecycle_watcher(runtime, owner) |> should.be_error
+      monotonic_ms() >= deadline
+    },
+    deadline + 1000,
+  )
+  process.send(release, Nil)
+  let watcher = wait_http2_watcher(runtime, owner)
+  http2_credit(client, 1)
+  check_http2_heartbeat(client, 1, False)
+  http2_stream_down(owner, watcher, fn() { http2_send_close(client, 1) })
+  |> should.be_ok
+  tcp.close(client) |> should.equal(Ok(Nil))
+  stop_supervisor(listener)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  beryl.stop(healthy) |> should.equal(Ok(Nil))
+}
+
+pub fn http2_unavailable_runtime_closes_normally_and_reconnects_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  let channels =
+    start_app_system(
+      beryl.config(wire.phoenix_codec())
+      |> beryl.with_max_connections(1),
+    )
+  let healthy = start_channels()
+  let assert Ok(runtime) = beryl.app_runtime_pid(channels)
+  let assert Ok(healthy_runtime) = beryl.app_runtime_pid(healthy)
+  let entered = process.new_subject()
+  let #(port, listener) =
+    start_http2_flow_server_before_init(channels, healthy, fn() {
+      let release = process.new_subject()
+      process.send(entered, release)
+      process.receive_forever(release)
+    })
+  let client = open_http2_client(port)
+  let decoder =
+    http2_open(client, port, 1, "/healthy", "200", alpacki.new_dynamic(4096))
+  let assert Ok(sibling) = receive_http2_worker("/healthy")
+  let sibling_watcher = wait_http2_watcher(healthy_runtime, sibling)
+  http2_credit(client, 1)
+  check_http2_heartbeat(client, 1, False)
+
+  let decoder = http2_open(client, port, 3, "/slow", "200", decoder)
+  let assert Ok(owner) = receive_http2_worker("/slow")
+  let assert Ok(release) = process.receive(entered, 1000)
+  let monitor = process.monitor(owner)
+  with_runtime_unavailable(runtime, fn() {
+    beryl.app_runtime_pid(channels) |> should.equal(Error(Nil))
+    process.send(release, Nil)
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down.reason })
+    |> process.selector_receive(1000)
+    |> should.equal(Ok(process.Normal))
+  })
+  process.demonitor_process(monitor)
+  http2_wait_stream_end(client, 3, 24) |> should.equal(Ok(Nil))
+  http2_wait_stream(client, 3, 3, 24) |> should.equal(Ok(<<0:32>>))
+  wait_http2_condition(
+    fn() { result.is_ok(beryl.app_runtime_pid(channels)) },
+    monotonic_ms() + 2000,
+  )
+  wait_for_socket_counts(channels, #(0, 0), 1000)
+  |> should.equal(Ok(#(0, 0)))
+  let assert Ok(restarted) = beryl.app_runtime_pid(channels)
+  { restarted != runtime } |> should.be_true
+  let _decoder = http2_open(client, port, 5, "/slow", "200", decoder)
+  let assert Ok(replacement) = receive_http2_worker("/slow")
+  let assert Ok(release) = process.receive(entered, 1000)
+  process.send(release, Nil)
+  let replacement_watcher = wait_http2_watcher(restarted, replacement)
+  http2_credit(client, 5)
+  check_http2_heartbeat(client, 5, False)
+  check_http2_heartbeat(client, 1, False)
+  process.is_alive(sibling_watcher) |> should.be_true
+  beryl.app_runtime_pid(healthy) |> should.equal(Ok(healthy_runtime))
+
+  http2_stream_down(replacement, replacement_watcher, fn() {
+    http2_send_close(client, 5)
+  })
+  |> should.be_ok
+  http2_stream_down(sibling, sibling_watcher, fn() {
+    http2_send_close(client, 1)
+  })
+  |> should.be_ok
+  tcp.close(client) |> should.equal(Ok(Nil))
+  stop_supervisor(listener)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  beryl.stop(healthy) |> should.equal(Ok(Nil))
+}
+
+fn open_http2_client(port: Int) -> tcp_socket.Socket {
+  let assert Ok(client) = connect_tcp(port)
+  let settings = http2_frame(4, 0, 0, <<>>)
+  http2_send(client, <<
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":utf8,
+    settings:bits,
+  >>)
+  |> should.equal(Ok(Nil))
+  http2_wait(client, 4, 24) |> should.be_ok
+  client
+}
+
+fn http2_wait_stream_end(
+  client: tcp_socket.Socket,
+  stream: Int,
+  remaining: Int,
+) -> Result(Nil, Http2TestError) {
+  use <- bool.guard(remaining <= 0, Error(Http2FrameLimit))
+  use frame <- result.try(http2_read(client, 1000))
+  case frame {
+    #(0, 1, received, <<>>) if received == stream -> Ok(Nil)
+    #(4, 0, 0, _) -> {
+      use _ <- result.try(http2_send(client, http2_frame(4, 1, 0, <<>>)))
+      http2_wait_stream_end(client, stream, remaining - 1)
+    }
+    #(4, 1, 0, <<>>) | #(8, 0, _, _) ->
+      http2_wait_stream_end(client, stream, remaining - 1)
+    #(6, 0, 0, payload) -> {
+      use _ <- result.try(http2_send(client, http2_frame(6, 1, 0, payload)))
+      http2_wait_stream_end(client, stream, remaining - 1)
+    }
+    _ ->
+      Error(
+        UnexpectedHttp2Frame(http2_frame(frame.0, frame.1, frame.2, frame.3)),
+      )
+  }
+}
+
+pub fn http2_stalled_text_runtime_cancellation_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  check_http2_stalled_runtime_cancellation(False)
+}
+
+pub fn http2_stalled_binary_runtime_cancellation_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- with_http2_fixture
+  check_http2_stalled_runtime_cancellation(True)
+}
+
+// One real TCP connection carries two independent Beryl instances. The slow
+// instance has exactly one permit; the healthy sibling must survive its death.
+// No suspension, artificial send queue, or production introspection exports.
+fn check_http2_stalled_runtime_cancellation(binary: Bool) -> Nil {
+  let phoenix = wire.phoenix_codec()
+  let slow_codec = case binary {
+    False -> phoenix
+    True ->
+      codec.new(
+        decode_text: wire.decode_message,
+        encode_reply: codec.encode_reply(phoenix),
+        encode_push: codec.encode_push(phoenix),
+        encode_heartbeat_reply: fn(_) {
+          Ok(codec.BinaryFrame(bit_array.from_string(heartbeat_reply)))
+        },
+      )
+  }
+  let slow =
+    start_app_system(
+      beryl.config(slow_codec)
+      |> beryl.with_max_connections(1)
+      |> beryl.with_max_connections_per_ip(1),
+    )
+  let healthy = start_channels()
+  let assert Ok(runtime) = beryl.app_runtime_pid(slow)
+  let assert Ok(healthy_runtime) = beryl.app_runtime_pid(healthy)
+  let #(port, listener) = start_http2_flow_server(slow, healthy)
+  let assert Ok(client) = connect_tcp(port)
+  // Every server stream starts without credit. A 65-byte WebSocket reply
+  // exceeds Ewe's 16-byte send-buffer limit, but not Beryl's default budget.
+  let settings = http2_frame(4, 0, 0, <<4:16, 0:32>>)
+  http2_send(client, <<
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":utf8,
+    settings:bits,
+  >>)
+  |> should.equal(Ok(Nil))
+  http2_wait(client, 4, 24) |> should.be_ok
+  let decoder = alpacki.new_dynamic(4096)
+  let decoder = http2_open(client, port, 1, "/healthy", "200", decoder)
+  let assert Ok(sibling) = receive_http2_worker("/healthy")
+  let sibling_watcher = wait_http2_watcher(healthy_runtime, sibling)
+  http2_credit(client, 1)
+  check_http2_heartbeat(client, 1, False)
+
+  // Positive control: observe the actual write receive, then release it with
+  // real WINDOW_UPDATE and check the complete text/binary WebSocket payload.
+  let decoder = http2_open(client, port, 3, "/slow", "200", decoder)
+  let assert Ok(control) = receive_http2_worker("/slow")
+  let control_watcher = wait_http2_watcher(runtime, control)
+  http2_send_heartbeat(client, 3) |> should.equal(Ok(Nil))
+  wait_http2_condition(
+    fn() { http2_writer_waiting(control, binary) },
+    monotonic_ms() + 1000,
+  )
+  http2_credit(client, 3)
+  http2_websocket_reply(client, 3, binary, <<>>, 16)
+  |> should.equal(Ok(bit_array.from_string(heartbeat_reply)))
+  wait_http2_condition(
+    fn() { !http2_writer_waiting(control, binary) },
+    monotonic_ms() + 1000,
+  )
+  // Client reset is a separate lifecycle exit, not runtime cancellation.
+  http2_stream_down(control, control_watcher, fn() {
+    http2_send(client, http2_frame(3, 0, 3, <<8:32>>))
+    |> should.equal(Ok(Nil))
+  })
+  |> should.be_ok
+  wait_for_socket_counts(slow, #(0, 0), 1000)
+  |> should.equal(Ok(#(0, 0)))
+
+  let decoder = http2_open(client, port, 5, "/slow", "200", decoder)
+  let assert Ok(stalled) = receive_http2_worker("/slow")
+  let stalled_watcher = wait_http2_watcher(runtime, stalled)
+  http2_send_heartbeat(client, 5) |> should.equal(Ok(Nil))
+  wait_http2_condition(
+    fn() { http2_writer_waiting(stalled, binary) },
+    monotonic_ms() + 1000,
+  )
+  let decoder = http2_open(client, port, 7, "/slow", "429", decoder)
+  // Ewe resets the unread rejected CONNECT body after sending its response.
+  // Drain only that exact stream's NO_ERROR, never an arbitrary reset.
+  http2_wait_stream(client, 3, 7, 24) |> should.equal(Ok(<<0:32>>))
+  http2_writer_waiting(stalled, binary) |> should.be_true
+
+  // Both owner and watcher must die within a shared 1000ms deadline. Killing
+  // the runtime is the sole trigger: the test never kills the stalled owner.
+  http2_stream_down(stalled, stalled_watcher, fn() { process.kill(runtime) })
+  |> should.equal(Ok(process.Killed))
+  http2_wait_stream(client, 3, 5, 24) |> should.equal(Ok(<<8:32>>))
+  wait_http2_condition(
+    fn() {
+      case beryl.app_runtime_pid(slow) {
+        Ok(current) -> current != runtime
+        Error(Nil) -> False
+      }
+    },
+    monotonic_ms() + 2000,
+  )
+  let assert Ok(restarted) = beryl.app_runtime_pid(slow)
+  // Real reconnect proves the old owner released its single admission slot,
+  // including when forced termination bypassed on_close.
+  let replacement_stream =
+    http2_reconnect(client, port, decoder, 9, monotonic_ms() + 1000)
+  let assert Ok(replacement) = receive_http2_worker("/slow")
+  let replacement_watcher = wait_http2_watcher(restarted, replacement)
+  http2_credit(client, replacement_stream)
+  check_http2_heartbeat(client, replacement_stream, binary)
+
+  process.is_alive(sibling) |> should.be_true
+  process.is_alive(sibling_watcher) |> should.be_true
+  beryl.app_runtime_pid(healthy) |> should.equal(Ok(healthy_runtime))
+  check_http2_heartbeat(client, 1, False)
+  // Late credit cannot resurrect the reset stream's buffered reply.
+  http2_credit(client, 5)
+  check_http2_heartbeat(client, 1, False)
+  let token = <<"alive123":utf8>>
+  http2_send(client, http2_frame(6, 0, 0, token)) |> should.equal(Ok(Nil))
+  http2_wait_stream(client, 6, 0, 24) |> should.equal(Ok(token))
+  http2_no_late_data(client, monotonic_ms() + 300, 16)
+  |> should.equal(Ok(Nil))
+
+  // Normal WebSocket close also reaps the watcher, for both instances.
+  http2_stream_down(replacement, replacement_watcher, fn() {
+    http2_send_close(client, replacement_stream)
+  })
+  |> should.be_ok
+  http2_stream_down(sibling, sibling_watcher, fn() {
+    http2_send_close(client, 1)
+  })
+  |> should.be_ok
+  tcp.close(client) |> should.equal(Ok(Nil))
+  stop_supervisor(listener)
+  beryl.stop(slow) |> should.equal(Ok(Nil))
+  beryl.stop(healthy) |> should.equal(Ok(Nil))
+}
+
+fn start_http2_flow_server(
+  slow: beryl.Sockets,
+  healthy: beryl.Sockets,
+) -> #(Int, process.Pid) {
+  start_http2_flow_server_before_init(slow, healthy, fn() { Nil })
+}
+
+fn start_http2_flow_server_before_init(
+  slow: beryl.Sockets,
+  healthy: beryl.Sockets,
+  before_init: fn() -> Nil,
+) -> #(Int, process.Pid) {
+  let observer = process.self()
+  let fallback = fn(_) { response.new(418) |> response.set_body(ewe.Empty) }
+  let slow_handler =
+    ewe_transport.handler(slow, server.default_config("/slow"), fallback)
+  let healthy_handler =
+    ewe_transport.handler(healthy, server.default_config("/healthy"), fallback)
+  let handler = fn(request: request.Request(ewe.Connection)) {
+    case request.path {
+      "/slow" ->
+        observe_http2_worker_before_init(
+          slow_handler(request),
+          observer,
+          request.path,
+          before_init,
+        )
+      _ ->
+        observe_http2_worker(healthy_handler(request), observer, request.path)
+    }
+  }
+  let options =
+    ewe.Http2Options(..ewe.default_http2_options(), send_buffer_limit: 16)
+  let assert Ok(started) =
+    handler
+    |> ewe.new
+    |> ewe.listening_random
+    |> ewe.bind("127.0.0.1")
+    |> ewe.quiet
+    |> ewe.with_http2(options)
+    |> ewe.start
+  let assert ewe.TcpSocketAddress(_, port) = started.data
+  #(port, started.pid)
+}
+
+fn http2_request_status(
+  client: tcp_socket.Socket,
+  port: Int,
+  stream: Int,
+  path: String,
+  decoder: alpacki.DynamicTable,
+) -> Result(#(String, alpacki.DynamicTable), Http2TestError) {
+  let authority = "127.0.0.1:" <> int.to_string(port)
+  let headers = http2_connect_headers(authority, "http://" <> authority, path)
+  use _ <- result.try(http2_send(client, http2_frame(1, 4, stream, headers)))
+  use block <- result.try(http2_wait_stream(client, 1, stream, 24))
+  http2_status(block, decoder)
+}
+
+fn http2_open(
+  client: tcp_socket.Socket,
+  port: Int,
+  stream: Int,
+  path: String,
+  status: String,
+  decoder: alpacki.DynamicTable,
+) -> alpacki.DynamicTable {
+  let assert Ok(#(actual, decoder)) =
+    http2_request_status(client, port, stream, path, decoder)
+  actual |> should.equal(status)
+  decoder
+}
+
+fn http2_reconnect(
+  client: tcp_socket.Socket,
+  port: Int,
+  decoder: alpacki.DynamicTable,
+  stream: Int,
+  deadline: Int,
+) -> Int {
+  let assert Ok(#(status, decoder)) =
+    http2_request_status(client, port, stream, "/slow", decoder)
+  case status {
+    "200" -> stream
+    _ -> {
+      status |> should.equal("429")
+      http2_wait_stream(client, 3, stream, 24) |> should.equal(Ok(<<0:32>>))
+      { monotonic_ms() < deadline } |> should.be_true
+      process.sleep(5)
+      http2_reconnect(client, port, decoder, stream + 2, deadline)
+    }
+  }
+}
+
+fn http2_credit(client: tcp_socket.Socket, stream: Int) -> Nil {
+  http2_send(client, http2_frame(8, 0, stream, <<0:1, 65_535:31>>))
+  |> should.equal(Ok(Nil))
+}
+
+fn check_http2_heartbeat(
+  client: tcp_socket.Socket,
+  stream: Int,
+  binary: Bool,
+) -> Nil {
+  http2_send_heartbeat(client, stream) |> should.equal(Ok(Nil))
+  http2_websocket_reply(client, stream, binary, <<>>, 16)
+  |> should.equal(Ok(bit_array.from_string(heartbeat_reply)))
+}
+
+fn http2_websocket_reply(
+  client: tcp_socket.Socket,
+  stream: Int,
+  binary: Bool,
+  buffered: BitArray,
+  remaining: Int,
+) -> Result(BitArray, Http2TestError) {
+  let opcode = case binary {
+    True -> 0x82
+    False -> 0x81
+  }
+  case buffered {
+    <<received, 0:1, length:7, payload:bytes-size(length)>>
+      if received == opcode && length < 126
+    -> Ok(payload)
+    _ if remaining <= 0 -> Error(Http2FrameLimit)
+    _ -> {
+      use data <- result.try(http2_wait_stream(client, 0, stream, 24))
+      http2_websocket_reply(
+        client,
+        stream,
+        binary,
+        <<buffered:bits, data:bits>>,
+        remaining - 1,
+      )
+    }
+  }
+}
+
+fn wait_http2_condition(check: fn() -> Bool, deadline: Int) -> Nil {
+  case check() {
+    True -> Nil
+    False -> {
+      { monotonic_ms() < deadline } |> should.be_true
+      process.sleep(5)
+      wait_http2_condition(check, deadline)
+    }
+  }
+}
+
+fn wait_http2_watcher(runtime: process.Pid, owner: process.Pid) -> process.Pid {
+  wait_http2_condition(
+    fn() { result.is_ok(lifecycle_watcher(runtime, owner)) },
+    monotonic_ms() + 1000,
+  )
+  let assert Ok(watcher) = lifecycle_watcher(runtime, owner)
+  watcher
+}
+
+fn http2_stream_down(
+  owner: process.Pid,
+  watcher: process.Pid,
+  action: fn() -> Nil,
+) -> Result(process.ExitReason, Nil) {
+  let owner_monitor = process.monitor(owner)
+  let watcher_monitor = process.monitor(watcher)
+  let deadline = monotonic_ms() + 1000
+  action()
+  let owner_down =
+    process.new_selector()
+    |> process.select_specific_monitor(owner_monitor, fn(down) { down.reason })
+    |> process.selector_receive(int.max(0, deadline - monotonic_ms()))
+  let watcher_down =
+    process.new_selector()
+    |> process.select_specific_monitor(watcher_monitor, fn(down) { down })
+    |> process.selector_receive(int.max(0, deadline - monotonic_ms()))
+  process.demonitor_process(owner_monitor)
+  process.demonitor_process(watcher_monitor)
+  watcher_down |> should.be_ok
+  owner_down
+}
+
+fn http2_send_close(client: tcp_socket.Socket, stream: Int) -> Nil {
+  http2_send(client, http2_frame(0, 0, stream, <<0x88, 0x80, 0:32>>))
+  |> should.equal(Ok(Nil))
+}
+
+// A timeout is success only for this time-limited post-reset observation, never
+// for detecting cancellation. Reject DATA (including old stream 5), resets,
+// GOAWAY, or anything other than known connection-maintenance frames.
+fn http2_no_late_data(
+  client: tcp_socket.Socket,
+  deadline: Int,
+  remaining: Int,
+) -> Result(Nil, Http2TestError) {
+  use <- bool.guard(remaining <= 0, Error(Http2FrameLimit))
+  use <- bool.guard(monotonic_ms() >= deadline, Ok(Nil))
+  case http2_read(client, int.max(1, deadline - monotonic_ms())) {
+    Error(TcpFailure(tcp_socket.Timeout)) -> Ok(Nil)
+    Error(error) -> Error(error)
+    Ok(#(8, 0, _, _)) -> http2_no_late_data(client, deadline, remaining - 1)
+    Ok(#(6, 0, 0, payload)) -> {
+      use _ <- result.try(http2_send(client, http2_frame(6, 1, 0, payload)))
+      http2_no_late_data(client, deadline, remaining - 1)
+    }
+    Ok(#(kind, flags, stream, payload)) ->
+      Error(UnexpectedHttp2Frame(http2_frame(kind, flags, stream, payload)))
   }
 }
 
@@ -582,11 +1243,18 @@ pub fn handler_rejects_disallowed_origin_and_allows_allowed_origin_test() -> Nil
   let assert Ok(client) =
     connect_websocket_with_origin(port, "/socket", "https://app.example.com")
   close(client)
+  websocket_upgrade_status(port, "/socket") |> should.equal(Ok(403))
+  websocket_upgrade_status_with_origin(
+    port,
+    "/socket",
+    "http://app.example.com",
+  )
+  |> should.equal(Ok(403))
   stop_supervisor(server_pid)
 }
 
 pub fn handler_default_rejects_cross_origin_upgrade_test() -> Nil {
-  // The default config uses the SameOrigin policy, so a browser upgrade whose
+  // The default config uses the SameAuthority policy, so a browser upgrade whose
   // Origin does not match the request Host is rejected before the handshake.
   let channels = start_channels()
   let #(port, server_pid) = start_server(channels)
@@ -601,9 +1269,9 @@ pub fn handler_default_rejects_cross_origin_upgrade_test() -> Nil {
   stop_supervisor(server_pid)
 }
 
-pub fn handler_default_allows_same_origin_upgrade_test() -> Nil {
-  // A same-origin browser upgrade (Origin authority matches the Host authority
-  // `127.0.0.1:<port>`) is admitted under the default SameOrigin policy.
+pub fn handler_default_allows_same_authority_upgrade_test() -> Nil {
+  // A same-authority browser upgrade (Origin authority matches the Host authority
+  // `127.0.0.1:<port>`) is admitted under the default SameAuthority policy.
   let channels = start_channels()
   let #(port, server_pid) = start_server(channels)
 
@@ -611,11 +1279,32 @@ pub fn handler_default_allows_same_origin_upgrade_test() -> Nil {
   let assert Ok(client) = connect_websocket_with_origin(port, "/socket", origin)
   close(client)
 
+  let origin = "https://127.0.0.1:" <> int.to_string(port)
+  let assert Ok(client) = connect_websocket_with_origin(port, "/socket", origin)
+  close(client)
+
+  websocket_upgrade_status_with_origin(port, "/socket", "http://127.0.0.1")
+  |> should.equal(Ok(403))
+
+  stop_supervisor(server_pid)
+}
+
+pub fn handler_default_rejects_origin_port_mismatch_test() -> Nil {
+  let channels = start_channels()
+  let #(port, server_pid) = start_server(channels)
+
+  websocket_upgrade_status_with_origin(
+    port,
+    "/socket",
+    "http://127.0.0.1:" <> int.to_string(port + 1),
+  )
+  |> should.equal(Ok(403))
+
   stop_supervisor(server_pid)
 }
 
 pub fn handler_default_allows_absent_origin_upgrade_test() -> Nil {
-  // Non-browser clients omit the Origin header entirely; the SameOrigin policy
+  // Non-browser clients omit the Origin header entirely; the SameAuthority policy
   // admits them (they are not subject to the browser same-origin model).
   let channels = start_channels()
   let #(port, server_pid) = start_server(channels)
@@ -671,6 +1360,68 @@ pub fn handler_rejects_connections_over_per_ip_limit_test() -> Nil {
   close(client)
   wait_for_upgrade(port, 1000) |> should.equal(Ok(101))
   stop_supervisor(server_pid)
+}
+
+pub fn handler_limits_extracted_client_ips_with_real_peer_test() -> Nil {
+  let peers = process.new_subject()
+  let channels =
+    start_app_system(
+      beryl.config(wire.phoenix_codec())
+      |> beryl.with_max_connections_per_ip(max_connections: 1),
+    )
+  let config =
+    server.default_config("/socket")
+    |> server.with_client_ip_extractor(fn(http_request, peer) {
+      process.send(peers, peer)
+      // Query addresses are synthetic test inputs, not a trusted proxy policy.
+      case request.get_query(http_request) {
+        Ok([#("client_ip", client_ip)]) -> Ok(client_ip)
+        Ok(_) | Error(Nil) -> Error(server.ClientIpExtractionFailed)
+      }
+    })
+  let #(port, server_pid) = start_server_with_config(channels, config)
+
+  let assert Ok(first) = connect_websocket(port, "/socket?client_ip=192.0.2.1")
+  process.receive(peers, 1000) |> should.equal(Ok(Ok("127.0.0.1")))
+  let assert Ok(second) = connect_websocket(port, "/socket?client_ip=192.0.2.2")
+  process.receive(peers, 1000) |> should.equal(Ok(Ok("127.0.0.1")))
+  websocket_upgrade_status(port, "/socket?client_ip=192.0.2.1")
+  |> should.equal(Ok(429))
+  process.receive(peers, 1000) |> should.equal(Ok(Ok("127.0.0.1")))
+
+  close(first)
+  close(second)
+  stop_supervisor(server_pid)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
+
+pub fn handler_rejects_client_ip_extraction_failure_with_per_ip_limits_test() -> Nil {
+  [
+    beryl.config(wire.phoenix_codec())
+      |> beryl.with_max_connections_per_ip(max_connections: 1),
+    beryl.config(wire.phoenix_codec())
+      |> beryl.with_connection_rate_per_ip(per_second: 1, burst: 1),
+  ]
+  |> list.each(fn(app_config) {
+    let authenticated = process.new_subject()
+    let channels = start_app_system(app_config)
+    let config =
+      server.default_config("/socket")
+      |> server.with_client_ip_extractor(fn(_request, _peer) {
+        Error(server.ClientIpExtractionFailed)
+      })
+      |> server.with_on_connect(fn(_request) {
+        process.send(authenticated, Nil)
+        Ok([])
+      })
+    let #(port, server_pid) = start_server_with_config(channels, config)
+
+    websocket_upgrade_status(port, "/socket") |> should.equal(Ok(403))
+    process.receive(authenticated, 0) |> should.equal(Error(Nil))
+
+    stop_supervisor(server_pid)
+    beryl.stop(channels) |> should.equal(Ok(Nil))
+  })
 }
 
 pub fn abrupt_tcp_close_after_upgrade_releases_per_ip_slot_test() -> Nil {
@@ -738,6 +1489,93 @@ pub fn handler_releases_slot_when_client_closes_during_init_test() -> Nil {
     send_text(healthy, "[null,\"ready\",\"phoenix\",\"heartbeat\",{}]")
   receive_text(healthy, 1000) |> should.be_ok
   close(healthy)
+  stop_supervisor(server_pid)
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
+
+pub fn joined_owner_exit_closes_once_and_preserves_healthy_peer_test() -> Nil {
+  use <- unitest.tag("serial")
+  let connected = process.new_subject()
+  let closed = process.new_subject()
+  let assert Ok(channels) =
+    app_test_helper.start(
+      beryl.config(wire.phoenix_codec())
+        |> beryl.with_max_connections(2)
+        |> beryl.with_max_connections_per_ip(2)
+        |> beryl.with_heartbeat(60_000),
+      init: fn(info: socket.ConnectInfo(Nil)) {
+        process.send(connected, info.socket_id)
+        #(info.socket_id, [])
+      },
+      update: fn(model, input) {
+        case input {
+          socket.Join(_, _, reference) ->
+            socket.Next(model, [socket.AcceptJoin(reference, option.None)])
+          socket.Closed(topic, reason) -> {
+            process.send(closed, #(model, topic, reason))
+            socket.Next(model, [])
+          }
+          socket.Message(..) | socket.Binary(..) | socket.Info(..) ->
+            socket.Next(model, [])
+        }
+      },
+    )
+  let #(port, server_pid) = start_server(channels)
+  let assert Ok(lost_client) = connect_websocket(port, "/socket")
+  let assert Ok(lost_id) = process.receive(connected, 1000)
+  let assert Ok(healthy_client) = connect_websocket(port, "/socket")
+  let assert Ok(healthy_id) = process.receive(connected, 1000)
+  let assert Ok(lost_client) =
+    send_text(lost_client, "[null,\"lost\",\"room:lobby\",\"phx_join\",{}]")
+  let assert Ok(healthy_client) =
+    send_text(
+      healthy_client,
+      "[null,\"healthy\",\"room:lobby\",\"phx_join\",{}]",
+    )
+  receive_text(lost_client, 1000) |> should.be_ok
+  receive_text(healthy_client, 1000) |> should.be_ok
+  wait_for_socket_counts(channels, #(2, 2), 1000)
+  |> should.equal(Ok(#(2, 2)))
+  websocket_upgrade_status(port, "/socket") |> should.equal(Ok(429))
+
+  let assert Ok(owner) = suspend_server_peer(lost_client)
+  let monitor = process.monitor(owner)
+  process.kill(owner)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(_) { Nil })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(Nil))
+  process.demonitor_process(monitor)
+
+  process.receive(closed, 1000)
+  |> should.equal(Ok(#(lost_id, "room:lobby", socket.Normal)))
+  wait_for_socket_counts(channels, #(1, 1), 1000)
+  |> should.equal(Ok(#(1, 1)))
+  receive_text(lost_client, 1000) |> should.equal(Error(Nil))
+  close(lost_client)
+  process.receive(closed, 100) |> should.be_error
+
+  let assert Ok(replacement) = connect_websocket(port, "/socket")
+  let assert Ok(_) = process.receive(connected, 1000)
+  let assert Ok(replacement) =
+    send_text(
+      replacement,
+      "[null,\"replacement\",\"phoenix\",\"heartbeat\",{}]",
+    )
+  receive_text(replacement, 1000) |> should.be_ok
+  let assert Ok(healthy_client) =
+    send_text(healthy_client, "[null,\"alive\",\"phoenix\",\"heartbeat\",{}]")
+  receive_text(healthy_client, 1000) |> should.be_ok
+  wait_for_socket_counts(channels, #(2, 1), 1000)
+  |> should.equal(Ok(#(2, 1)))
+
+  close(replacement)
+  close(healthy_client)
+  process.receive(closed, 1000)
+  |> should.equal(Ok(#(healthy_id, "room:lobby", socket.Normal)))
+  wait_for_socket_counts(channels, #(0, 0), 1000)
+  |> should.equal(Ok(#(0, 0)))
+  process.receive(closed, 100) |> should.be_error
   stop_supervisor(server_pid)
   beryl.stop(channels) |> should.equal(Ok(Nil))
 }
@@ -856,7 +1694,7 @@ pub fn handler_text_decode_preview_uses_shared_logging_config_test() -> Nil {
       beryl.config(wire.phoenix_codec())
       |> beryl.with_logging(
         beryl.logging_config(beryl.DebugLevel, True)
-        |> beryl.with_payload_preview_bytes(2),
+        |> beryl.with_payload_preview_graphemes(graphemes: 2),
       ),
     )
   let config =
@@ -975,7 +1813,8 @@ pub fn stalled_client_outbound_queue_is_bounded_test() -> Nil {
   // owner, so its mailbox cannot be inspected (or resumed) after overflow.
   send_mixed_broadcasts(channels, healthy_client, 1, 5)
   process.is_alive(connection_pid) |> should.be_true
-  let #(frames, bytes) = outbound_queue_usage(connection_pid)
+  // Healthy replies do not order delivery by the slow peer's socket actor.
+  let #(frames, bytes) = wait_for_outbound_queue(connection_pid, 10, 1000)
   frames |> should.equal(10)
   { frames > 0 && frames <= 32 } |> should.be_true
   { bytes > 0 && bytes <= 256 } |> should.be_true
@@ -1012,6 +1851,21 @@ pub fn stalled_client_outbound_queue_is_bounded_test() -> Nil {
   stop_supervisor(server_pid)
 }
 
+fn wait_for_outbound_queue(
+  pid: process.Pid,
+  expected_frames: Int,
+  remaining_ms: Int,
+) -> #(Int, Int) {
+  let usage = outbound_queue_usage(pid)
+  case usage.0 < expected_frames && remaining_ms > 0 {
+    True -> {
+      process.sleep(10)
+      wait_for_outbound_queue(pid, expected_frames, remaining_ms - 10)
+    }
+    False -> usage
+  }
+}
+
 fn wait_for_socket_counts(
   channels: beryl.Sockets,
   expected: #(Int, Int),
@@ -1043,12 +1897,14 @@ fn send_mixed_broadcasts(
   case remaining <= 0 {
     True -> Nil
     False -> {
-      let text_event = "text-" <> int.to_string(index)
+      // Compact payloads keep the first ten frames below the retained-byte
+      // budget on both supported OTP versions.
+      let text_event = string.concat(["t", int.to_string(index)])
       beryl.broadcast(channels, "room:lobby", text_event, json.object([]))
       |> should.equal(Ok(Nil))
       receive_text(healthy_client, 1000) |> should.equal(Ok(text_event))
 
-      let binary_event = "binary-" <> int.to_string(index)
+      let binary_event = string.concat(["b", int.to_string(index)])
       beryl.broadcast(channels, "room:lobby", binary_event, json.object([]))
       |> should.equal(Ok(Nil))
       receive_binary(healthy_client, 1000)
@@ -1066,7 +1922,7 @@ fn start_mixed_outbound_system() -> beryl.Sockets {
       decode_text: wire.decode_message,
       encode_reply: codec.encode_reply(phoenix),
       encode_push: fn(_topic, event, _payload) {
-        case string.starts_with(event, "binary-") {
+        case string.starts_with(event, "b") {
           True -> Ok(codec.BinaryFrame(bit_array.from_string(event)))
           False -> Ok(codec.TextFrame(event))
         }

@@ -1,5 +1,5 @@
 name = "beryl_ewe"
-version = "0.2.3"
+version = "0.3.2"
 description = "Ewe WebSocket transport for beryl real-time sockets"
 licences = ["MIT"]
 repository = { type = "github", user = "tylerbutler", repo = "beryl", path = "packages/beryl_ewe" }
@@ -24,7 +24,7 @@ glinter = ">= 2.19.0 and < 3.0.0"
 websocks = ">= 4.0.1 and < 5.0.0"
 
 [tools.licence_audit]
-allow = ["Apache-2.0", "ISC", "MIT"]
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
 deny = []
 
 [tools.glinter]

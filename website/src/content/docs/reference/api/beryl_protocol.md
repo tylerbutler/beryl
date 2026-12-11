@@ -1,6 +1,6 @@
 ---
 title: "beryl_protocol"
-description: "A deterministic channel protocol. Hosts supply time, decoded messages and application decisions, then execute returned actions in list order."
+description: "Pure, dual-target sans-IO channel protocol state machine for beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,32 +14,87 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-A deterministic channel protocol. Hosts supply time, decoded messages and
- application decisions, then execute returned actions in list order.
+Pure, dual-target sans-IO channel protocol state machine for beryl.
 
- Admission and cleanup are barriers: feed their completion back before
- later external input. `DrainBeforeCleanup` lets committed worker results
- reply and push until the host reports cleanup complete. Raw callbacks use
- `InvalidateImmediately` and finish unanswered joins with `CallbackFinished`.
+ `beryl_protocol` compiles on both Erlang and JavaScript and performs no
+ I/O, scheduling, or application execution. A host decodes wire frames into
+ `Decoded` values, passes inputs and monotonic millisecond timestamps to
+ `step`, and executes the resulting `Action` list.
 
- Connection epochs are trusted host-issued unique strings, not socket IDs
- or client references. Never reuse an epoch for another connection.
+ ## Lifecycle and capabilities
+
+ Every join, admission check, replyable message, and channel cleanup creates
+ a typed, single-use `Operation(kind)` bound to a specific `Connection`
+ epoch and `Channel` generation. Stale or cross-connection operations are
+ ignored when fed back into `step`.
+
+ ## Clocks and snapshots
+
+ All limits, counters, and timestamps stay within the IEEE-754 safe integer
+ range (`9_007_199_254_740_991`) so Erlang and JavaScript hosts behave
+ identically. Negative monotonic clock origins are valid. Only `Heartbeat`
+ frames refresh the heartbeat deadline; normal channel messages do not.
+
+ Hosts that hibernate or migrate connections can serialize state with
+ `export` and reconstruct it with `restore`. Snapshots are versioned JSON
+ payloads capped at 1 MiB (`1_048_576` bytes). On restore, channels that
+ were not established or that had pending replies close with
+ `Fault("work_lost")` while monotonic identity counters are preserved.
+
+ ## Example
+
+ ```gleam
+ import beryl_protocol
+ import gleam/dynamic
+ import gleam/json
+ import gleam/option.{Some}
+
+ let assert Ok(state) =
+   beryl_protocol.new(beryl_protocol.config(), "conn-1", 1000)
+ let join =
+   beryl_protocol.Join(
+     topic: "room:lobby",
+     payload: dynamic.nil(),
+     join_reference: Some("1"),
+     reference: Some("1"),
+   )
+
+ let assert Ok(#(state, [beryl_protocol.DeliverJoin(_, join_op, _, _), ..])) =
+   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+ let assert Ok(#(state, [beryl_protocol.AdmitJoin(_, admit_op, _), ..])) =
+   beryl_protocol.step(
+     state,
+     beryl_protocol.AcceptJoin(
+       join_op,
+       json.object([]),
+       beryl_protocol.InvalidateImmediately,
+     ),
+     1005,
+   )
+ let assert Ok(#(_state, _actions)) =
+   beryl_protocol.step(state, beryl_protocol.AdmissionFinished(admit_op, True), 1010)
+ ```
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#types">Types</a>
   <ul>
 <li><a href="#api-type-action"><code>Action</code></a></li>
+<li><a href="#api-type-admissionkind"><code>AdmissionKind</code></a></li>
 <li><a href="#api-type-channel"><code>Channel</code></a></li>
+<li><a href="#api-type-cleanupkind"><code>CleanupKind</code></a></li>
 <li><a href="#api-type-closemode"><code>CloseMode</code></a></li>
 <li><a href="#api-type-closereason"><code>CloseReason</code></a></li>
 <li><a href="#api-type-config"><code>Config</code></a></li>
+<li><a href="#api-type-configlimit"><code>ConfigLimit</code></a></li>
 <li><a href="#api-type-connection"><code>Connection</code></a></li>
 <li><a href="#api-type-decoded"><code>Decoded</code></a></li>
 <li><a href="#api-type-error"><code>Error</code></a></li>
 <li><a href="#api-type-input"><code>Input</code></a></li>
+<li><a href="#api-type-joinkind"><code>JoinKind</code></a></li>
 <li><a href="#api-type-operation"><code>Operation</code></a></li>
 <li><a href="#api-type-outbound"><code>Outbound</code></a></li>
+<li><a href="#api-type-replykind"><code>ReplyKind</code></a></li>
 <li><a href="#api-type-state"><code>State</code></a></li>
 <li><a href="#api-type-status"><code>Status</code></a></li>
 <li><a href="#api-type-validationerror"><code>ValidationError</code></a></li>
@@ -57,9 +112,9 @@ A deterministic channel protocol. Hosts supply time, decoded messages and
 <li><a href="#api-function-describe_error"><code>describe_error</code></a></li>
 <li><a href="#api-function-event_allowed"><code>event_allowed</code></a></li>
 <li><a href="#api-function-export"><code>export</code></a></li>
-<li><a href="#api-function-instance_ref"><code>instance_ref</code></a></li>
+<li><a href="#api-function-instance_reference"><code>instance_reference</code></a></li>
 <li><a href="#api-function-join_wire_key"><code>join_wire_key</code></a></li>
-<li><a href="#api-function-joined_ref"><code>joined_ref</code></a></li>
+<li><a href="#api-function-joined_reference"><code>joined_reference</code></a></li>
 <li><a href="#api-function-new"><code>new</code></a></li>
 <li><a href="#api-function-next_deadline"><code>next_deadline</code></a></li>
 <li><a href="#api-function-pending_cleanup"><code>pending_cleanup</code></a></li>
@@ -71,7 +126,7 @@ A deterministic channel protocol. Hosts supply time, decoded messages and
 <li><a href="#api-function-reserved_topic"><code>reserved_topic</code></a></li>
 <li><a href="#api-function-resolve_topic"><code>resolve_topic</code></a></li>
 <li><a href="#api-function-restore"><code>restore</code></a></li>
-<li><a href="#api-function-stale_join_ref"><code>stale_join_ref</code></a></li>
+<li><a href="#api-function-stale_join_reference"><code>stale_join_reference</code></a></li>
 <li><a href="#api-function-step"><code>step</code></a></li>
 <li><a href="#api-function-topic_allowed"><code>topic_allowed</code></a></li>
 <li><a href="#api-function-topics"><code>topics</code></a></li>
@@ -80,7 +135,12 @@ A deterministic channel protocol. Hosts supply time, decoded messages and
 <li><a href="#api-function-validate_event"><code>validate_event</code></a></li>
 <li><a href="#api-function-validate_pattern"><code>validate_pattern</code></a></li>
 <li><a href="#api-function-validate_topic"><code>validate_topic</code></a></li>
+<li><a href="#api-function-with_heartbeat_timeout"><code>with_heartbeat_timeout</code></a></li>
 <li><a href="#api-function-with_limits"><code>with_limits</code></a></li>
+<li><a href="#api-function-with_max_channels"><code>with_max_channels</code></a></li>
+<li><a href="#api-function-with_max_event_bytes"><code>with_max_event_bytes</code></a></li>
+<li><a href="#api-function-with_max_pending"><code>with_max_pending</code></a></li>
+<li><a href="#api-function-with_max_topic_bytes"><code>with_max_topic_bytes</code></a></li>
 <li><a href="#api-function-with_topicless_events"><code>with_topicless_events</code></a></li>
   </ul>
 </section>
@@ -96,13 +156,13 @@ A deterministic channel protocol. Hosts supply time, decoded messages and
 pub type Action {
   DeliverJoin(
     channel: Channel,
-    operation: Operation,
+    operation: Operation(JoinKind),
     topic: String,
     payload: dynamic.Dynamic
   )
   AdmitJoin(
     channel: Channel,
-    operation: Operation,
+    operation: Operation(AdmissionKind),
     topic: String
   )
   Joined(
@@ -114,21 +174,136 @@ pub type Action {
     topic: String,
     event: String,
     payload: dynamic.Dynamic,
-    operation: option.Option(Operation)
+    operation: option.Option(Operation(ReplyKind))
   )
   CloseChannel(
     channel: Channel,
-    operation: Operation,
+    operation: Operation(CleanupKind),
     topic: String,
     reason: CloseReason
   )
   Send(Outbound)
   CloseConnection(reason: CloseReason)
-  Deadline(deadline_ms: option.Option(Int))
+  Deadline(deadline_milliseconds: option.Option(Int))
 }
 ```
 
-Execute in order. Never bypass an admission or cleanup barrier on failure.
+Side effects produced by `step` and `restore` for the host to execute in order.
+
+#### Constructors
+
+##### `DeliverJoin`
+
+```gleam
+DeliverJoin(
+  channel: Channel,
+  operation: Operation(JoinKind),
+  topic: String,
+  payload: dynamic.Dynamic
+)
+```
+
+Ask the host application to authorize a new channel instance.
+
+##### `AdmitJoin`
+
+```gleam
+AdmitJoin(
+  channel: Channel,
+  operation: Operation(AdmissionKind),
+  topic: String
+)
+```
+
+Ask the host to admit subscriptions before confirming the join.
+
+##### `Joined`
+
+```gleam
+Joined(
+  channel: Channel,
+  topic: String
+)
+```
+
+Notify the host that authorization and subscription admission succeeded.
+
+##### `DeliverMessage`
+
+```gleam
+DeliverMessage(
+  channel: Channel,
+  topic: String,
+  event: String,
+  payload: dynamic.Dynamic,
+  operation: option.Option(Operation(ReplyKind))
+)
+```
+
+Delivers an inbound application event to `channel`, with an optional reply
+ capability when the frame included a client reference.
+
+##### `CloseChannel`
+
+```gleam
+CloseChannel(
+  channel: Channel,
+  operation: Operation(CleanupKind),
+  topic: String,
+  reason: CloseReason
+)
+```
+
+Ask the host to drain and clean up a closing channel instance.
+
+##### `Send`
+
+```gleam
+Send(Outbound)
+```
+
+Encode and send one logical outbound message through the active codec.
+
+##### `CloseConnection`
+
+```gleam
+CloseConnection(reason: CloseReason)
+```
+
+Instructs the host to terminate the underlying transport connection.
+
+##### `Deadline`
+
+```gleam
+Deadline(deadline_milliseconds: option.Option(Int))
+```
+
+Updates the host's next heartbeat timer to `deadline_milliseconds`, or
+ cancels the timer when `None`.
+
+ Appended as the final action of every non-closed `step` result.
+
+<div class="api-entry-anchor" id="api-type-admissionkind" aria-hidden="true"></div>
+
+### `AdmissionKind`
+
+```gleam
+pub type AdmissionKind {
+  AdmissionKind
+}
+```
+
+Phantom kind tag for a pending host admission operation after join acceptance.
+
+#### Constructors
+
+##### `AdmissionKind`
+
+```gleam
+AdmissionKind
+```
+
+Marks a host subscription-admission capability.
 
 <div class="api-entry-anchor" id="api-type-channel" aria-hidden="true"></div>
 
@@ -138,7 +313,32 @@ Execute in order. Never bypass an admission or cleanup barrier on failure.
 pub type Channel
 ```
 
-One topic instance, independent of all wire references.
+Unique identity of one channel membership instance on a `Connection`.
+
+ Rejoining the same topic allocates a new generation so late operations from
+ a previous membership cannot affect the replacement channel.
+
+<div class="api-entry-anchor" id="api-type-cleanupkind" aria-hidden="true"></div>
+
+### `CleanupKind`
+
+```gleam
+pub type CleanupKind {
+  CleanupKind
+}
+```
+
+Phantom kind tag for a pending channel close and cleanup operation.
+
+#### Constructors
+
+##### `CleanupKind`
+
+```gleam
+CleanupKind
+```
+
+Marks a channel drain/cleanup capability.
 
 <div class="api-entry-anchor" id="api-type-closemode" aria-hidden="true"></div>
 
@@ -151,7 +351,27 @@ pub type CloseMode {
 }
 ```
 
-When the host invalidates a closing channel's pending replies and pushes.
+Controls how pending replies and server pushes behave while a channel closes.
+
+#### Constructors
+
+##### `InvalidateImmediately`
+
+```gleam
+InvalidateImmediately
+```
+
+Drops pending replies and blocks `Push` actions immediately when close
+ starts.
+
+##### `DrainBeforeCleanup`
+
+```gleam
+DrainBeforeCleanup
+```
+
+Allows in-flight replies and `Push` actions to complete until
+ `DrainFinished` or `CleanupFinished` is supplied.
 
 <div class="api-entry-anchor" id="api-type-closereason" aria-hidden="true"></div>
 
@@ -166,7 +386,41 @@ pub type CloseReason {
 }
 ```
 
-Logical channel/connection closure reason.
+Reason a channel or connection closed.
+
+#### Constructors
+
+##### `Normal`
+
+```gleam
+Normal
+```
+
+Expected client leave, duplicate-join replacement, or clean close.
+
+##### `Shutdown`
+
+```gleam
+Shutdown
+```
+
+The host is shutting down.
+
+##### `HeartbeatTimeout`
+
+```gleam
+HeartbeatTimeout
+```
+
+Connection exceeded its heartbeat deadline without receiving a heartbeat.
+
+##### `Fault`
+
+```gleam
+Fault(String)
+```
+
+A host or protocol failure, with a description supplied by its caller.
 
 <div class="api-entry-anchor" id="api-type-config" aria-hidden="true"></div>
 
@@ -176,7 +430,68 @@ Logical channel/connection closure reason.
 pub type Config
 ```
 
-Validated resource limits. Payload byte admission remains the host's job.
+Protocol limits and dispatch rules for a connection.
+
+ Construct with `config` and adjust with `with_limits` or the individual
+ `with_*` builders.
+
+<div class="api-entry-anchor" id="api-type-configlimit" aria-hidden="true"></div>
+
+### `ConfigLimit`
+
+```gleam
+pub type ConfigLimit {
+  MaxTopicBytes
+  MaxEventBytes
+  MaxChannels
+  MaxPending
+  HeartbeatTimeoutMilliseconds
+}
+```
+
+Identifies which limit failed validation in `InvalidConfig`.
+
+#### Constructors
+
+##### `MaxTopicBytes`
+
+```gleam
+MaxTopicBytes
+```
+
+Maximum UTF-8 byte length of a topic name.
+
+##### `MaxEventBytes`
+
+```gleam
+MaxEventBytes
+```
+
+Maximum UTF-8 bytes in an inbound application event name.
+
+##### `MaxChannels`
+
+```gleam
+MaxChannels
+```
+
+Maximum retained channel instances, including cleanup barriers.
+
+##### `MaxPending`
+
+```gleam
+MaxPending
+```
+
+Maximum combined pending joins and in-flight reply capabilities.
+
+##### `HeartbeatTimeoutMilliseconds`
+
+```gleam
+HeartbeatTimeoutMilliseconds
+```
+
+Maximum time between heartbeats, in milliseconds.
 
 <div class="api-entry-anchor" id="api-type-connection" aria-hidden="true"></div>
 
@@ -186,7 +501,7 @@ Validated resource limits. Payload byte admission remains the host's job.
 pub type Connection
 ```
 
-Trusted connection identity.
+Opaque identity of a single protocol connection, scoped by its epoch label.
 
 <div class="api-entry-anchor" id="api-type-decoded" aria-hidden="true"></div>
 
@@ -197,26 +512,75 @@ pub type Decoded {
   Join(
     topic: String,
     payload: dynamic.Dynamic,
-    join_ref: option.Option(String),
-    ref: option.Option(String)
+    join_reference: option.Option(String),
+    reference: option.Option(String)
   )
   Message(
     topic: String,
     event: String,
     payload: dynamic.Dynamic,
-    join_ref: option.Option(String),
-    ref: option.Option(String)
+    join_reference: option.Option(String),
+    reference: option.Option(String)
   )
   Leave(
     topic: String,
-    join_ref: option.Option(String),
-    ref: option.Option(String)
+    join_reference: option.Option(String),
+    reference: option.Option(String)
   )
-  Heartbeat(ref: option.Option(String))
+  Heartbeat(reference: option.Option(String))
 }
 ```
 
 Codec-normalized inbound frames. Framing and rate limiting stay in the host.
+
+#### Constructors
+
+##### `Join`
+
+```gleam
+Join(
+  topic: String,
+  payload: dynamic.Dynamic,
+  join_reference: option.Option(String),
+  reference: option.Option(String)
+)
+```
+
+Request to join `topic` with an arbitrary decoded `payload`.
+
+##### `Message`
+
+```gleam
+Message(
+  topic: String,
+  event: String,
+  payload: dynamic.Dynamic,
+  join_reference: option.Option(String),
+  reference: option.Option(String)
+)
+```
+
+Application event delivered to an established channel on `topic`.
+
+##### `Leave`
+
+```gleam
+Leave(
+  topic: String,
+  join_reference: option.Option(String),
+  reference: option.Option(String)
+)
+```
+
+A request to leave a topic.
+
+##### `Heartbeat`
+
+```gleam
+Heartbeat(reference: option.Option(String))
+```
+
+A connection heartbeat that refreshes the deadline and receives a reply.
 
 <div class="api-entry-anchor" id="api-type-error" aria-hidden="true"></div>
 
@@ -224,7 +588,10 @@ Codec-normalized inbound frames. Framing and rate limiting stay in the host.
 
 ```gleam
 pub type Error {
-  InvalidConfig
+  InvalidConfig(
+    limit: ConfigLimit,
+    value: Int
+  )
   InvalidIdentity
   InvalidClock
   CounterExhausted
@@ -234,7 +601,72 @@ pub type Error {
 }
 ```
 
-A rejected transition commits no state or actions.
+Errors returned by configuration, state construction, stepping, and
+ snapshot operations.
+
+#### Constructors
+
+##### `InvalidConfig`
+
+```gleam
+InvalidConfig(
+  limit: ConfigLimit,
+  value: Int
+)
+```
+
+A configuration limit fell outside its valid safe-integer range.
+
+##### `InvalidIdentity`
+
+```gleam
+InvalidIdentity
+```
+
+The connection `epoch` was empty or exceeded 256 UTF-8 bytes.
+
+##### `InvalidClock`
+
+```gleam
+InvalidClock
+```
+
+A timestamp, elapsed duration, or computed deadline was invalid, moved
+ backward relative to the last heartbeat, or overflowed the safe-integer
+ range.
+
+##### `CounterExhausted`
+
+```gleam
+CounterExhausted
+```
+
+The monotonic channel or operation sequence counter reached the safe
+ integer ceiling.
+
+##### `InvalidSnapshot`
+
+```gleam
+InvalidSnapshot
+```
+
+The snapshot JSON was malformed or violated state invariants.
+
+##### `UnsupportedVersion`
+
+```gleam
+UnsupportedVersion(Int)
+```
+
+The snapshot declares an unsupported version; carries that version number.
+
+##### `SnapshotTooLarge`
+
+```gleam
+SnapshotTooLarge
+```
+
+The serialized or input snapshot exceeded 1 MiB (`1_048_576` bytes).
 
 <div class="api-entry-anchor" id="api-type-input" aria-hidden="true"></div>
 
@@ -244,25 +676,25 @@ A rejected transition commits no state or actions.
 pub type Input {
   Receive(Decoded)
   AcceptJoin(
-    operation: Operation,
+    operation: Operation(JoinKind),
     payload: json.Json,
     close_mode: CloseMode
   )
   RejectJoin(
-    operation: Operation,
+    operation: Operation(JoinKind),
     payload: json.Json
   )
-  CallbackFinished(operation: Operation)
+  CallbackFinished(operation: Operation(JoinKind))
   AdmissionFinished(
-    operation: Operation,
+    operation: Operation(AdmissionKind),
     accepted: Bool
   )
   Reply(
-    operation: Operation,
+    operation: Operation(ReplyKind),
     status: Status,
     payload: json.Json
   )
-  Discard(operation: Operation)
+  Discard(operation: Operation(ReplyKind))
   Push(
     channel: Channel,
     event: String,
@@ -273,10 +705,10 @@ pub type Input {
     reason: CloseReason
   )
   DrainFinished(
-    operation: Operation,
+    operation: Operation(CleanupKind),
     reason: CloseReason
   )
-  CleanupFinished(operation: Operation)
+  CleanupFinished(operation: Operation(CleanupKind))
   CheckDeadline
   Disconnect(reason: CloseReason)
 }
@@ -286,26 +718,182 @@ A transition input. Stale capabilities and completions are successful no-ops.
 
 #### Constructors
 
-##### `DrainFinished`
+##### `Receive`
 
 ```gleam
-DrainFinished(
-  operation: Operation,
+Receive(Decoded)
+```
+
+Processes a decoded inbound client frame unless the connection is closing.
+
+##### `AcceptJoin`
+
+```gleam
+AcceptJoin(
+  operation: Operation(JoinKind),
+  payload: json.Json,
+  close_mode: CloseMode
+)
+```
+
+Authorizes a pending join and moves it to host admission with `close_mode`.
+
+##### `RejectJoin`
+
+```gleam
+RejectJoin(
+  operation: Operation(JoinKind),
+  payload: json.Json
+)
+```
+
+Rejects a pending join and sends `StatusError` with `payload`.
+
+##### `CallbackFinished`
+
+```gleam
+CallbackFinished(operation: Operation(JoinKind))
+```
+
+Signals that the host's join callback returned without accepting or
+ rejecting `operation`.
+
+ If `operation` is still authorizing, rejects it with
+ `{"reason":"join not acknowledged"}`. Ignored if already answered.
+
+##### `AdmissionFinished`
+
+```gleam
+AdmissionFinished(
+  operation: Operation(AdmissionKind),
+  accepted: Bool
+)
+```
+
+Reports whether host admission succeeded for a previously accepted join.
+
+ On `True`, establishes the channel and emits `Joined` plus the `StatusOk`
+ join reply. On `False`, removes the membership and disconnects the
+ connection with `Fault("admission_rejected")` without sending a join reply.
+
+##### `Reply`
+
+```gleam
+Reply(
+  operation: Operation(ReplyKind),
+  status: Status,
+  payload: json.Json
+)
+```
+
+Sends a `ReplyMessage` for a pending message operation and releases its
+ wire reference for reuse.
+
+##### `Discard`
+
+```gleam
+Discard(operation: Operation(ReplyKind))
+```
+
+Releases a pending reply capability without sending a reply frame.
+
+##### `Push`
+
+```gleam
+Push(
+  channel: Channel,
+  event: String,
+  payload: json.Json
+)
+```
+
+Send an unsolicited event to an instance that can still receive pushes.
+
+##### `BeginClose`
+
+```gleam
+BeginClose(
+  channel: Channel,
   reason: CloseReason
 )
 ```
 
-Finish committed work and retain its final close outcome for cleanup.
+Begins closing a single `channel` with `reason`.
+
+##### `DrainFinished`
+
+```gleam
+DrainFinished(
+  operation: Operation(CleanupKind),
+  reason: CloseReason
+)
+```
+
+Signals that draining finished during `DrainBeforeCleanup`, dropping any
+ remaining pending replies, blocking further pushes, and recording `reason`
+ as the terminal close reason.
+
+##### `CleanupFinished`
+
+```gleam
+CleanupFinished(operation: Operation(CleanupKind))
+```
+
+Completes channel cleanup, emits `TerminalMessage`, and starts any queued
+ duplicate-join replacement or finishes a pending connection close.
+
+##### `CheckDeadline`
+
+```gleam
+CheckDeadline
+```
+
+Checks the heartbeat deadline against `now_milliseconds` and disconnects
+ with `HeartbeatTimeout` when the deadline has been reached.
+
+##### `Disconnect`
+
+```gleam
+Disconnect(reason: CloseReason)
+```
+
+Begins disconnecting the connection and closing all memberships in sorted
+ topic order.
+
+<div class="api-entry-anchor" id="api-type-joinkind" aria-hidden="true"></div>
+
+### `JoinKind`
+
+```gleam
+pub type JoinKind {
+  JoinKind
+}
+```
+
+Phantom kind tag for a pending join authorization operation.
+
+#### Constructors
+
+##### `JoinKind`
+
+```gleam
+JoinKind
+```
+
+Marks a join-authorization capability.
 
 <div class="api-entry-anchor" id="api-type-operation" aria-hidden="true"></div>
 
 ### `Operation`
 
 ```gleam
-pub type Operation
+pub type Operation(a)
 ```
 
-Single-use join, reply, admission or cleanup capability.
+Single-use capability token for a pending protocol operation of `kind`.
+
+ Bound to a specific `Channel` instance and monotonic sequence number. Return
+ the exact token from an `Action` in the matching `Input` variant.
 
 <div class="api-entry-anchor" id="api-type-outbound" aria-hidden="true"></div>
 
@@ -314,8 +902,8 @@ Single-use join, reply, admission or cleanup capability.
 ```gleam
 pub type Outbound {
   ReplyMessage(
-    join_ref: option.Option(String),
-    ref: option.Option(String),
+    join_reference: option.Option(String),
+    reference: option.Option(String),
     topic: String,
     status: Status,
     payload: json.Json
@@ -326,15 +914,86 @@ pub type Outbound {
     payload: json.Json
   )
   TerminalMessage(
-    join_ref: option.Option(String),
+    join_reference: option.Option(String),
     topic: String,
     reason: CloseReason
   )
-  HeartbeatReply(ref: option.Option(String))
+  HeartbeatReply(reference: option.Option(String))
 }
 ```
 
-Logical outbound messages, translated through the host's active codec.
+Outbound protocol messages emitted by `Send` actions for the host to encode.
+
+#### Constructors
+
+##### `ReplyMessage`
+
+```gleam
+ReplyMessage(
+  join_reference: option.Option(String),
+  reference: option.Option(String),
+  topic: String,
+  status: Status,
+  payload: json.Json
+)
+```
+
+Reply to a join, leave, or client message reference.
+
+##### `PushMessage`
+
+```gleam
+PushMessage(
+  topic: String,
+  event: String,
+  payload: json.Json
+)
+```
+
+Server-initiated event pushed to an active or draining channel.
+
+##### `TerminalMessage`
+
+```gleam
+TerminalMessage(
+  join_reference: option.Option(String),
+  topic: String,
+  reason: CloseReason
+)
+```
+
+Final close or error frame emitted once a channel finishes cleanup or is
+ lost during snapshot restore.
+
+##### `HeartbeatReply`
+
+```gleam
+HeartbeatReply(reference: option.Option(String))
+```
+
+Reply to an inbound `Heartbeat` frame.
+
+<div class="api-entry-anchor" id="api-type-replykind" aria-hidden="true"></div>
+
+### `ReplyKind`
+
+```gleam
+pub type ReplyKind {
+  ReplyKind
+}
+```
+
+Phantom kind tag for a pending client message reply operation.
+
+#### Constructors
+
+##### `ReplyKind`
+
+```gleam
+ReplyKind
+```
+
+Marks an application reply/discard capability.
 
 <div class="api-entry-anchor" id="api-type-state" aria-hidden="true"></div>
 
@@ -344,7 +1003,10 @@ Logical outbound messages, translated through the host's active codec.
 pub type State
 ```
 
-Per-connection protocol state. Contains no host resources or app models.
+Opaque state for one protocol connection.
+
+ Create with `new` or reconstruct from a snapshot with `restore`, then
+ advance with `step`.
 
 <div class="api-entry-anchor" id="api-type-status" aria-hidden="true"></div>
 
@@ -357,7 +1019,25 @@ pub type Status {
 }
 ```
 
-Reply status before framing.
+Reply status sent to clients in `ReplyMessage` frames.
+
+#### Constructors
+
+##### `StatusOk`
+
+```gleam
+StatusOk
+```
+
+Operation succeeded (`"ok"` on the wire).
+
+##### `StatusError`
+
+```gleam
+StatusError
+```
+
+Operation failed (`"error"` on the wire).
 
 <div class="api-entry-anchor" id="api-type-validationerror" aria-hidden="true"></div>
 
@@ -370,7 +1050,25 @@ pub type ValidationError {
 }
 ```
 
-Shared validation errors, translated by beryl's existing public helpers.
+Errors returned when validating a topic, topic pattern, or event name.
+
+#### Constructors
+
+##### `EmptyTopic`
+
+```gleam
+EmptyTopic
+```
+
+The topic or pattern string was empty.
+
+##### `InvalidFormat`
+
+```gleam
+InvalidFormat(String)
+```
+
+The topic, pattern, or event violates syntax rules; carries the reason.
 
 ## Functions
 
@@ -385,7 +1083,10 @@ pub fn can_join(
 ) -> Bool
 ```
 
-Whether a new join can fit, accounting for same-topic replacement.
+Returns `True` if `topic` can start a join without exceeding `max_channels`.
+
+ Replacing an existing membership on `topic` is permitted even when the
+ connection is already at `max_channels`.
 
 <div class="api-entry-anchor" id="api-function-can_push" aria-hidden="true"></div>
 
@@ -398,7 +1099,11 @@ pub fn can_push(
 ) -> Bool
 ```
 
-Whether pushes/committed worker replies can still target this instance.
+Returns `True` if `Push` actions on `channel` are currently permitted.
+
+ Returns `True` while `channel` is established or while it is closing under
+ `DrainBeforeCleanup` before `DrainFinished`. Returns `False` during
+ authorization, admission, immediate-invalidation close, or after cleanup.
 
 <div class="api-entry-anchor" id="api-function-channel" aria-hidden="true"></div>
 
@@ -411,7 +1116,11 @@ pub fn channel(
 ) -> Result(Channel, Nil)
 ```
 
-Current established channel, excluding channels whose close has begun.
+Returns the active `Channel` for `topic` only when its membership is in the
+ established phase.
+
+ Returns `Error(Nil)` if `topic` is authorizing, admitting, closing, or not
+ joined.
 
 <div class="api-entry-anchor" id="api-function-close_reason" aria-hidden="true"></div>
 
@@ -421,7 +1130,8 @@ Current established channel, excluding channels whose close has begun.
 pub fn close_reason(State) -> option.Option(CloseReason)
 ```
 
-The connection's teardown reason, once teardown begins.
+Returns the connection's close reason once `Disconnect` or a fatal fault
+ begins closing it, or `None` while the connection is open.
 
 <div class="api-entry-anchor" id="api-function-config" aria-hidden="true"></div>
 
@@ -431,8 +1141,15 @@ The connection's teardown reason, once teardown begins.
 pub fn config() -> Config
 ```
 
-Default limits: 256 topic bytes, 64 event bytes, 1000 channels, 1024
- pending application operations and a 60-second heartbeat timeout.
+Returns the default protocol configuration.
+
+ Defaults:
+ - `max_topic_bytes`: `256`
+ - `max_event_bytes`: `64`
+ - `max_channels`: `1000`
+ - `max_pending`: `1024`
+ - `heartbeat_timeout_milliseconds`: `60_000`
+ - `topicless_events`: `False`
 
 <div class="api-entry-anchor" id="api-function-connection" aria-hidden="true"></div>
 
@@ -442,7 +1159,7 @@ Default limits: 256 topic bytes, 64 event bytes, 1000 channels, 1024
 pub fn connection(State) -> Connection
 ```
 
-The connection identity, for host-owned indexes.
+Returns the opaque `Connection` identity for `state`.
 
 <div class="api-entry-anchor" id="api-function-describe_error" aria-hidden="true"></div>
 
@@ -452,7 +1169,7 @@ The connection identity, for host-owned indexes.
 pub fn describe_error(Error) -> String
 ```
 
-Describe a rejected transition without application data.
+Formats an `Error` as a human-readable diagnostic message.
 
 <div class="api-entry-anchor" id="api-function-event_allowed" aria-hidden="true"></div>
 
@@ -465,7 +1182,8 @@ pub fn event_allowed(
 ) -> Bool
 ```
 
-Shared inbound event check for hosts with existing configuration types.
+Returns `True` if `event` passes `validate_event`, does not start with
+ `"phx_"`, and its UTF-8 byte length is at most `max_bytes`.
 
 <div class="api-entry-anchor" id="api-function-export" aria-hidden="true"></div>
 
@@ -478,22 +1196,28 @@ pub fn export(
 ) -> Result(String, Error)
 ```
 
-Export bounded version-1 JSON, without callbacks, application payloads or
- clock-origin timestamps. Save a trusted wall-clock checkpoint beside this
- string in the host attachment envelope.
+Serializes `state` into a version `1` JSON snapshot at `now_milliseconds`.
 
-<div class="api-entry-anchor" id="api-function-instance_ref" aria-hidden="true"></div>
+ Records remaining heartbeat time relative to `now_milliseconds` so `restore`
+ can rebase the deadline onto a new monotonic clock. Returns
+ `Error(InvalidClock)` if `now_milliseconds` is out of range or precedes the
+ last heartbeat, and `Error(SnapshotTooLarge)` if the JSON output exceeds
+ 1 MiB (`1_048_576` bytes).
 
-### `instance_ref`
+<div class="api-entry-anchor" id="api-function-instance_reference" aria-hidden="true"></div>
+
+### `instance_reference`
 
 ```gleam
-pub fn instance_ref(
+pub fn instance_reference(
   State,
   String
 ) -> option.Option(String)
 ```
 
-Wire reference for an instance, including one awaiting host cleanup.
+Returns the wire `join_reference` for any current membership on `topic`
+ across all phases (authorizing, admitting, established, or closing), or
+ `None` if `topic` has no membership or no join reference.
 
 <div class="api-entry-anchor" id="api-function-join_wire_key" aria-hidden="true"></div>
 
@@ -502,24 +1226,28 @@ Wire reference for an instance, including one awaiting host cleanup.
 ```gleam
 pub fn join_wire_key(
   State,
-  Operation
+  Operation(JoinKind)
 ) -> Result(#(String, option.Option(String), option.Option(String)), Nil)
 ```
 
-Wire metadata for a host's join-handle wrapper, never for capability lookup.
+Returns `#(topic, join_reference, message_reference)` for a pending join
+ `operation` while its membership is authorizing or admitting.
 
-<div class="api-entry-anchor" id="api-function-joined_ref" aria-hidden="true"></div>
+ Returns `Error(Nil)` once the join completes, is rejected, or is superseded.
 
-### `joined_ref`
+<div class="api-entry-anchor" id="api-function-joined_reference" aria-hidden="true"></div>
+
+### `joined_reference`
 
 ```gleam
-pub fn joined_ref(
+pub fn joined_reference(
   State,
   String
 ) -> option.Option(String)
 ```
 
-Current channel's wire join reference. Missing references are not identities.
+Returns the client's wire `join_reference` for `topic` when the channel is
+ established, or `None` otherwise.
 
 <div class="api-entry-anchor" id="api-function-new" aria-hidden="true"></div>
 
@@ -533,7 +1261,24 @@ pub fn new(
 ) -> Result(State, Error)
 ```
 
-Start a connection. The host must issue a new unique epoch on reconnect.
+Creates a new protocol `State` for a connection identified by `epoch`.
+
+ `epoch` must be non-empty and at most 256 UTF-8 bytes; otherwise returns
+ `Error(InvalidIdentity)`. `now_milliseconds` sets the initial heartbeat
+ clock baseline and must leave room for the configured heartbeat deadline
+ within the safe-integer range; otherwise returns `Error(InvalidClock)`.
+ Negative monotonic clock origins are valid.
+
+ #### Examples
+
+ ```gleam
+ import beryl_protocol
+
+ let assert Ok(config) =
+   beryl_protocol.config()
+   |> beryl_protocol.with_heartbeat_timeout(30_000)
+ let assert Ok(_state) = beryl_protocol.new(config, "conn-1", 1000)
+ ```
 
 <div class="api-entry-anchor" id="api-function-next_deadline" aria-hidden="true"></div>
 
@@ -543,7 +1288,8 @@ Start a connection. The host must issue a new unique epoch on reconnect.
 pub fn next_deadline(State) -> option.Option(Int)
 ```
 
-The next required timer instant. Expiry is strictly after the timeout.
+Returns the monotonic millisecond timestamp when the connection expires due
+ to a missed heartbeat, or `None` once the connection is closing or closed.
 
 <div class="api-entry-anchor" id="api-function-pending_cleanup" aria-hidden="true"></div>
 
@@ -553,10 +1299,11 @@ The next required timer instant. Expiry is strictly after the timeout.
 pub fn pending_cleanup(
   State,
   String
-) -> Result(Operation, Nil)
+) -> Result(Operation(CleanupKind), Nil)
 ```
 
-Retrieve the current generation-scoped cleanup barrier.
+Returns the pending cleanup `Operation(CleanupKind)` for `topic` while its
+ membership is closing, or `Error(Nil)` otherwise.
 
 <div class="api-entry-anchor" id="api-function-pending_count" aria-hidden="true"></div>
 
@@ -566,7 +1313,8 @@ Retrieve the current generation-scoped cleanup barrier.
 pub fn pending_count(State) -> Int
 ```
 
-Number of retained join/reply operations; host byte limits are independent.
+Returns the total count of pending joins (authorizing or admitting) plus
+ in-flight reply capabilities currently tracked by `state`.
 
 <div class="api-entry-anchor" id="api-function-pending_join" aria-hidden="true"></div>
 
@@ -576,10 +1324,11 @@ Number of retained join/reply operations; host byte limits are independent.
 pub fn pending_join(
   State,
   String
-) -> Result(#(Channel, Operation), Nil)
+) -> Result(#(Channel, Operation(JoinKind)), Nil)
 ```
 
-Retrieve the outstanding authorization handle for a host callback.
+Returns the `(channel, operation)` pair for a topic currently awaiting join
+ authorization, or `Error(Nil)` if `topic` is not in the authorizing phase.
 
 <div class="api-entry-anchor" id="api-function-push_channel" aria-hidden="true"></div>
 
@@ -592,7 +1341,10 @@ pub fn push_channel(
 ) -> Result(Channel, Nil)
 ```
 
-A push-capable instance, including a draining worker.
+Returns the `Channel` for `topic` if `can_push` is `True` for it.
+
+ Succeeds for established channels and for closing channels configured with
+ `DrainBeforeCleanup` until `DrainFinished` or `CleanupFinished` runs.
 
 <div class="api-entry-anchor" id="api-function-reply_pending" aria-hidden="true"></div>
 
@@ -601,11 +1353,12 @@ A push-capable instance, including a draining worker.
 ```gleam
 pub fn reply_pending(
   State,
-  Operation
+  Operation(ReplyKind)
 ) -> Bool
 ```
 
-Whether a reply operation is still live.
+Returns `True` if `operation` still refers to an unanswered reply
+ capability in `state`.
 
 <div class="api-entry-anchor" id="api-function-reply_wire_key" aria-hidden="true"></div>
 
@@ -614,12 +1367,13 @@ Whether a reply operation is still live.
 ```gleam
 pub fn reply_wire_key(
   State,
-  Operation
+  Operation(ReplyKind)
 ) -> Result(#(String, option.Option(String), option.Option(String)), Nil)
 ```
 
-Wire metadata for a host's backwards-compatible public handle wrapper.
- These fields are not the operation's identity.
+Returns `#(topic, join_reference, Some(message_reference))` for an
+ unanswered reply `operation`, or `Error(Nil)` if already answered,
+ discarded, or invalidated by channel close.
 
 <div class="api-entry-anchor" id="api-function-reserved_topic" aria-hidden="true"></div>
 
@@ -629,7 +1383,10 @@ Wire metadata for a host's backwards-compatible public handle wrapper.
 pub fn reserved_topic(String) -> Bool
 ```
 
-Whether the topic is reserved for beryl's host machinery.
+Returns `True` if `topic` uses the reserved `"beryl:"` prefix.
+
+ Inbound client joins to reserved topics are rejected with
+ `{"reason":"invalid_topic"}` before application dispatch.
 
 <div class="api-entry-anchor" id="api-function-resolve_topic" aria-hidden="true"></div>
 
@@ -642,7 +1399,12 @@ pub fn resolve_topic(
 ) -> String
 ```
 
-Resolve an opt-in topicless event without guessing between channels.
+Resolves an empty `requested` topic to the sole established topic when
+ `topicless_events` is enabled in `Config`.
+
+ Returns `requested` unchanged when `requested` is non-empty, when
+ `topicless_events` is disabled, or when zero or more than one topic is
+ established.
 
 <div class="api-entry-anchor" id="api-function-restore" aria-hidden="true"></div>
 
@@ -656,28 +1418,51 @@ pub fn restore(
 ) -> Result(#(State, List(Action)), Error)
 ```
 
-Restore using elapsed wall-clock milliseconds validated by the host. A
- backward or unavailable wall clock must close/reconnect, not resume.
+Reconstructs a `State` and recovery `Action` list from a JSON snapshot.
 
- Established channels without lost work retain their generation. Channels
- with unrecoverable authorization, replies or cleanup are invalidated and
- receive `phx_error`, requiring fresh authorization on rejoin. Counters never
- rewind. Rehydrate host authority before delivering another command.
+ Subtracts `elapsed_milliseconds` from the snapshot's remaining heartbeat
+ time and rebases the deadline onto `now_milliseconds`. Checks the 1 MiB size
+ limit first (`SnapshotTooLarge`), then the clock (`InvalidClock`), then the
+ schema version (`UnsupportedVersion`), and then full state invariants
+ (`InvalidSnapshot`).
 
-<div class="api-entry-anchor" id="api-function-stale_join_ref" aria-hidden="true"></div>
+ Established channels without in-flight replies survive intact with their
+ original `Channel` identity and `CloseMode`. Channels that were authorizing,
+ admitting, closing, or waiting on replies are dropped in sorted topic order
+ with a `TerminalMessage` for `Fault("work_lost")`, while monotonic
+ channel and operation counters are preserved. If the snapshot was already
+ closed, replays `CloseConnection(reason)` and `Deadline(None)`. If the
+ snapshot was mid-close, disconnects with `Fault("restore_during_close")`.
+ Otherwise checks whether the rebased heartbeat deadline has already passed.
 
-### `stale_join_ref`
+ #### Examples
+
+ ```gleam
+ import beryl_protocol
+
+ let assert Ok(initial) =
+   beryl_protocol.new(beryl_protocol.config(), "conn-snap", 1000)
+ let assert Ok(snapshot) = beryl_protocol.export(initial, 1500)
+ let assert Ok(#(_restored, _actions)) =
+   beryl_protocol.restore(snapshot, 200, 5000)
+ ```
+
+<div class="api-entry-anchor" id="api-function-stale_join_reference" aria-hidden="true"></div>
+
+### `stale_join_reference`
 
 ```gleam
-pub fn stale_join_ref(
+pub fn stale_join_reference(
   State,
   String,
   option.Option(String)
 ) -> Bool
 ```
 
-Preserve Phoenix's omitted-reference behavior: only two differing supplied
- references prove that a frame belongs to an old channel instance.
+Returns `True` when `sent` has a join reference that does not match the
+ current membership's `instance_reference` on `topic`.
+
+ An omitted (`None`) join reference is never considered stale.
 
 <div class="api-entry-anchor" id="api-function-step" aria-hidden="true"></div>
 
@@ -691,7 +1476,50 @@ pub fn step(
 ) -> Result(#(State, List(Action)), Error)
 ```
 
-Apply one input without clock reads, IO, global state, or host callbacks.
+Advances the protocol state machine by one `input` at `now_milliseconds`.
+
+ Returns `Ok(#(next_state, actions))` on success. While the connection is
+ not closed, the returned action list always ends with
+ `Deadline(next_deadline(next_state))`. Once closed, `step` is a no-op and
+ returns `Ok(#(state, []))`.
+
+ Returns `Error(InvalidClock)` if `now_milliseconds` cannot form a safe
+ deadline or moves backward on a `Heartbeat` frame. Returns
+ `Error(CounterExhausted)` if the channel or operation counter reaches the
+ safe-integer ceiling.
+
+ #### Examples
+
+ ```gleam
+ import beryl_protocol
+ import gleam/dynamic
+ import gleam/json
+ import gleam/option.{Some}
+
+ let assert Ok(state) =
+   beryl_protocol.new(beryl_protocol.config(), "conn-step", 1000)
+ let join =
+   beryl_protocol.Join(
+     topic: "room:lobby",
+     payload: dynamic.nil(),
+     join_reference: Some("1"),
+     reference: Some("1"),
+   )
+ let assert Ok(#(state, actions)) =
+   beryl_protocol.step(state, beryl_protocol.Receive(join), 1000)
+ let assert [beryl_protocol.DeliverJoin(_channel, op, _topic, _payload), ..] =
+   actions
+ let assert Ok(#(_state, _actions)) =
+   beryl_protocol.step(
+     state,
+     beryl_protocol.AcceptJoin(
+       op,
+       json.object([]),
+       beryl_protocol.InvalidateImmediately,
+     ),
+     1005,
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-topic_allowed" aria-hidden="true"></div>
 
@@ -704,7 +1532,8 @@ pub fn topic_allowed(
 ) -> Bool
 ```
 
-Shared inbound topic check for hosts with existing configuration types.
+Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+ is at most `max_bytes`.
 
 <div class="api-entry-anchor" id="api-function-topics" aria-hidden="true"></div>
 
@@ -714,7 +1543,7 @@ Shared inbound topic check for hosts with existing configuration types.
 pub fn topics(State) -> List(String)
 ```
 
-Sorted established topics, used for host delivery-index reconstruction.
+Returns the sorted list of topics with established memberships.
 
 <div class="api-entry-anchor" id="api-function-valid_event" aria-hidden="true"></div>
 
@@ -727,7 +1556,9 @@ pub fn valid_event(
 ) -> Bool
 ```
 
-Apply inbound application-event limits, including reserved `phx_` names.
+Returns `True` if `event` passes `validate_event`, does not start with
+ `"phx_"`, and its UTF-8 byte length does not exceed `config`'s
+ `max_event_bytes`.
 
 <div class="api-entry-anchor" id="api-function-valid_topic" aria-hidden="true"></div>
 
@@ -740,7 +1571,8 @@ pub fn valid_topic(
 ) -> Bool
 ```
 
-Apply inbound topic byte and syntax limits.
+Returns `True` if `topic` passes `validate_topic` and its UTF-8 byte length
+ does not exceed `config`'s `max_topic_bytes`.
 
 <div class="api-entry-anchor" id="api-function-validate_event" aria-hidden="true"></div>
 
@@ -750,7 +1582,11 @@ Apply inbound topic byte and syntax limits.
 pub fn validate_event(String) -> Result(String, ValidationError)
 ```
 
-Validate event syntax without adding protocol-only restrictions.
+Validates a protocol event name.
+
+ Rejects empty strings and C0/DEL/C1 control characters (`U+0000`–`U+001F`
+ and `U+007F`–`U+009F`). Allows `"phx_*"` names; use `valid_event` or
+ `event_allowed` to reject reserved Phoenix events and enforce byte limits.
 
 <div class="api-entry-anchor" id="api-function-validate_pattern" aria-hidden="true"></div>
 
@@ -760,7 +1596,11 @@ Validate event syntax without adding protocol-only restrictions.
 pub fn validate_pattern(String) -> Result(String, ValidationError)
 ```
 
-Validate pattern syntax without adding topic-only restrictions.
+Validates a topic pattern string such as `"room:*"` or `"*"`.
+
+ Rejects empty strings (`EmptyTopic`) and C0/DEL/C1 control characters
+ (`U+0000`–`U+001F` and `U+007F`–`U+009F`). Leading or trailing colons are
+ permitted in patterns.
 
 <div class="api-entry-anchor" id="api-function-validate_topic" aria-hidden="true"></div>
 
@@ -770,7 +1610,40 @@ Validate pattern syntax without adding topic-only restrictions.
 pub fn validate_topic(String) -> Result(String, ValidationError)
 ```
 
-Validate the syntax shared with beryl's public topic helper.
+Validates a concrete channel topic name.
+
+ Rejects empty strings (`EmptyTopic`), leading or trailing `":"` characters,
+ and C0/DEL/C1 control characters (`U+0000`–`U+001F` and `U+007F`–`U+009F`).
+ Does not check byte length or reserved `"beryl:"` prefixes; use
+ `valid_topic` and `reserved_topic` for policy checks.
+
+ #### Examples
+
+ ```gleam
+ import beryl_protocol
+
+ beryl_protocol.validate_topic("room:lobby")
+ // -> Ok("room:lobby")
+
+ beryl_protocol.validate_topic("")
+ // -> Error(beryl_protocol.EmptyTopic)
+ ```
+
+<div class="api-entry-anchor" id="api-function-with_heartbeat_timeout" aria-hidden="true"></div>
+
+### `with_heartbeat_timeout`
+
+```gleam
+pub fn with_heartbeat_timeout(
+  Config,
+  timeout_milliseconds: Int
+) -> Result(Config, Error)
+```
+
+Sets the heartbeat timeout duration in milliseconds.
+
+ Accepts `1` through `9_007_199_254_740_990`. The connection expires when
+ `now_milliseconds` reaches `last_heartbeat_milliseconds + timeout + 1`.
 
 <div class="api-entry-anchor" id="api-function-with_limits" aria-hidden="true"></div>
 
@@ -783,12 +1656,83 @@ pub fn with_limits(
   max_event_bytes: Int,
   max_channels: Int,
   max_pending: Int,
-  heartbeat_timeout_ms: Int
+  heartbeat_timeout_milliseconds: Int
 ) -> Result(Config, Error)
 ```
 
 Set finite limits. Pending operations include joins and deferred replies;
- cleanup barriers are bounded separately by the channel limit.
+ the channel limit caps cleanup barriers separately.
+
+ Topic and event byte limits must be 0..9_007_199_254_740_991. Channel and
+ pending-operation limits must be 1..9_007_199_254_740_991. The heartbeat
+ timeout must be 1..9_007_199_254_740_990 milliseconds. Invalid values return
+ `InvalidConfig` with the rejected limit and value.
+
+<div class="api-entry-anchor" id="api-function-with_max_channels" aria-hidden="true"></div>
+
+### `with_max_channels`
+
+```gleam
+pub fn with_max_channels(
+  Config,
+  max_channels: Int
+) -> Result(Config, Error)
+```
+
+Sets the maximum number of concurrent channel memberships per connection.
+
+ Accepts `1` through `9_007_199_254_740_991`. Preserves all other fields in
+ `config`.
+
+<div class="api-entry-anchor" id="api-function-with_max_event_bytes" aria-hidden="true"></div>
+
+### `with_max_event_bytes`
+
+```gleam
+pub fn with_max_event_bytes(
+  Config,
+  max_event_bytes: Int
+) -> Result(Config, Error)
+```
+
+Sets the maximum UTF-8 byte length allowed for event names.
+
+ Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+ `config`.
+
+<div class="api-entry-anchor" id="api-function-with_max_pending" aria-hidden="true"></div>
+
+### `with_max_pending`
+
+```gleam
+pub fn with_max_pending(
+  Config,
+  max_pending: Int
+) -> Result(Config, Error)
+```
+
+Sets the maximum combined number of pending joins and pending reply
+ operations per connection.
+
+ Accepts `1` through `9_007_199_254_740_991`. Exceeding this limit on an
+ incoming join or replyable message disconnects the connection with
+ `Fault("pending_capacity")`.
+
+<div class="api-entry-anchor" id="api-function-with_max_topic_bytes" aria-hidden="true"></div>
+
+### `with_max_topic_bytes`
+
+```gleam
+pub fn with_max_topic_bytes(
+  Config,
+  max_topic_bytes: Int
+) -> Result(Config, Error)
+```
+
+Sets the maximum UTF-8 byte length allowed for topic names.
+
+ Accepts `0` through `9_007_199_254_740_991`. Preserves all other fields in
+ `config`.
 
 <div class="api-entry-anchor" id="api-function-with_topicless_events" aria-hidden="true"></div>
 
@@ -801,4 +1745,9 @@ pub fn with_topicless_events(
 ) -> Config
 ```
 
-Enable topicless application events only when exactly one channel is joined.
+Enables or disables resolving an empty `""` message topic to the sole
+ established channel on a connection.
+
+ When enabled and the connection has exactly one established channel,
+ `resolve_topic` maps `""` to that channel's topic. With zero or multiple
+ established channels, `""` stays unresolved.

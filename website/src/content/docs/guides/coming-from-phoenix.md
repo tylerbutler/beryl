@@ -9,6 +9,14 @@ protocol as Phoenix Channels (`phx_join`, refs, heartbeats,
 changes. The server programming model is different. This page compares the
 two systems.
 
+To see the client work, run the
+[official Phoenix Channels chat tutorial on beryl](/examples/#official-phoenix-tutorial-on-beryl).
+The existing chatrooms server serves it at `http://localhost:8001/phoenix`.
+Its official Phoenix client joins `room:lobby`, pushes `new_msg` with `{body}`,
+and receives broadcasts without an adapter or serializer override.
+Only the endpoint and browser import setup change. This demonstrates Channels
+over WebSockets, not LiveView or all Phoenix features.
+
 beryl gives you two layers, and Phoenix maps onto both:
 
 - **`beryl/channel`, the channel layer:** This is the closest match and the
@@ -25,43 +33,31 @@ and heartbeats. Both use the Phoenix JSON array format when configured with
 
 ## Compare processes and state
 
-In Phoenix, the framework owns the router and process tree. You define a
-routing table in the socket module, such as
-`channel "room:*", RoomChannel`. Phoenix starts **one channel process for each
-joined topic**. It calls `join`, `handle_in`, `handle_info`, and `terminate`.
-Each callback receives channel state in `socket.assigns`, which is a map of
-atoms to untyped terms.
+In Phoenix, you declare a routing table in the socket module (such as
+`channel "room:*", RoomChannel`), and the framework starts **one channel
+process per joined topic**, running `join`, `handle_in`, `handle_info`, and
+`terminate` over an untyped `socket.assigns` map.
 
-beryl starts **one socket actor for each connected socket** and, with the
-channel layer, **one worker process for each joined topic**, as Phoenix does.
-A separate router actor maintains the socket and topic indexes. The socket
-actor owns the connection: protocol state, heartbeats, refs, subscriptions,
-presence bookkeeping, and every frame write. Each channel runs its callbacks
-in its own worker and has a private state value of your type. Raw dispatch has
-no handler table and no workers: one `update` receives every event for the
-socket as `socket.Input(msg)`, and one `model` stores its state.
+beryl starts **one socket actor per connected socket** alongside a router actor
+that tracks socket and topic indexes. With `beryl/channel`, each joined topic
+also runs in its own worker process with a private typed state value, matching
+Phoenix's per-topic isolation so a slow callback delays only its own topic
+while the socket actor waits for `join` during startup. With raw dispatch,
+there are no topic workers: a single `update` function handles every
+`socket.Input(msg)` for that socket over one `model`.
 
-Each joined topic has a separate process, as in Phoenix. Workers on one socket
-run concurrently, so a slow callback delays only its own topic. beryl does not
-define an order between different topics on one socket. The worker runs `join`
-during startup. The socket actor waits for it, as the Phoenix socket waits for
-`join/3`.
-
-beryl also catches callback panics. A `join` panic rejects that join. An
-`on_message` or `on_info` panic closes that topic and still runs
-`on_terminate`. An `on_terminate` panic discards that callback's actions. The
-runtime still completes the close. If a worker stops unexpectedly, the runtime
-closes its topic with `phx_error` and does not run `on_terminate`. Similarly,
-a Phoenix channel crash skips `terminate/2`. See
-[callback panics](/guides/channels/#when-callbacks-panic).
+beryl catches callback panics and isolates the close to the affected join or
+topic, and an unexpected worker exit skips `on_terminate` just as a Phoenix
+channel crash skips `terminate/2`. See
+[When callbacks panic](/guides/error-handling/#when-callbacks-panic).
 
 ## Phoenix-to-beryl comparison
 
 | Phoenix | beryl channel layer (`beryl/channel`) | beryl raw dispatch (`beryl`) |
 | --- | --- | --- |
-| `socket "/socket", UserSocket` in the Endpoint | `beryl_mist` / `beryl_ewe` mounted on your HTTP server | same |
+| `socket "/socket", UserSocket` in the Endpoint | `beryl_ewe` or `beryl_mist` mounted on your HTTP server | same |
 | `UserSocket.connect(params, socket)` | transport `on_connect`; request data reaches `join` as `context.seed` | `init(info)`; request data is in `info.seed` |
-| `channel "room:*", RoomChannel` routing table | the handler list passed to `channel.child_spec` | topic pattern match in `update`, with `beryl/topic` helpers |
+| `channel "room:*", RoomChannel` routing table | the handler list passed to `channel.supervised` | topic pattern match in `update`, with `beryl/topic` helpers |
 | One channel process per joined topic | one socket actor per connection and one worker process per joined topic, each with its own private state | one socket actor and one `model` per connection, covering all its topics |
 | `socket.assigns` + `assign/3` | the channel's own `state` type, returned from each callback | your `model`, returned from each `update` |
 | `join/3` callback | the handler's `join` callback | `socket.Join(topic, payload, reference)` |
@@ -69,7 +65,7 @@ a Phoenix channel crash skips `terminate/2`. See
 | `{:error, %{reason: ...}}` | `channel.reject(reason)` | `socket.RejectJoin(reference, reason)` |
 | `handle_in/3` | `channel.on_message` | `socket.Message(topic, event, payload, reference)` |
 | `{:reply, {:ok, payload}, socket}` | `channel.reply_ok(message.reply, payload)` / `channel.reply_error(message.reply, payload)` action | `socket.ReplyOk(reference, payload)` / `socket.ReplyError(reference, payload)` |
-| `{:noreply, socket}` (no later reply) | `channel.next(state, [channel.discard_reply(message.reply)])` | `socket.DiscardReply(reference)` when a reply reference is present |
+| `{:noreply, socket}` (no later reply) | `channel.next(state, [channel.discard_reply(message.reply)])` | `socket.discard_reply(reference)` |
 | `socket_ref/1` + `Phoenix.Channel.reply/2` (reply later) | keep `Option(ReplyReference)` in the channel's state and call `reply_ok` from a later active callback | store the `ReplyReference` in your model, `socket.ReplyOk` from a later `update` turn |
 | `push(socket, event, payload)` | `channel.push(event, payload)` action | `socket.Push(topic, event, payload)` effect |
 | `broadcast!/3` | `channel.broadcast(event, payload)` action | `socket.Broadcast(topic, event, payload)` effect |
@@ -81,8 +77,8 @@ a Phoenix channel crash skips `terminate/2`. See
 | ending the whole socket | use raw dispatch | `socket.Stop(reason)` |
 | `MyAppWeb.Endpoint.broadcast/3` from anywhere | `beryl.broadcast(sockets, topic, event, payload)` | same |
 | `Phoenix.PubSub` | `beryl/pubsub`, also built on `pg` | same |
-| `Phoenix.Presence.track/3` / `untrack/3` | `channel.presence_track(key, meta)` / `channel.presence_untrack(key)` actions | `socket.PresenceTrack(topic, key, meta)` / `socket.PresenceUntrack(topic, key)` effects |
-| `Phoenix.Presence.update/4` | repeat `channel.presence_track(key, meta)`; for standalone refs, `presence.update(handle, ref, meta)` | repeat `socket.PresenceTrack(topic, key, meta)`; for standalone refs, `presence.update(handle, ref, meta)` |
+| `Phoenix.Presence.track/3` / `untrack/3` | `channel.presence_track(key, metadata)` / `channel.presence_untrack(key)` actions | `socket.PresenceTrack(topic, key, metadata)` / `socket.PresenceUntrack(topic, key)` effects |
+| `Phoenix.Presence.update/4` | repeat `channel.presence_track(key, metadata)`; for standalone references, `presence.update(handle, reference, metadata)` | repeat `socket.PresenceTrack(topic, key, metadata)`; for standalone references, `presence.update(handle, reference, metadata)` |
 | `push(socket, "presence_state", Presence.list(socket))` | `channel.push_presence("presence_state", presence_wire.encode_state)` | `socket.PushPresence(topic, "presence_state", presence_wire.encode_state)` |
 | `intercept` / `handle_out` | no equivalent; create payloads before `broadcast`, or use `push` for one socket | no equivalent; use the same approach |
 
@@ -176,7 +172,7 @@ topic on every effect:
 ```gleam
 import beryl/socket
 import gleam/json
-import gleam/option.{None, Some}
+import gleam/option.{Some}
 
 pub type Message {
   Tick(Int)
@@ -208,14 +204,11 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
     socket.Message(topic, "typing", _payload, reference) ->
       socket.Next(model, [
         socket.BroadcastFrom(topic, "typing", json.object([])),
-        ..case reference {
-          Some(reference) -> [socket.DiscardReply(reference)]
-          None -> []
-        }
+        ..socket.discard_reply(reference)
       ])
 
-    socket.Message(_, _, _, Some(reference)) ->
-      socket.Next(model, [socket.DiscardReply(reference)])
+    socket.Message(_, _, _, reference) ->
+      socket.Next(model, socket.discard_reply(reference))
 
     socket.Info(Tick(at)) ->
       socket.Next(model, [
@@ -226,42 +219,39 @@ fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
         ),
       ])
 
-    socket.Join(..)
-    | socket.Message(_, _, _, None)
-    | socket.Binary(..)
-    | socket.Closed(..) ->
+    socket.Join(..) | socket.Binary(..) | socket.Closed(..) ->
       socket.Next(model, [])
   }
 }
 ```
 
-Both beryl APIs differ from Phoenix in these ways:
+Both beryl APIs differ from Phoenix in four key ways:
 
-- **Pending replies consume capacity.** `channel.stay` and `channel.next` do
-  not release references on their own. Discard a reference if you will not answer it, or
-  keep it in state for a later reply. The default channel message callback
-  discards references.
-- **Side effects are values.** Phoenix callbacks call `push` and
-  `broadcast_from!`. A beryl callback returns a list. The runtime applies the
-  list in order after the turn. List order is wire order, so an acknowledgment
-  before a push reaches the client first.
-- **Join acknowledgments are explicit and fail closed.** Phoenix infers the
-  acknowledgment from the `join/3` return value. In beryl, return
-  `accept` or `reject` from the channel layer. In raw dispatch, return
-  `AcceptJoin` or `RejectJoin`. The runtime rejects an unanswered join. The
-  channel layer rejects an unmatched topic with
-  `{"reason": "unmatched topic"}`.
-- **Server-side messages are typed.** Phoenix's `handle_info` receives any
-  term. The channel layer's `on_info` receives *this channel's* own `info`
-  type, delivered through the `channel.Sender(info)` in `JoinContext.self`.
-  Raw dispatch's `Info(msg)` wraps the socket's `msg` type. beryl keeps the
-  value typed and records which join owns it. If that join closes or the topic
-  joins again, beryl drops the message instead of delivering it to the wrong
-  join.
+- **Pending replies consume capacity.** Because `channel.stay` and
+  `channel.next` never release references automatically, you must either
+  discard a reference you will not answer or store it in state for a later
+  reply (the default channel message callback discards references).
+- **Side effects are ordered values.** Instead of calling imperative `push`
+  and `broadcast_from!` functions, a beryl callback returns a list that the
+  runtime applies in order after the turn. Because one socket actor writes
+  every frame for that WebSocket connection in list order, a join
+  acknowledgment goes out on the wire ahead of any follow-up push (and arrives
+  first on an intact connection).
+- **Join acknowledgments are explicit and fail closed.** Rather than inferring
+  an acknowledgment from `join/3`, you return `channel.accept` or
+  `channel.reject` (or `AcceptJoin` / `RejectJoin` in raw dispatch); an
+  unanswered join is rejected, and the channel layer rejects unmatched topics
+  with `{"reason": "unmatched topic"}`.
+- **Server-side messages are typed and scoped.** Phoenix's `handle_info`
+  receives any Erlang term, whereas a channel's `on_info` receives only that
+  channel's own `info` type delivered via `JoinContext.self` (and raw
+  `Info(msg)` wraps the socket's `msg` type). beryl tracks which join owns a
+  sender and drops stale deliveries if that join closes or rejoins.
 
 ## Assigns become a typed state value
 
-`socket.assigns` is a map; a channel's state is a record you define:
+Where Phoenix stores state in an untyped `socket.assigns` map, a beryl channel
+uses a Gleam record you define:
 
 ```gleam
 type State {
@@ -269,16 +259,16 @@ type State {
 }
 ```
 
-There is no `assign/3`: a callback returns the next state directly, for example
-with `channel.next(State(..state, joined_at: now), actions)`. Because
-the channel keeps its state type private, two channels in the same handler
-table can use unrelated state types. The compiler still checks every field
-access.
+Instead of calling `assign/3`, each callback returns the updated state directly
+(for example with `channel.next(State(..state, joined_at: now), actions)`).
+Because every channel keeps its state type private, unrelated channels in the
+same handler table can use completely different state types while the compiler
+still checks every field access.
 
 ## Replace the `:after_join` self-send
 
-The common Phoenix pattern sends itself a message so tracking happens after the
-join is acknowledged:
+A common Phoenix idiom sends `:after_join` to `self()` so presence tracking
+runs after Phoenix sends the join reply:
 
 ```elixir
 def handle_info(:after_join, socket) do
@@ -288,9 +278,9 @@ def handle_info(:after_join, socket) do
 end
 ```
 
-You do not need the self-send. `channel.with_actions` attaches actions to the
-accepted join. The runtime applies them after the acknowledgment, when the
-socket has joined the topic:
+In beryl, you can skip the self-send altogether by attaching follow-up actions
+with `channel.with_actions`, which the runtime applies in list order right
+after sending the join acknowledgment:
 
 ```gleam
 channel.accept(state)
@@ -303,14 +293,14 @@ channel.accept(state)
 ])
 ```
 
-Snapshot actions encode when they are applied, so `presence_state` already
-includes the `presence_track` ahead of it. The same holds in raw dispatch,
-where the effects go in one list after `AcceptJoin`. Presence mutations are
-asynchronous in the runtime: this socket resumes in order after the mutation,
-while other sockets may continue in the meantime.
+Because snapshot actions encode at the moment they run, `presence_state`
+already includes the `presence_track` right before it (the same holds when you
+place raw effects in one list after `AcceptJoin`). Presence mutations run
+asynchronously in the runtime: this socket pauses to preserve its own action
+order while other sockets keep progressing.
 
-Phoenix's `terminate/2` maps to `channel.on_terminate`, which returns actions.
-This keeps a leave announcement and updated roster inside the channel:
+Phoenix's `terminate/2` maps to `channel.on_terminate`, which returns closing
+actions so leave announcements and roster updates stay inside the channel:
 
 ```gleam
 |> channel.on_terminate(fn(state: State, _reason) {
@@ -322,45 +312,43 @@ This keeps a leave announcement and updated roster inside the channel:
 ```
 
 The closing phase allows broadcasts, presence untracking, and presence
-broadcasts; active-only pushes, replies, and presence tracking do not
-type-check there. See
+broadcasts, while active-only pushes, replies, and presence tracking are
+rejected at compile time. See
 [Handle channel termination](/guides/channels/#handle-channel-termination).
 
 The wire payloads (`presence_state`, `presence_diff`) match Phoenix Presence's
-shapes. See the [Presence guide](/guides/presence/) for setup and cross-node
+format; see the [Presence guide](/guides/presence/) for setup and cross-node
 replication.
 
 ## Broadcast from outside a socket
 
 From a controller or background job, Phoenix uses
 `MyAppWeb.Endpoint.broadcast("room:lobby", "notice", %{})`. In beryl, call
-`beryl.broadcast` with the `Sockets` handle from `channel.child_spec` or
-`beryl.child_spec`:
+`beryl.broadcast` with the `Sockets` handle returned by `channel.supervised` or
+`beryl.supervised`:
 
 ```gleam
 beryl.broadcast(sockets, "room:lobby", "notice", json.object([]))
 ```
 
-With PubSub configured, `beryl.broadcast` distributes across the cluster, the
-same way `Endpoint.broadcast` rides `Phoenix.PubSub`.
+When PubSub is configured, `beryl.broadcast` distributes across the cluster in
+the same way `Endpoint.broadcast` rides `Phoenix.PubSub`.
 
-This is also how a channel sends to **another** topic. Channel actions apply
-only to their own topic, and the `Sockets` handle becomes available after
-`child_spec` returns. An application that sends across topics can keep the
-handle in a small actor and call it from channel callbacks.
-That actor is the layer's `Endpoint.broadcast/3`; see
+You can also use `beryl.broadcast` when a channel needs to send to **another**
+topic. Because channel actions apply only to their own topic and the `Sockets`
+handle is created after `supervised` returns, hold the handle in a small actor
+and call it from channel callbacks as your layer's equivalent to
+`Endpoint.broadcast/3`; see
 [When to use raw dispatch or another process](/guides/channels/#when-to-use-raw-dispatch-or-another-process).
 
-To message one specific channel (Phoenix: `send(channel_pid, msg)`), keep the
-`channel.Sender(info)` from `JoinContext.self` and call `channel.notify`. The
-message arrives as a typed `on_info` call. With raw dispatch, keep the
-`socket.Sender(msg)` from `ConnectInfo.self` and call `socket.notify`.
+To message one specific channel (Phoenix: `send(channel_pid, msg)`), store the
+`channel.Sender(info)` from `JoinContext.self` and call `channel.notify` so the
+value arrives in `on_info`, or with raw dispatch store `ConnectInfo.self` and
+call `socket.notify`.
 
 ## Next steps
 
-- [Channels](/guides/channels/): build handlers with private state and callbacks
-- [Raw Dispatch](/guides/dispatch/): route socket events and order effects
-- [Choose an API](/choosing-an-api/): compare channels and raw dispatch
-- [WebSocket Transport](/guides/websocket/): connect beryl to Mist
-- [Presence](/guides/presence/): track users and synchronize nodes
-- [PubSub](/guides/pubsub/): publish to subscribers through Erlang `pg`
+- [Channel handlers](/guides/channels/): build handlers with private state, actions, and callbacks
+- [Choose an API](/choosing-an-api/): compare channel handlers and raw dispatch
+- [WebSocket transport](/guides/websocket/): mount Ewe or Mist for Phoenix clients
+- [Presence](/guides/presence/): add `with_presence` and cross-node replication

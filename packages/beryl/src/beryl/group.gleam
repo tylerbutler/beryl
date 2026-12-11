@@ -1,32 +1,55 @@
-//// Topic groups
+//// Named channel groups for fanning out broadcasts across sets of topics.
 ////
-//// Groups organize topics for broadcasts to several topics at once, such as
-//// every channel in a team or a system-wide notification.
+//// Start a group registry under an OTP supervisor with `supervised` or
+//// `supervised_with_config`, manage memberships with `create`, `delete`,
+//// `add`, `remove`, `topics`, and `list_groups`, and broadcast to all topics
+//// in a group with `broadcast`.
 ////
 //// Groups are independent of the beryl runtime and run under your
 //// application's supervision tree.
 ////
+//// `Groups` handles are bound to the BEAM node where they were created; calls
+//// made from another node return `Error(GroupCallFailed(CallUnavailable))`.
+////
 //// ## Example
 ////
 //// ```gleam
-//// let #(groups, groups_specification) = group.child_spec()
-//// let assert Ok(_root) =
-////   static_supervisor.new(static_supervisor.OneForOne)
-////   |> static_supervisor.add(groups_specification)
-////   |> static_supervisor.start()
-//// let assert Ok(Nil) = group.create(groups, "team:engineering")
-//// let assert Ok(Nil) = group.add(groups, "team:engineering", "room:frontend")
-//// let assert Ok(Nil) = group.add(groups, "team:engineering", "room:backend")
-//// group.broadcast(groups, channels, "team:engineering", "announce", payload)
+//// import beryl
+//// import beryl/group
+//// import gleam/json
+//// import gleam/otp/static_supervisor
+////
+//// pub fn announce(sockets: beryl.Sockets) -> Nil {
+////   let #(groups, groups_spec) = group.supervised()
+////   let assert Ok(_sup) =
+////     static_supervisor.new(static_supervisor.OneForOne)
+////     |> static_supervisor.add(groups_spec)
+////     |> static_supervisor.start()
+////
+////   let assert Ok(Nil) = group.create(groups, "public")
+////   let assert Ok(Nil) = group.add(groups, "public", "room:general")
+////   let assert Ok(Nil) = group.add(groups, "public", "room:random")
+////   let assert Ok(Nil) =
+////     group.broadcast(
+////       groups,
+////       sockets,
+////       "public",
+////       "announcement",
+////       json.object([#("text", json.string("Welcome"))]),
+////     )
+////   Nil
+//// }
 //// ```
 
 import beryl
 import beryl/error
+import beryl/internal
 import beryl/overload
+import beryl/pubsub_native
+import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Subject}
 import gleam/json
-import gleam/list
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
@@ -39,40 +62,52 @@ import gleam/set.{type Set}
 ///
 /// ## Node affinity
 ///
-/// The stable registered subject is resolved on the caller's node. Keep a
+/// The handle's origin is checked before resolving its registered subject. Keep a
 /// `Groups` handle on the node where its child specification runs. Calls from
 /// another BEAM node cannot reach the owning actor. All public operations,
 /// including `broadcast`, return a typed call failure if the actor is
 /// unavailable or the call times out.
 pub opaque type Groups {
-  Groups(subject: Subject(Message), call_timeout_ms: Int)
+  Groups(origin: process.Pid, subject: Subject(Message), call_timeout_ms: Int)
 }
 
-/// Configuration for starting a groups actor.
+/// Opaque configuration for a `Groups` registry handle.
 ///
-/// Build configs with `default_config` and the `with_*` functions.
+/// Construct with `default_config` and adjust with `with_call_timeout`.
 pub opaque type Config {
   Config(call_timeout_ms: Int)
 }
 
-/// Errors from group operations.
+/// Errors returned by group registry management operations.
 pub type GroupError {
-  /// The group already exists.
+  /// A group with `name` already exists.
   GroupAlreadyExists(name: String)
-  /// The group was not found.
+  /// No group with `name` exists.
   GroupNotFound(name: String)
-  /// The actor was unavailable, exited, or did not reply in time.
+  /// The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
   GroupCallFailed(error.CallError)
 }
 
 /// A group lookup or one topic's local broadcast admission failed.
 pub type BroadcastError {
+  /// Fetching the group's topics failed before broadcasting began.
   GroupLookupFailed(GroupError)
-  /// Earlier topics were admitted; the failing topic and later topics were not.
-  BroadcastRejected(admitted_topics: Int, reason: overload.AdmissionError)
+  /// Earlier topics were admitted to the router, not necessarily received by clients.
+  /// The rejected topic and remaining topics were not admitted. `remaining_topics`
+  /// preserves the original traversal order and excludes `rejected_topic`.
+  BroadcastRejected(
+    /// Number of topics admitted before the rejection.
+    admitted_topics: Int,
+    /// Topic whose broadcast was rejected.
+    rejected_topic: String,
+    /// Topics not yet attempted after `rejected_topic`.
+    remaining_topics: List(String),
+    /// Admission error returned by `beryl.broadcast`.
+    reason: overload.AdmissionError,
+  )
 }
 
-/// Messages that the groups actor handles.
+/// Opaque message type handled by the supervised `Groups` actor.
 pub opaque type Message {
   Create(name: String, reply: Subject(Result(Nil, GroupError)))
   Delete(name: String, reply: Subject(Result(Nil, GroupError)))
@@ -95,7 +130,7 @@ type State {
   State(groups: Dict(String, Set(String)))
 }
 
-/// Build a groups configuration with a 5-second actor call timeout.
+/// Returns the default `Groups` configuration with a `5000` ms call timeout.
 pub fn default_config() -> Config {
   Config(call_timeout_ms: 5000)
 }
@@ -106,8 +141,15 @@ pub fn default_config() -> Config {
 /// `list_groups`. These functions return `GroupCallFailed` if no reply arrives
 /// in time. The caller retains no monitor and receives no late reply.
 /// A timed-out mutation may still be applied.
-pub fn with_call_timeout(_config: Config, timeout_ms: Int) -> Config {
-  Config(call_timeout_ms: timeout_ms)
+///
+/// The supported range is 1..4_294_967_295 ms. Other values are retained in
+/// the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
+/// before constructing or sending a request.
+pub fn with_call_timeout(config: Config, timeout_milliseconds: Int) -> Config {
+  // Exhaustive destructuring makes new fields a compile-time obligation;
+  // record update warns when Config has only one field.
+  let Config(call_timeout_ms: _) = config
+  Config(call_timeout_ms: timeout_milliseconds)
 }
 
 /// Build the supervised groups actor with the default configuration.
@@ -116,20 +158,37 @@ pub fn with_call_timeout(_config: Config, timeout_ms: Int) -> Config {
 /// The returned handle is name-backed, so it reaches the replacement actor
 /// after a supervised restart. Group definitions are in-memory state and are
 /// reset by a restart.
-pub fn child_spec() -> #(
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/group
+/// import gleam/otp/static_supervisor
+///
+/// let #(groups, groups_spec) = group.supervised()
+/// let assert Ok(_supervisor) =
+///   static_supervisor.new(static_supervisor.OneForOne)
+///   |> static_supervisor.add(groups_spec)
+///   |> static_supervisor.start()
+/// ```
+pub fn supervised() -> #(
   Groups,
   supervision.ChildSpecification(Subject(Message)),
 ) {
-  child_spec_with_config(default_config())
+  supervised_with_config(default_config())
 }
 
-/// Build the supervised groups actor with a custom configuration.
-pub fn child_spec_with_config(
+/// Builds a `Groups` handle and OTP worker child specification using `config`.
+///
+/// The handle resolves the actor by a freshly generated process name, so it
+/// remains valid across supervisor restarts on the same node.
+pub fn supervised_with_config(
   config: Config,
 ) -> #(Groups, supervision.ChildSpecification(Subject(Message))) {
   let name = process.new_name("beryl_groups")
   #(
     Groups(
+      origin: process.self(),
       subject: process.named_subject(name),
       call_timeout_ms: config.call_timeout_ms,
     ),
@@ -137,12 +196,15 @@ pub fn child_spec_with_config(
   )
 }
 
+/// Starts an unsupervised `Groups` actor with `default_config()` for tests and
+/// internal callers.
 @internal
 pub fn start() -> Result(Groups, actor.StartError) {
   let name = process.new_name("beryl_groups")
   start_named(name)
   |> result.map(fn(_started) {
     Groups(
+      origin: process.self(),
       subject: process.named_subject(name),
       call_timeout_ms: default_config().call_timeout_ms,
     )
@@ -157,6 +219,7 @@ fn start_named(
   |> actor.start
 }
 
+/// Returns the named `Subject(Message)` backing `groups`.
 @internal
 pub fn subject(groups: Groups) -> Subject(Message) {
   groups.subject
@@ -178,6 +241,10 @@ fn call_operation(
   groups: Groups,
   request: fn(Subject(Result(reply, GroupError))) -> Message,
 ) -> Result(reply, GroupError) {
+  use <- bool.guard(
+    when: !pubsub_native.is_local_pid(groups.origin),
+    return: internal.result_error(GroupCallFailed(error.CallUnavailable)),
+  )
   call(groups.subject, groups.call_timeout_ms, request)
   |> result.map_error(GroupCallFailed)
   |> result.flatten
@@ -239,6 +306,10 @@ pub fn topics(
 /// Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
 /// configured call timeout (5 seconds by default).
 pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
+  use <- bool.guard(
+    when: !pubsub_native.is_local_pid(groups.origin),
+    return: internal.result_error(GroupCallFailed(error.CallUnavailable)),
+  )
   call(groups.subject, groups.call_timeout_ms, fn(reply) { ListGroups(reply) })
   |> result.map_error(GroupCallFailed)
 }
@@ -248,10 +319,34 @@ pub fn list_groups(groups: Groups) -> Result(List(String), GroupError) {
 /// This function sends the message to each topic through `beryl.broadcast`.
 /// The groups actor performs the topic lookup. The caller performs the
 /// fan-out. A missing group returns `GroupLookupFailed`. On admission failure,
-/// `BroadcastRejected` reports the number of earlier topics admitted. Those
-/// admissions remain valid; fan-out is not transactional.
+/// `BroadcastRejected` reports the number of earlier topics admitted, the rejected
+/// topic, and the not-yet-attempted topics from the original traversal. Those
+/// earlier admissions remain valid; fan-out is not transactional. To retry only
+/// the remainder, call `beryl.broadcast` for `[rejected_topic, ..remaining_topics]`
+/// with the same event and payload. Do not look up the group again: its membership
+/// may have changed, and retrying the full group can duplicate earlier admissions.
+///
+/// Success means router admission, not receipt by clients. An empty group succeeds.
 ///
 /// Actor-call failures are returned inside `GroupLookupFailed`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/group
+/// import gleam/json
+///
+/// let assert Ok(Nil) = group.create(groups, "alerts")
+/// let assert Ok(Nil) = group.add(groups, "alerts", "room:ops")
+/// let assert Ok(Nil) =
+///   group.broadcast(
+///     groups,
+///     sockets,
+///     "alerts",
+///     "notice",
+///     json.object([#("severity", json.string("high"))]),
+///   )
+/// ```
 pub fn broadcast(
   groups: Groups,
   channels: beryl.Sockets,
@@ -262,7 +357,7 @@ pub fn broadcast(
   use topics <- result.try(
     topics(groups, group_name) |> result.map_error(GroupLookupFailed),
   )
-  broadcast_to_topics(topics, channels, event, payload)
+  broadcast_to_topics(set.to_list(topics), channels, event, payload, 0)
 }
 
 // ── Actor loop ──────────────────────────────────────────────────────────────
@@ -352,16 +447,20 @@ fn handle_message(
 }
 
 fn broadcast_to_topics(
-  topics: Set(String),
+  topics: List(String),
   channels: beryl.Sockets,
   event: String,
   payload: json.Json,
+  admitted: Int,
 ) -> Result(Nil, BroadcastError) {
-  set.to_list(topics)
-  |> list.try_fold(0, fn(admitted, topic) {
-    beryl.broadcast(channels, topic, event, payload)
-    |> result.map(fn(_) { admitted + 1 })
-    |> result.map_error(fn(error) { BroadcastRejected(admitted, error) })
-  })
-  |> result.map(fn(_) { Nil })
+  case topics {
+    [] -> Ok(Nil)
+    [topic, ..remaining] ->
+      case beryl.broadcast(channels, topic, event, payload) {
+        Ok(Nil) ->
+          broadcast_to_topics(remaining, channels, event, payload, admitted + 1)
+        Error(reason) ->
+          Error(BroadcastRejected(admitted, topic, remaining, reason))
+      }
+  }
 }

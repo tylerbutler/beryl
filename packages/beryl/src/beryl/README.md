@@ -20,14 +20,14 @@ internal module remains an implementation detail.
   `socket.gleam:ConnectInfo`, `socket.gleam:Sender`, `socket.gleam:empty_seed`,
   `socket.gleam:reply_ok`, `socket.gleam:notify`, `socket.gleam:queue_snapshot`).
 - `channel` provides typed `Handler`, `JoinContext`, `Message`, `Sender`,
-  phase-indexed `Action`, `JoinResult`, and `Next`. `handler` and `child_spec`
+  phase-indexed `Action`, `JoinResult`, and `Next`. `handler` and `supervised`
   register routes; `accept`/`reject` decide joins; `next`/`stay`/`close` decide
   updates. `on_message`, `on_info`, `on_presence`, and `on_terminate` install
   callbacks. Builders attach replies, actions, and presence. Action helpers
   cover pushes, broadcasts, replies/discard, and presence operations
   (`channel.gleam:Handler`, `channel.gleam:JoinContext`, `channel.gleam:Message`,
   `channel.gleam:Sender`, `channel.gleam:Action`, `channel.gleam:JoinResult`,
-  `channel.gleam:Next`, `channel.gleam:handler`, `channel.gleam:child_spec`,
+  `channel.gleam:Next`, `channel.gleam:handler`, `channel.gleam:supervised`,
   `channel.gleam:accept`, `channel.gleam:reject`, `channel.gleam:next`,
   `channel.gleam:stay`, `channel.gleam:close`, `channel.gleam:on_message`,
   `channel.gleam:on_info`, `channel.gleam:on_presence`,
@@ -38,11 +38,6 @@ internal module remains an implementation detail.
   `channel.gleam:discard_reply`, `channel.gleam:presence_track`,
   `channel.gleam:presence_untrack`, `channel.gleam:push_presence`,
   `channel.gleam:broadcast_presence`).
-- `bridge` forwards typed subject messages to a socket sender. `start`,
-  `subject`, `pid`, and `stop` operate on `Bridge`; `StartError` reports startup
-  failures (`bridge.gleam:Bridge`, `bridge.gleam:StartError`,
-  `bridge.gleam:start`, `bridge.gleam:subject`, `bridge.gleam:pid`,
-  `bridge.gleam:stop`).
 - `topic` provides `TopicPattern`, `parse_pattern`, `matches`, wildcard/ID
   extraction, segment helpers, and topic/pattern/event validation
   (`topic.gleam:TopicPattern`, `topic.gleam:parse_pattern`, `topic.gleam:matches`,
@@ -57,7 +52,7 @@ internal module remains an implementation detail.
 - `presence` defines opaque `Presence`, `Config`, `Diff`, and subscriptions,
   plus entries/events, `DiffScope`, and mutation errors. Configuration builders
   select PubSub, queue limits, telemetry, intervals, timeouts, and `on_diff`.
-  `child_spec`, `track`, `update`, `untrack`, `untrack_all`, `list`, `get_by_key`,
+  `supervised`, `track`, `update`, `untrack`, `untrack_all`, `list`, `get_by_key`,
   `count`, and `queue_snapshot` operate on the handle. Diff construction and
   accessors expose scope, topics, joins, and leaves
   (`presence.gleam:Presence`, `presence.gleam:Config`, `presence.gleam:Diff`,
@@ -67,7 +62,7 @@ internal module remains an implementation detail.
   `presence.gleam:with_pubsub`, `presence.gleam:with_queue_limits`,
   `presence.gleam:with_telemetry`, `presence.gleam:with_broadcast_interval`,
   `presence.gleam:with_call_timeout`, `presence.gleam:with_on_diff`,
-  `presence.gleam:child_spec`, `presence.gleam:track`, `presence.gleam:update`,
+  `presence.gleam:supervised`, `presence.gleam:track`, `presence.gleam:update`,
   `presence.gleam:untrack`, `presence.gleam:untrack_all`, `presence.gleam:list`,
   `presence.gleam:get_by_key`, `presence.gleam:count`,
   `presence.gleam:queue_snapshot`, `presence.gleam:diff`,
@@ -75,25 +70,25 @@ internal module remains an implementation detail.
   `presence.gleam:diff_joins`, `presence.gleam:diff_leaves`).
 - [Presence wire encoding](./presence/README.md) exposes `encode_diff` and
   `encode_state`, including the scope obligation for publishers.
-- `pubsub` exposes `PubSub`, `PubSubConfig`, `Message`, `PubSubFrom`,
-  `Subscriber`, and `PubSubError`; configuration/startup, join/leave/selecting,
+- `pubsub` exposes `Pubsub`, `PubsubConfig`, `Message`, `PubsubFrom`,
+  `Subscriber`, and `PubsubError`; configuration/startup, join/leave/selecting,
   cluster/local broadcasts, sender exclusion, and subscriber queries
-  (`pubsub.gleam:PubSub`, `pubsub.gleam:PubSubConfig`, `pubsub.gleam:Message`,
-  `pubsub.gleam:PubSubFrom`, `pubsub.gleam:Subscriber`,
-  `pubsub.gleam:PubSubError`, `pubsub.gleam:describe_error`,
+  (`pubsub.gleam:Pubsub`, `pubsub.gleam:PubsubConfig`, `pubsub.gleam:Message`,
+  `pubsub.gleam:PubsubFrom`, `pubsub.gleam:Subscriber`,
+  `pubsub.gleam:PubsubError`, `pubsub.gleam:describe_error`,
   `pubsub.gleam:default_config`, `pubsub.gleam:config_with_scope`,
   `pubsub.gleam:start`, `pubsub.gleam:subscriber`, `pubsub.gleam:join`,
   `pubsub.gleam:leave`, `pubsub.gleam:selecting`, `pubsub.gleam:broadcast`,
   `pubsub.gleam:broadcast_from`, `pubsub.gleam:broadcast_from_socket`,
   `pubsub.gleam:local_broadcast`, `pubsub.gleam:subscribers`,
   `pubsub.gleam:subscriber_count`).
-- `group` exposes in-memory `Groups`, configuration, and errors; `child_spec`,
-  `child_spec_with_config`, `create`, `delete`, `add`, `remove`, `topics`,
+- `group` exposes in-memory `Groups`, configuration, and errors; `supervised`,
+  `supervised_with_config`, `create`, `delete`, `add`, `remove`, `topics`,
   `list_groups`, and `broadcast` manage named sets of topics
   (`group.gleam:Groups`, `group.gleam:Config`, `group.gleam:GroupError`,
   `group.gleam:BroadcastError`, `group.gleam:default_config`,
-  `group.gleam:with_call_timeout`, `group.gleam:child_spec`,
-  `group.gleam:child_spec_with_config`, `group.gleam:create`,
+  `group.gleam:with_call_timeout`, `group.gleam:supervised`,
+  `group.gleam:supervised_with_config`, `group.gleam:create`,
   `group.gleam:delete`, `group.gleam:add`, `group.gleam:remove`,
   `group.gleam:topics`, `group.gleam:list_groups`, `group.gleam:broadcast`).
 - `snapshot` exposes `Snapshot`, `SnapshotError`, `get`, queue occupancy, and
@@ -113,7 +108,7 @@ internal module remains an implementation detail.
   `error.gleam:CallError`, `error.gleam:OperationFailure`,
   `error.gleam:StartFailure`, `error.gleam:describe_operation_failure`,
   `error.gleam:describe_call_error`, `error.gleam:describe_start_failure`,
-  `error.gleam:from_actor_start_error`).
+  `error.gleam:actor_start_error_to_start_failure`).
 
 ### Transport and encoding
 
@@ -155,12 +150,12 @@ internal module remains an implementation detail.
   frame/byte capacity (`connection_limit.gleam:acquire_optional`,
   `connection_limit.gleam:bind_holder`, `atomic_token.gleam:claim_if_owner_alive`,
   `outbound_budget.gleam:reserve_and_send`).
-- `work_queue` wraps native bounded queues; `pubsub_membership` and
+- `work_queue` wraps native queues with capacity limits; `pubsub_membership` and
   `pubsub_native` reconcile local membership and pg readiness
   (`work_queue.gleam:publish`, `pubsub_membership.gleam:replay`,
   `pubsub_native.gleam:publish_readiness`).
 - `rate_limit` supplies caller-owned token buckets. `internal`, `log`, and
-  `telemetry` provide callback rescue, bounded diagnostics, and instrumentation
+  `telemetry` provide callback rescue, length-limited diagnostics, and instrumentation
   (`rate_limit.gleam:take`, `internal.gleam:rescue`, `log.gleam:field`,
   `telemetry.gleam:execute`).
 
@@ -181,6 +176,15 @@ internal module remains an implementation detail.
   reservations remain charged after dequeue until release. Closing admission
   preserves already-reserved work for draining (`socket.gleam:notify`,
   `channel.gleam:notify`, `work_queue.gleam:publish`, `work_queue.gleam:close`).
+- The router indexes both socket-actor and admission-owner monitors by socket
+  ID. Each admitted actor also owns a reverse set of indexed topics. The
+  router updates that set and the forward subscriber index in the same turn.
+  Removal sweeps only the actor's remaining topics, including missing leaves;
+  delayed joins from a removed actor fail the socket-ID/PID ownership check.
+  Unrelated actors and topics are not scanned during monitor lookup, removal,
+  or abnormal-disconnect membership counting (`runtime.gleam:SocketActorRef`,
+  `runtime.gleam:handle_router_socket_actor_down`,
+  `runtime.gleam:update_indexed_topics`, `runtime.gleam:remove_socket_actor`).
 - Presence handles are node-affine. `lattice_presence` owns the CRDT; beryl owns
   actor integration and per-topic ETS snapshots. `on_diff` runs before snapshot
   publication and cannot veto the mutation (`presence.gleam:Presence`,
@@ -191,7 +195,7 @@ internal module remains an implementation detail.
   (`presence.gleam:DiffScope`, `presence.gleam:untrack_all`).
 - PubSub's raw wire tuple is `(scope, topic, event, payload, from)`. A scope
   requires compatible payload representations across participants. Configure
-  scopes with bounded static names because Erlang atoms are not collected
+  scopes with a fixed set of static names because Erlang atoms are not collected
   (`pubsub.gleam:send_to_pid`, `pubsub.gleam:start`,
   `pubsub.gleam:config_with_scope`).
 - Membership recovery replays live owners' intent before publishing readiness.
@@ -226,9 +230,6 @@ internal module remains an implementation detail.
 - PubSub starts supervised scopes, updates pg membership, and sends raw process
   messages locally or across nodes (`pubsub.gleam:start`, `pubsub.gleam:join`,
   `pubsub.gleam:broadcast`, `pubsub_native.gleam:send`).
-- Bridge startup spawns a forwarding process and monitors its owner; callers
-  must stop it when the topic/socket ends (`bridge.gleam:start`,
-  `bridge.gleam:forward_loop`, `bridge.gleam:stop`).
 - Native queue/budget/limiter operations mutate ETS or atomic state. Diagnostics
   use palabres and telemetry FFI; host OTP Logger configuration stays host-owned
   (`work_queue.gleam:publish`, `outbound_budget.gleam:reserve_and_send`,

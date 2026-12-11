@@ -10,6 +10,20 @@ import unitest
 @external(erlang, "beryl_work_queue_race_test_ffi", "registry_races")
 fn target_registry_cas_races() -> Nil
 
+@external(erlang, "beryl_work_queue_race_test_ffi", "operation_evidence")
+fn operation_evidence() -> #(Int, Int, Int, Int, Int)
+
+@external(erlang, "beryl_work_queue_race_test_ffi", "selective_traversal_evidence")
+fn selective_traversal_evidence() -> #(Int, Int, Int)
+
+@external(erlang, "beryl_work_queue_projection_test_ffi", "run")
+fn scalar_projection_regressions() -> Nil
+
+/// Exercise native projections and age metadata across queue lifecycle changes.
+pub fn scalar_projection_regressions_test() -> Nil {
+  scalar_projection_regressions()
+}
+
 @external(erlang, "beryl_test_process_ffi", "queue_ledger_bytes")
 fn queue_ledger_bytes(queue: work_queue.Queue(message)) -> Int
 
@@ -17,6 +31,111 @@ fn queue_ledger_bytes(queue: work_queue.Queue(message)) -> Int
 pub fn target_registry_cas_races_test() -> Nil {
   use <- unitest.tag("serial")
   target_registry_cas_races()
+}
+
+/// Count CAS attempts, collection scans, and predicate calls in the real source.
+pub fn hot_path_operation_counts_test() -> Nil {
+  use <- unitest.tag("serial")
+  operation_evidence() |> should.equal(#(0, 0, 0, 0, 1000))
+}
+
+/// Successful selective takes must not traverse the skipped prefix.
+pub fn selective_success_traversal_counts_test() -> Nil {
+  use <- unitest.tag("serial")
+  selective_traversal_evidence() |> should.equal(#(300, 0, 0))
+}
+
+pub fn active_recovery_uses_the_typed_queue_boundary_test() -> Nil {
+  let scheduled = process.new_subject()
+  let completed = process.new_subject()
+  let queue =
+    work_queue.new_with_recovery(
+      overload.worker_limits(),
+      overload.WorkerQueue,
+      False,
+      fn() { Nil },
+      fn() { process.send_after(scheduled, 1, Nil) },
+    )
+  process.receive(scheduled, 0) |> should.equal(Error(Nil))
+  let _producer =
+    process.spawn_unlinked(fn() {
+      process.send(completed, work_queue.publish(queue, "published", 9))
+    })
+  let assert Ok(Ok(reservation)) = process.receive(completed, 1000)
+  process.receive(scheduled, 1000) |> should.equal(Ok(Nil))
+  // Recovery observes pending work and schedules one trailing tick.
+  work_queue.recover_active(queue)
+  work_queue.take(queue) |> should.equal(Ok(#(reservation, "published")))
+  work_queue.release(queue, reservation)
+  work_queue.take(queue) |> should.equal(Error(work_queue.Empty))
+  process.receive(scheduled, 1000) |> should.equal(Ok(Nil))
+  work_queue.recover_active(queue)
+  process.receive(scheduled, 0) |> should.equal(Error(Nil))
+  let assert Ok(empty) = work_queue.snapshot(queue)
+  empty.items |> should.equal(0)
+}
+
+pub fn stable_matching_keeps_new_eligible_work_and_its_wake_test() -> Nil {
+  let wakes = process.new_subject()
+  let inspected = process.new_subject()
+  let queue =
+    work_queue.new(overload.worker_limits(), overload.WorkerQueue, False, fn() {
+      process.send(wakes, Nil)
+    })
+  let eligible = fn(value) {
+    process.send(inspected, value)
+    value == 3
+  }
+  let assert Ok(first) = work_queue.publish(queue, 1, 0)
+  process.receive(wakes, 0) |> should.equal(Ok(Nil))
+  work_queue.take_matching_for(queue, ["worker"], eligible)
+  |> should.equal(Error(Nil))
+  process.receive(inspected, 0) |> should.equal(Ok(1))
+  let assert Ok(second) = work_queue.publish(queue, 2, 0)
+  process.receive(wakes, 0) |> should.equal(Ok(Nil))
+  work_queue.take_matching_for(queue, ["worker"], eligible)
+  |> should.equal(Error(Nil))
+  process.receive(inspected, 0) |> should.equal(Ok(2))
+  process.receive(inspected, 0) |> should.equal(Error(Nil))
+  let assert Ok(third) = work_queue.publish(queue, 3, 0)
+  process.receive(wakes, 0) |> should.equal(Ok(Nil))
+  work_queue.take_matching_for(queue, ["worker"], eligible)
+  |> should.equal(Ok(#(third, 3)))
+  process.receive(inspected, 0) |> should.equal(Ok(3))
+  work_queue.release(queue, third)
+  work_queue.take_matching_for(queue, ["worker"], eligible)
+  |> should.equal(Error(Nil))
+  process.receive(inspected, 0) |> should.equal(Error(Nil))
+  // A new suspension identity must inspect the old prefix again.
+  work_queue.take_matching_for(queue, ["replacement"], fn(value) { value == 2 })
+  |> should.equal(Ok(#(second, 2)))
+  work_queue.release(queue, second)
+  work_queue.take(queue) |> should.equal(Ok(#(first, 1)))
+  work_queue.release(queue, first)
+  work_queue.take(queue) |> should.equal(Error(work_queue.Empty))
+}
+
+pub fn matching_cursor_resets_after_pending_removal_and_generic_take_test() -> Nil {
+  let queue =
+    work_queue.new(overload.worker_limits(), overload.WorkerQueue, False, fn() {
+      Nil
+    })
+  let assert Ok(first) = work_queue.publish(queue, 1, 0)
+  let assert Ok(second) = work_queue.publish(queue, 2, 0)
+  work_queue.take_matching_for(queue, 0, fn(_) { False })
+  |> should.equal(Error(Nil))
+  work_queue.release(queue, first)
+  let assert Ok(third) = work_queue.publish(queue, 3, 0)
+  work_queue.take_matching_for(queue, 0, fn(_) { False })
+  |> should.equal(Error(Nil))
+  // Generic predicates may change on each call and must not use the cursor.
+  work_queue.take_matching(queue, fn(value) { value == 2 })
+  |> should.equal(Ok(#(second, 2)))
+  work_queue.release(queue, second)
+  work_queue.take_matching(queue, fn(value) { value == 3 })
+  |> should.equal(Ok(#(third, 3)))
+  work_queue.release(queue, third)
+  work_queue.take(queue) |> should.equal(Error(work_queue.Empty))
 }
 
 /// Idle target rows must not increase the data CAS ledger's serialized size.
@@ -163,6 +282,20 @@ pub fn closed_queue_drains_but_rejects_new_work_test() -> Nil {
   work_queue.close(queue)
   work_queue.publish(queue, 2, 0) |> should.equal(Error(overload.Closed))
   work_queue.take(queue) |> should.equal(Ok(#(reservation, 1)))
+}
+
+pub fn closed_queue_rejects_oversized_work_as_closed_test() -> Nil {
+  let assert Ok(limits) = overload.limits(items: 1, bytes: 8)
+  let queue = work_queue.new(limits, overload.WorkerQueue, False, fn() { Nil })
+  work_queue.publish(queue, "oversized", 9)
+  |> should.equal(Error(overload.ItemTooLarge(overload.WorkerQueue)))
+  work_queue.close(queue)
+  work_queue.publish(queue, "oversized", 9)
+  |> should.equal(Error(overload.Closed))
+  let assert Ok(snapshot) = work_queue.snapshot(queue)
+  snapshot.items |> should.equal(0)
+  snapshot.bytes |> should.equal(0)
+  work_queue.take(queue) |> should.equal(Error(work_queue.Empty))
 }
 
 pub fn normal_close_ignores_late_closed_then_records_overload_once_test() -> Nil {
@@ -468,6 +601,7 @@ pub fn concurrent_publication_obeys_both_limits_test() -> Nil {
   let assert Ok(snapshot) = work_queue.snapshot(queue)
   snapshot.items |> should.equal(6)
   snapshot.bytes |> should.equal(12)
+  snapshot.rejected |> should.equal(58)
   list.each(accepted, work_queue.release(queue, _))
   let assert Ok(empty) = work_queue.snapshot(queue)
   empty.items |> should.equal(0)

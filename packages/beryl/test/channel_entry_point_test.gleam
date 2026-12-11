@@ -1,11 +1,12 @@
 //// Coverage for the channel entry point: handler validation runs before
 //// anything is started, core errors are nested verbatim, and a
-//// `child_spec` system really dispatches once its supervisor is running.
+//// `supervised` system really dispatches once its supervisor is running.
 
 import beryl
 import beryl/channel
 import beryl/topic
 import beryl/wire
+import beryl_protocol as protocol
 import channel_dispatch_helper as helper
 import gleam/erlang/process
 import gleam/json
@@ -23,7 +24,7 @@ fn ok_handler(pattern: String) -> channel.Handler {
 // --- validation happens first ----------------------------------------------
 
 pub fn child_spec_rejects_an_invalid_pattern_before_building_test() -> Nil {
-  channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+  channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
     ok_handler("room:*"),
     ok_handler(""),
   ])
@@ -32,7 +33,7 @@ pub fn child_spec_rejects_an_invalid_pattern_before_building_test() -> Nil {
 
 pub fn child_spec_rejects_an_invalid_handler_table_test() -> Nil {
   let result =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       ok_handler("room:*"),
       ok_handler("room:*"),
     ])
@@ -44,17 +45,30 @@ pub fn child_spec_rejects_an_invalid_handler_table_test() -> Nil {
 pub fn child_spec_nests_the_core_config_error_verbatim_test() -> Nil {
   let config =
     beryl.config(wire.phoenix_codec())
-    |> beryl.with_heartbeat(timeout_ms: 1)
+    |> beryl.with_heartbeat(timeout_milliseconds: 1)
 
-  channel.child_spec(config, handlers: [ok_handler("room:*")])
+  channel.supervised(config, handlers: [ok_handler("room:*")])
   |> should.equal(Error(channel.InvalidConfig(beryl.HeartbeatTimeoutTooLow(2))))
+}
+
+pub fn child_spec_rejects_translated_protocol_limits_before_start_test() -> Nil {
+  let config =
+    beryl.config(wire.phoenix_codec())
+    |> beryl.with_max_topic_length(9_007_199_254_740_992)
+  let expected =
+    beryl.InvalidProtocolConfig(protocol.InvalidConfig(
+      protocol.MaxTopicBytes,
+      9_007_199_254_740_992,
+    ))
+  channel.supervised(config, handlers: [ok_handler("room:*")])
+  |> should.equal(Error(channel.InvalidConfig(expected)))
 }
 
 // --- a supervised system dispatches ----------------------------------------
 
 pub fn child_spec_dispatches_once_its_supervisor_runs_test() -> Nil {
   let assert Ok(#(channels, child_specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       ok_handler("room:*"),
     ])
     as "the handler table and config are valid"
@@ -85,7 +99,7 @@ pub fn child_spec_runs_the_same_lifecycle_through_both_supervised_paths_test() -
     ])
 
   let assert Ok(#(channels, child_specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       lifecycle_handler(supervised),
     ])
     as "the handler table and config are valid"
@@ -103,7 +117,7 @@ pub fn child_spec_runs_the_same_lifecycle_through_both_supervised_paths_test() -
 }
 
 /// Join, exchange a message, then disconnect — the whole lifecycle, as a
-/// list of the frame shapes it produced.
+/// list of the frame formats it produced.
 fn drive_lifecycle(channels: beryl.Sockets) -> List(String) {
   let frames = helper.connect(channels, "s1")
   helper.join(channels, "s1", "room:a", "jr-1", "r-1")

@@ -8,15 +8,36 @@
 import app_test_helper
 import beryl
 import beryl/connection_limit
+import beryl/endpoint
+import beryl/overload
 import beryl/socket
 import beryl/transport
 import beryl/wire
+import beryl_heirloom as heirloom
+import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/list
 import gleam/option
+import gleam/otp/actor
+import gleam/otp/static_supervisor
+import gleam/otp/supervision
 import gleeunit/should
 import test_helper
 import unitest
+
+type CheckpointValue
+
+type CheckpointTable =
+  heirloom.Table(String, CheckpointValue)
+
+@external(erlang, "beryl_supervisor_test_ffi", "connection_limit_checkpoint_table")
+fn checkpoint_table(limiter: process.Pid) -> Result(CheckpointTable, Nil)
+
+@external(erlang, "beryl_supervisor_test_ffi", "checkpoint_manager_sync")
+fn checkpoint_manager_sync(manager: process.Pid) -> Nil
+
+@external(erlang, "beryl_connection_limit_test_ffi", "checkpoint_boundary")
+fn checkpoint_boundary(table: CheckpointTable, mode: String) -> Nil
 
 fn start_with_limit(max_connections: Int) -> beryl.Sockets {
   let assert Ok(channels) =
@@ -48,6 +69,250 @@ fn start_with_rate(
       },
     )
   channels
+}
+
+fn kill_fixture(pid: process.Pid) -> Nil {
+  let monitor = process.monitor(pid)
+  process.unlink(pid)
+  process.kill(pid)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(_) { Nil })
+  |> process.selector_receive(2000)
+  |> should.equal(Ok(Nil))
+}
+
+fn with_checkpoint_manager(
+  action: fn(process.Subject(connection_limit.CheckpointMessage), process.Pid) ->
+    Nil,
+) -> Nil {
+  let name = process.new_name("checkpoint_manager_fixture")
+  let assert Ok(supervisor) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(
+      supervision.worker(fn() {
+        connection_limit.start_checkpoint_manager(name)
+      }),
+    )
+    |> static_supervisor.start()
+  let manager = process.named_subject(name)
+  let assert Ok(owner) = process.subject_owner(manager)
+  action(manager, owner)
+  kill_fixture(supervisor.pid)
+  test_helper.wait_until(fn() { !process.is_alive(owner) }, 2000, 1)
+}
+
+fn receive_checkpoint(manager: process.Pid) -> #(CheckpointTable, Bool) {
+  let assert Ok(Ok(heirloom.Transfer(table, previous_owner, established))) =
+    process.new_selector()
+    |> heirloom.select_transfers(decode.bool, fn(transfer) { transfer })
+    |> process.selector_receive(1000)
+  previous_owner |> should.equal(manager)
+  heirloom.owner(table) |> should.equal(Ok(process.self()))
+  #(table, established)
+}
+
+fn empty_checkpoint_holder(
+  manager: process.Subject(connection_limit.CheckpointMessage),
+  owner: process.Pid,
+  established: Bool,
+) -> #(process.Pid, CheckpointTable) {
+  let ready = process.new_subject()
+  let holder =
+    process.spawn(fn() {
+      connection_limit.claim_checkpoint(manager, process.self())
+      let #(table, fresh) = receive_checkpoint(owner)
+      fresh |> should.be_false
+      let assert Ok(Nil) = heirloom.set_heir(table, owner, established)
+      process.send(ready, table)
+      process.sleep_forever()
+    })
+  let assert Ok(table) = process.receive(ready, 1000)
+  #(holder, table)
+}
+
+pub fn checkpoint_claim_before_transfer_receives_table_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  use manager, owner <- with_checkpoint_manager
+  let #(holder, original) = empty_checkpoint_holder(manager, owner, False)
+  connection_limit.claim_checkpoint(manager, process.self())
+  checkpoint_manager_sync(owner)
+  heirloom.owner(original) |> should.equal(Ok(holder))
+  kill_fixture(holder)
+  let #(table, established) = receive_checkpoint(owner)
+  table |> should.equal(original)
+  established |> should.be_false
+  let assert Ok(Nil) = heirloom.give_away(table, owner, False)
+  checkpoint_manager_sync(owner)
+}
+
+pub fn dead_pending_checkpoint_claim_does_not_strand_table_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  use manager, owner <- with_checkpoint_manager
+  let #(holder, original) = empty_checkpoint_holder(manager, owner, False)
+  let claimant = process.spawn(fn() { process.sleep_forever() })
+  connection_limit.claim_checkpoint(manager, claimant)
+  checkpoint_manager_sync(owner)
+  kill_fixture(claimant)
+  connection_limit.claim_checkpoint(manager, process.self())
+  checkpoint_manager_sync(owner)
+  kill_fixture(holder)
+  let #(table, _) = receive_checkpoint(owner)
+  table |> should.equal(original)
+  let assert Ok(Nil) = heirloom.give_away(table, owner, False)
+  checkpoint_manager_sync(owner)
+}
+
+pub fn dead_checkpoint_recipient_leaves_table_available_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  use manager, owner <- with_checkpoint_manager
+  let assert Ok(original) = checkpoint_table(owner)
+  let claimant = process.spawn(fn() { process.sleep_forever() })
+  kill_fixture(claimant)
+  connection_limit.claim_checkpoint(manager, claimant)
+  checkpoint_manager_sync(owner)
+  heirloom.owner(original) |> should.equal(Ok(owner))
+  connection_limit.claim_checkpoint(manager, process.self())
+  let #(table, _) = receive_checkpoint(owner)
+  table |> should.equal(original)
+  let assert Ok(Nil) = heirloom.give_away(table, owner, False)
+  checkpoint_manager_sync(owner)
+}
+
+pub fn captured_checkpoint_claim_cannot_reach_replacement_manager_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let name = process.new_name("checkpoint_endpoint_fixture")
+  let assert Ok(first) = connection_limit.start_checkpoint_manager(name)
+  let assert Ok(#(captured, owner)) =
+    endpoint.capture(process.named_subject(name))
+  captured |> should.equal(first.data)
+  owner |> should.equal(first.pid)
+  kill_fixture(owner)
+  endpoint.lookup(name) |> should.equal(Error(Nil))
+  let assert Ok(second) = connection_limit.start_checkpoint_manager(name)
+  connection_limit.claim_checkpoint(captured, process.self())
+  checkpoint_manager_sync(second.pid)
+  process.new_selector()
+  |> heirloom.select_transfers(decode.bool, fn(transfer) {
+    let transfer: Result(
+      heirloom.Transfer(String, CheckpointValue, Bool),
+      heirloom.TransferDecodeError,
+    ) = transfer
+    transfer
+  })
+  |> process.selector_receive(0)
+  |> should.equal(Error(Nil))
+  let assert Ok(#(current, current_owner)) = endpoint.lookup(name)
+  current_owner |> should.equal(second.pid)
+  connection_limit.claim_checkpoint(current, process.self())
+  let #(table, established) = receive_checkpoint(current_owner)
+  established |> should.be_false
+  let assert Ok(Nil) = heirloom.give_away(table, current_owner, False)
+  checkpoint_manager_sync(current_owner)
+  kill_fixture(current_owner)
+}
+
+pub fn fresh_checkpoint_survives_exit_before_initial_write_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  use manager, owner <- with_checkpoint_manager
+  let #(holder, original) = empty_checkpoint_holder(manager, owner, False)
+  kill_fixture(holder)
+  let name = process.new_name("fresh_checkpoint_limiter")
+  let assert Ok(started) =
+    connection_limit.start_named(
+      1,
+      1,
+      1,
+      1,
+      overload.shared_limits(),
+      name,
+      manager,
+    )
+  checkpoint_table(started.pid) |> should.equal(Ok(original))
+  let limiter = connection_limit.from_name(name)
+  let assert Ok(permit) =
+    connection_limit.acquire_optional(option.Some(limiter), "192.0.2.1")
+  connection_limit.release_optional(permit)
+  kill_fixture(started.pid)
+  checkpoint_manager_sync(owner)
+}
+
+pub fn missing_established_checkpoint_state_rejects_initialization_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  use manager, owner <- with_checkpoint_manager
+  let #(holder, original) = empty_checkpoint_holder(manager, owner, True)
+  kill_fixture(holder)
+  let name = process.new_name("missing_checkpoint_limiter")
+  connection_limit.start_named(
+    1,
+    1,
+    1,
+    1,
+    overload.shared_limits(),
+    name,
+    manager,
+  )
+  |> should.equal(
+    Error(actor.InitFailed("Connection limiter checkpoint state is missing")),
+  )
+  test_helper.wait_until(
+    fn() { heirloom.owner(original) == Ok(owner) },
+    1000,
+    1,
+  )
+  heirloom.exists(original) |> should.be_true
+  connection_limit.acquire_optional(
+    option.Some(connection_limit.from_name(name)),
+    "192.0.2.1",
+  )
+  |> should.equal(Error(Nil))
+}
+
+pub fn checkpoint_transfer_timeout_does_not_create_fallback_table_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  use manager, owner <- with_checkpoint_manager
+  let #(holder, original) = empty_checkpoint_holder(manager, owner, False)
+  let name = process.new_name("checkpoint_timeout_limiter")
+  connection_limit.start_named(
+    1,
+    1,
+    1,
+    1,
+    overload.shared_limits(),
+    name,
+    manager,
+  )
+  |> should.equal(
+    Error(actor.InitFailed("Connection limiter checkpoint transfer timed out")),
+  )
+  heirloom.owner(original) |> should.equal(Ok(holder))
+  test_helper.wait_until(
+    fn() {
+      connection_limit.pid(connection_limit.from_name(name)) == Error(Nil)
+    },
+    1000,
+    1,
+  )
+  kill_fixture(holder)
+  let assert Ok(started) =
+    connection_limit.start_named(
+      1,
+      1,
+      1,
+      1,
+      overload.shared_limits(),
+      name,
+      manager,
+    )
+  checkpoint_table(started.pid) |> should.equal(Ok(original))
+  kill_fixture(started.pid)
+  checkpoint_manager_sync(owner)
 }
 
 // A limit of 0 means unlimited: every acquire from the same IP succeeds, and
@@ -519,4 +784,104 @@ pub fn connection_rate_survives_reconnect_test() -> Nil {
 
   let assert Ok(Nil) = beryl.stop(channels)
   Nil
+}
+
+pub fn interrupted_checkpoint_updates_rebuild_exact_counts_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(15_000)
+  list.each(
+    [
+      "pending_before_row",
+      "pending_after_row",
+      "cancelled_before_delete",
+      "cancelled_after_delete",
+    ],
+    fn(boundary) {
+      use manager, owner <- with_checkpoint_manager
+      let name = process.new_name("interrupted_checkpoint_limiter")
+      let assert Ok(first) =
+        connection_limit.start_named(
+          1,
+          1,
+          1,
+          1,
+          overload.shared_limits(),
+          name,
+          manager,
+        )
+      let limiter = option.Some(connection_limit.from_name(name))
+      let assert Ok(permit) =
+        connection_limit.acquire_optional(limiter, "debited")
+      kill_fixture(first.pid)
+      connection_limit.claim_checkpoint(manager, process.self())
+      let #(table, established) = receive_checkpoint(owner)
+      established |> should.be_true
+      checkpoint_boundary(table, boundary)
+      let assert Ok(Nil) = heirloom.give_away(table, owner, True)
+      checkpoint_manager_sync(owner)
+      let assert Ok(replacement) =
+        connection_limit.start_named(
+          1,
+          1,
+          1,
+          1,
+          overload.shared_limits(),
+          name,
+          manager,
+        )
+      // The debit survives even when no reservation was committed.
+      connection_limit.acquire_optional(limiter, "debited")
+      |> should.equal(Error(Nil))
+      let assert Ok(other) = connection_limit.acquire_optional(limiter, "other")
+      // Releasing the old identity must not free the replacement's slot.
+      connection_limit.release_optional(permit)
+      connection_limit.acquire_optional(limiter, "third")
+      |> should.equal(Error(Nil))
+      connection_limit.release_optional(other)
+      kill_fixture(replacement.pid)
+      checkpoint_manager_sync(owner)
+    },
+  )
+}
+
+pub fn invalid_checkpoint_rows_fail_closed_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  list.each(["invalid_marker", "invalid_row"], fn(boundary) {
+    use manager, owner <- with_checkpoint_manager
+    let name = process.new_name("invalid_checkpoint_limiter")
+    let assert Ok(first) =
+      connection_limit.start_named(
+        1,
+        1,
+        0,
+        0,
+        overload.shared_limits(),
+        name,
+        manager,
+      )
+    kill_fixture(first.pid)
+    connection_limit.claim_checkpoint(manager, process.self())
+    let #(table, _) = receive_checkpoint(owner)
+    checkpoint_boundary(table, boundary)
+    let assert Ok(Nil) = heirloom.give_away(table, owner, True)
+    checkpoint_manager_sync(owner)
+    connection_limit.start_named(
+      1,
+      1,
+      0,
+      0,
+      overload.shared_limits(),
+      name,
+      manager,
+    )
+    |> should.equal(
+      Error(actor.InitFailed("Connection limiter checkpoint state is invalid")),
+    )
+    connection_limit.acquire_optional(
+      option.Some(connection_limit.from_name(name)),
+      "blocked",
+    )
+    |> should.equal(Error(Nil))
+  })
 }

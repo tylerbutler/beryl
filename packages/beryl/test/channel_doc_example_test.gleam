@@ -1,5 +1,5 @@
 //// Compiles the module-doc examples from `beryl/channel` and
-//// `beryl/channel` so the documented shapes cannot drift from
+//// `beryl/channel` so the documented examples cannot drift from
 //// the real API.
 
 import beryl
@@ -53,12 +53,12 @@ pub fn documented_example_compiles_and_joins_test() -> Nil {
 }
 
 /// The `beryl/channel` module-doc entry-point example, compiled and run
-/// so the documented shape cannot drift from the real API either.
+/// so the documented example cannot drift from the real API either.
 pub fn documented_child_spec_example_compiles_and_starts_test() -> Nil {
   let handlers = [room()]
 
   let assert Ok(#(sockets, child_specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: handlers)
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: handlers)
     as "the documented handler table builds"
   let assert Ok(_root) =
     static_supervisor.new(static_supervisor.OneForOne)

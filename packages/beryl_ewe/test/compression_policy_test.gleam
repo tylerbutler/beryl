@@ -180,7 +180,7 @@ fn with_server(
       encode_heartbeat_reply: codec.encode_heartbeat_reply(phoenix),
     )
   let assert Ok(#(channels, spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(mixed_codec),
       init: fn(info: socket.ConnectInfo(Nil)) {
         process.send(seeds, info.seed)

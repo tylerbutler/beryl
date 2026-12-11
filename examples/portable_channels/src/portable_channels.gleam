@@ -16,14 +16,18 @@ pub type Transition {
 
 /// Work that the Durable Object executes in order.
 pub type Action {
-  Authorize(operation: protocol.Operation, topic: String, payload: Dynamic)
+  Authorize(
+    operation: protocol.Operation(protocol.JoinKind),
+    topic: String,
+    payload: Dynamic,
+  )
   Deliver(
-    operation: Option(protocol.Operation),
+    operation: Option(protocol.Operation(protocol.ReplyKind)),
     topic: String,
     event: String,
     payload: Dynamic,
   )
-  Cleanup(operation: protocol.Operation, topic: String)
+  Cleanup(operation: protocol.Operation(protocol.CleanupKind), topic: String)
   SendText(data: String)
   SendBinary(data: BitArray)
   Disconnect(reason: String)
@@ -41,7 +45,7 @@ pub type HostError {
 @external(javascript, "./portable_channels_ffi.mjs", "parse")
 fn parse_payload(value: String) -> Result(json.Json, Nil)
 
-/// Create one connection with host-issued identity and bounded protocol work.
+/// Create one connection with host-issued identity and protocol limits.
 pub fn new_connection(
   epoch: String,
   heartbeat_timeout_ms: Int,
@@ -54,7 +58,7 @@ pub fn new_connection(
       max_event_bytes: 64,
       max_channels: 1,
       max_pending: 64,
-      heartbeat_timeout_ms: heartbeat_timeout_ms,
+      heartbeat_timeout_milliseconds: heartbeat_timeout_ms,
     )
     |> result.map_error(Protocol),
   )
@@ -91,18 +95,18 @@ fn receive(
       protocol.Join(
         incoming.topic,
         incoming.payload,
-        incoming.join_ref,
+        incoming.join_reference,
         incoming.ref,
       )
     "phx_leave", _ ->
-      protocol.Leave(incoming.topic, incoming.join_ref, incoming.ref)
+      protocol.Leave(incoming.topic, incoming.join_reference, incoming.ref)
     "heartbeat", "phoenix" -> protocol.Heartbeat(incoming.ref)
     event, topic ->
       protocol.Message(
         topic,
         event,
         incoming.payload,
-        incoming.join_ref,
+        incoming.join_reference,
         incoming.ref,
       )
   }
@@ -112,7 +116,7 @@ fn receive(
 /// Accept authorization and admit the topic before sending its join reply.
 pub fn join_accepted(
   state: protocol.State,
-  operation: protocol.Operation,
+  operation: protocol.Operation(protocol.JoinKind),
   payload: String,
   now: Int,
 ) -> Result(Transition, HostError) {
@@ -129,7 +133,7 @@ pub fn join_accepted(
 /// Reject authorization without retaining credentials.
 pub fn join_rejected(
   state: protocol.State,
-  operation: protocol.Operation,
+  operation: protocol.Operation(protocol.JoinKind),
   now: Int,
 ) -> Result(Transition, HostError) {
   advance(
@@ -145,7 +149,7 @@ pub fn join_rejected(
 /// Consume an application's reply operation when the client supplied a ref.
 pub fn reply(
   state: protocol.State,
-  operation: Option(protocol.Operation),
+  operation: Option(protocol.Operation(protocol.ReplyKind)),
   payload: String,
   succeeded: Bool,
   now: Int,
@@ -187,7 +191,7 @@ pub fn push(
 /// Complete host cleanup before terminal frames or replacement authorization.
 pub fn cleaned_up(
   state: protocol.State,
-  operation: protocol.Operation,
+  operation: protocol.Operation(protocol.CleanupKind),
   now: Int,
 ) -> Result(Transition, HostError) {
   advance(state, protocol.CleanupFinished(operation), now)
@@ -308,17 +312,29 @@ fn convert(
 
 fn encode(outbound: protocol.Outbound) -> Result(frame.WireData, HostError) {
   case outbound {
-    protocol.ReplyMessage(join_ref, ref, topic, status, payload) ->
-      phoenix.reply(join_ref, ref, topic, status == protocol.StatusOk, payload)
+    protocol.ReplyMessage(join_reference, ref, topic, status, payload) ->
+      phoenix.reply(
+        join_reference,
+        ref,
+        topic,
+        status == protocol.StatusOk,
+        payload,
+      )
     protocol.PushMessage(topic, event, payload) ->
       phoenix.encode(None, None, topic, event, payload)
-    protocol.TerminalMessage(join_ref, topic, reason) -> {
+    protocol.TerminalMessage(join_reference, topic, reason) -> {
       let event = case reason {
         protocol.Normal | protocol.Shutdown | protocol.HeartbeatTimeout ->
           frame.close_event
         protocol.Fault(_) -> frame.error_event
       }
-      phoenix.encode(join_ref, None, topic, event, json.object([]))
+      phoenix.encode(
+        join_reference,
+        join_reference,
+        topic,
+        event,
+        json.object([]),
+      )
     }
     protocol.HeartbeatReply(ref) ->
       phoenix.reply(None, ref, frame.heartbeat_topic, True, json.object([]))

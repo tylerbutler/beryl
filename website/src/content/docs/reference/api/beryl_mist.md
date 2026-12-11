@@ -1,6 +1,6 @@
 ---
 title: "beryl_mist"
-description: "Mist WebSocket transport for beryl"
+description: "WebSocket transport adapter connecting Mist servers to beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,22 +14,50 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Mist WebSocket transport for beryl
+WebSocket transport adapter connecting Mist servers to beryl.
 
- This module provides the bridge between Mist's native WebSocket handling
- and the beryl runtime using Mist request and response types directly.
-
- Transport configuration (path, `on_connect` authentication, origin
- policy) lives in `beryl/transport/server`; build a
- `server.TransportConfig` with its config builders and pass it to
- [`handler`](#handler) or [`upgrade`](#upgrade). This module supplies only
- the Mist-specific glue: the WebSocket upgrade call, frame sending, and
- peer IP extraction.
+ Delegates path matching, origin checks, protocol version validation,
+ connection limits, `on_connect` authorization, frame sizing, rate limiting,
+ and outbound write accounting to `beryl/transport/server`. Closes the
+ underlying Glisten socket on runtime-initiated force close and extracts
+ peer IP addresses from `mist.get_connection_info`.
 
  Compression is declined by default. `server.with_compression` explicitly
  allows negotiation, accepting unbounded inflation in Mist 6.0.3 /
  gramps 6.0.1 before beryl's inbound size check. Neither that check nor
  disabling compression bounds streamed or fragmented transport buffering.
+
+ The default origin policy, `beryl/transport/origin.SameAuthority`,
+ compares host and explicit port, ignores scheme, and admits requests
+ without `Origin`. It does not normalize default ports or trust
+ forwarded-host headers. Use `server.with_allowed_origins` for exact
+ scheme/host/port matching; that policy rejects requests without `Origin`.
+
+ ## Example
+
+ ```gleam
+ import beryl
+ import beryl/transport/server
+ import beryl_mist
+ import gleam/bytes_tree
+ import gleam/http/response
+ import mist
+
+ pub fn start(sockets: beryl.Sockets) -> Nil {
+   let config = server.default_config("/socket/websocket")
+   let fallback = fn(_req) {
+     response.new(404)
+     |> response.set_body(mist.Bytes(bytes_tree.new()))
+   }
+
+   let assert Ok(_server) =
+     beryl_mist.handler(sockets, config, fallback)
+     |> mist.new()
+     |> mist.port(4000)
+     |> mist.start()
+   Nil
+ }
+ ```
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -66,11 +94,26 @@ Build a combined request handler that serves both WebSocket upgrades and
 
  This removes the need to write an upgrade guard:
 
+ #### Examples
+
  ```gleam
- mist_transport.handler(sockets, server.default_config("/socket"), http_handler)
- |> mist.new
- |> mist.port(8000)
- |> mist.start
+ import beryl/transport/server
+ import beryl_mist
+ import gleam/bytes_tree
+ import gleam/http/response
+ import mist
+
+ let transport_config = server.default_config("/socket/websocket")
+ let http_fallback = fn(_req) {
+   response.new(404)
+   |> response.set_body(mist.Bytes(bytes_tree.new()))
+ }
+
+ let assert Ok(_started) =
+   beryl_mist.handler(sockets, transport_config, http_fallback)
+   |> mist.new()
+   |> mist.port(4000)
+   |> mist.start()
  ```
 
 <div class="api-entry-anchor" id="api-function-upgrade" aria-hidden="true"></div>
@@ -86,24 +129,42 @@ pub fn upgrade(
 ) -> response.Response(mist.ResponseData)
 ```
 
-Upgrade a request to WebSocket if it matches the configured path.
+Attempts to upgrade `request` into a beryl WebSocket connection on
+ `sockets` using `config`.
 
- Usage in your Mist handler:
- ```gleam
- fn handle_request(http_request: Request(Connection), sockets: Sockets) -> Response(ResponseData) {
-   use <- mist_transport.upgrade(http_request, sockets, server.default_config("/socket"))
-   // Fall through to regular HTTP routing
-   case request.path_segments(http_request) {
-     [] -> index_page()
-     _ -> response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
-   }
- }
- ```
+ Calls `next` when `request.path` does not match the path configured in
+ `config`. Returns an empty HTTP error response (`mist.Bytes` with an empty
+ body) when origin, protocol version, client IP, connection limit, or
+ `on_connect` checks reject the upgrade.
 
  Path matching, origin policy, `?vsn` version negotiation, connection
  limits (per-IP and per beryl system on the current node, rejected with
  `429 Too Many Requests`), and the `on_connect` callback use the shared
- admission pipeline. See
- `beryl/transport/server.upgrade` for the full contract. Enforcement
- uses the real socket peer IP from the TCP connection; forwarded headers
- such as `X-Forwarded-For` are not trusted.
+ admission pipeline. See `beryl/transport/server.upgrade` for the full
+ contract. Enforcement defaults to the real TCP peer IP; forwarded headers
+ are ignored. Use `server.with_client_ip_extractor` only with an explicit
+ trusted-proxy policy. With either per-IP control enabled, address failures
+ reject with 403 before admission. Without either control, an address is not
+ required.
+
+ #### Examples
+
+ ```gleam
+ import beryl/transport/server
+ import beryl_mist
+ import gleam/bytes_tree
+ import gleam/http/response
+ import mist
+
+ let _route = fn(req) {
+   beryl_mist.upgrade(
+     req,
+     sockets,
+     server.default_config("/socket/websocket"),
+     fn() {
+       response.new(404)
+       |> response.set_body(mist.Bytes(bytes_tree.new()))
+     },
+   )
+ }
+ ```

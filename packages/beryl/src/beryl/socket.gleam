@@ -1,4 +1,5 @@
-//// Types for building app-side dispatch systems with `beryl.child_spec`.
+//// Typed socket events, effects, opaque reply/join references, and sender
+//// handles for beryl's app-dispatch runtime.
 ////
 //// With app-side dispatch the application owns routing: beryl delivers
 //// every wire event for a socket to one `update` function, and the
@@ -6,13 +7,53 @@
 //// apply. There are no channel modules, no registry, and no type erasure.
 //// Each socket has a single `model` and a single `message` type.
 ////
+//// Applications implement `init(ConnectInfo(message))` and
+//// `update(model, Input(message)) -> Next(model)` callbacks passed to
+//// `beryl.supervised`. The runtime delivers `Input` events and applies the
+//// returned `Effect` list as described in "Effect ordering guarantee" below.
+////
+//// ## Example
+////
+//// ```gleam
+//// import beryl/socket
+//// import gleam/json
+//// import gleam/option.{None}
+////
+//// pub fn update(model: String, input: socket.Input(Nil)) -> socket.Next(String) {
+////   case input {
+////     socket.Join(topic: "room:lobby", reference: ref, ..) ->
+////       socket.Next(model, [socket.AcceptJoin(ref, None)])
+////     socket.Join(reference: ref, ..) ->
+////       socket.Next(model, [
+////         socket.RejectJoin(
+////           ref,
+////           json.object([#("reason", json.string("unauthorized"))]),
+////         ),
+////       ])
+////     socket.Message(topic: topic, event: "shout", reference: ref, ..) ->
+////       socket.Next(model, [
+////         socket.BroadcastFrom(topic, "shout", json.object([#("from", json.string(model))])),
+////         ..socket.reply_ok(ref, json.object([]))
+////       ])
+////     socket.Message(reference: ref, ..) ->
+////       socket.Next(model, socket.discard_reply(ref))
+////     socket.Binary(..) | socket.Closed(..) | socket.Info(_) ->
+////       socket.Next(model, [])
+////   }
+//// }
+//// ```
+////
 //// ## Effect ordering guarantee
 ////
-//// Effects are applied strictly in list order, and every frame for a
-//// socket is written by that socket's own runtime actor — so list order
-//// is wire order. An `AcceptJoin` followed by a `Push` in the same list
-//// is guaranteed to arrive as the join acknowledgment first and the push
-//// second.
+//// Effects are applied in list order, except that `KickTopic` schedules
+//// the topic to close at the end of the effects list. Every frame for a
+//// socket is written by that socket's own runtime actor. An `AcceptJoin`
+//// followed by a `Push` in the same list arrives as the join acknowledgment
+//// first and the push second.
+////
+//// On a joined topic, `[KickTopic(topic), Push(topic, "last", payload)]`
+//// sends the push before closing the topic. The `Closed` input and any
+//// terminal frame follow the rest of the effects list.
 ////
 //// Most effects are applied in one actor turn. `PresenceTrack` and
 //// `PresenceUntrack` are the exception: they are applied by the presence
@@ -44,8 +85,8 @@ import gleam/option.{type Option, None, Some}
 pub opaque type JoinReference {
   JoinReference(
     topic: String,
-    join_ref: Option(String),
-    message_ref: Option(String),
+    join_reference: Option(String),
+    message_reference: Option(String),
     token: Reference,
   )
 }
@@ -63,75 +104,52 @@ pub opaque type JoinReference {
 pub opaque type ReplyReference {
   ReplyReference(
     topic: String,
-    join_ref: Option(String),
-    message_ref: Option(String),
+    join_reference: Option(String),
+    message_reference: Option(String),
     token: Reference,
   )
 }
 
+/// Creates a fresh `JoinReference` tagged with a unique runtime reference.
 @internal
 pub fn make_join_reference(
   topic topic: String,
-  join_ref join_ref: Option(String),
-  message_ref message_ref: Option(String),
+  join_reference join_reference: Option(String),
+  message_reference message_reference: Option(String),
 ) -> JoinReference {
   JoinReference(
     topic: topic,
-    join_ref: join_ref,
-    message_ref: message_ref,
+    join_reference: join_reference,
+    message_reference: message_reference,
     token: reference.new(),
   )
 }
 
+/// Creates a fresh `ReplyReference` tagged with a unique runtime reference.
 @internal
 pub fn make_reply_reference(
   topic topic: String,
-  join_ref join_ref: Option(String),
-  message_ref message_ref: Option(String),
+  join_reference join_reference: Option(String),
+  message_reference message_reference: Option(String),
 ) -> ReplyReference {
   ReplyReference(
     topic: topic,
-    join_ref: join_ref,
-    message_ref: message_ref,
+    join_reference: join_reference,
+    message_reference: message_reference,
     token: reference.new(),
   )
 }
 
-@internal
-pub fn join_references_match(
-  first: JoinReference,
-  second: JoinReference,
-) -> Bool {
-  first == second
-}
-
+/// Returns the topic associated with a `JoinReference`.
 @internal
 pub fn join_reference_topic(reference: JoinReference) -> String {
   reference.topic
 }
 
+/// Returns the topic associated with a `ReplyReference`.
 @internal
 pub fn reply_reference_topic(reference: ReplyReference) -> String {
   reference.topic
-}
-
-@internal
-pub fn reply_reference_join_ref(reference: ReplyReference) -> Option(String) {
-  reference.join_ref
-}
-
-@internal
-pub fn reply_reference_message_ref(
-  reference: ReplyReference,
-) -> Option(String) {
-  reference.message_ref
-}
-
-@internal
-pub fn reply_reference_wire_key(
-  reference: ReplyReference,
-) -> #(String, Option(String), Option(String)) {
-  #(reference.topic, reference.join_ref, reference.message_ref)
 }
 
 /// Why a socket or topic is stopping.
@@ -140,11 +158,12 @@ pub fn reply_reference_wire_key(
 /// The variants are exhaustive; match each reason explicitly. Adding a
 /// variant affects API compatibility and requires updating exhaustive matches.
 pub type StopReason {
-  /// Normal shutdown (client left or disconnected cleanly).
+  /// Client left the topic or disconnected cleanly.
   Normal
-  /// Server-initiated shutdown (system stop, `KickTopic`).
+  /// Runtime or application requested an orderly shutdown (for example
+  /// `KickTopic`, `beryl.stop`, or `Stop(Shutdown)`).
   Shutdown
-  /// The client failed to send a heartbeat within the configured timeout.
+  /// Client failed to send a heartbeat before the configured timeout elapsed.
   HeartbeatTimeout
   /// An error stopped the socket or topic. The name `Errored` prevents an
   /// unqualified import from shadowing the prelude's `Result` `Error`
@@ -157,14 +176,15 @@ pub type StopReason {
   EncodingFailed(codec.EncodeError)
 }
 
-/// Everything the runtime delivers to the app's `update` function.
+// #region input
+/// Typed events delivered to an app-dispatch socket's `update` callback.
 pub type Input(message) {
   /// A client asked to join a topic. Return an `AcceptJoin` or `RejectJoin`
   /// effect. The runtime rejects a `Join` that is unanswered at the end of
   /// the update turn.
   Join(topic: String, payload: Dynamic, reference: JoinReference)
-  /// A client message on a joined topic. `reference` is present for messages
-  /// that expect a reply.
+  /// Client sent an application event `event` with `payload` on an established
+  /// `topic`. `reference` is `Some` when the client included a reply reference.
   Message(
     topic: String,
     event: String,
@@ -184,12 +204,14 @@ pub type Input(message) {
   Info(message)
 }
 
+// #endregion input
+
 /// The result of one `update` call.
 ///
 /// It contains the next model and effects, or an instruction to stop the
 /// socket.
 pub type Next(model) {
-  /// Continue with the given model, applying the effects in order.
+  /// Keep the socket running with `model` and execute `effects` in order.
   Next(model: model, effects: List(Effect))
   /// Tear down the socket: every joined topic receives a `Closed` input,
   /// configured terminal frames are sent, and the transport connection is
@@ -197,16 +219,18 @@ pub type Next(model) {
   Stop(reason: StopReason)
 }
 
-/// One update may return several effects, applied strictly in list order
+/// One update may return several effects, applied in list order except
+/// that `KickTopic` closes its topic at the end of the effects list
 /// (see the module docs for the ordering guarantee).
 pub type Effect {
   /// Accept a pending join. This subscribes the socket to the topic and sends
   /// the join acknowledgment with an optional reply payload. The effect is
   /// valid only while the `Join` input's reference is pending.
   AcceptJoin(reference: JoinReference, reply: Option(Json))
-  /// Reject a pending join with an error payload.
+  /// Rejects the pending join for `reference` with an `"error"` reply
+  /// containing `reason`.
   RejectJoin(reference: JoinReference, reason: Json)
-  /// Reply successfully to a client message reference.
+  /// Sends an `"ok"` reply with `payload` for `reference`.
   ReplyOk(reference: ReplyReference, payload: Json)
   /// Reply with an error to a client message reference.
   ReplyError(reference: ReplyReference, payload: Json)
@@ -223,7 +247,8 @@ pub type Effect {
   /// Broadcast to every subscriber of a topic (including this socket, when
   /// joined). Distributed via PubSub when configured.
   Broadcast(topic: String, event: String, payload: Json)
-  /// Broadcast to every subscriber of a topic except this socket.
+  /// Broadcasts `event` with `payload` to every subscriber on `topic` except
+  /// this socket.
   BroadcastFrom(topic: String, event: String, payload: Json)
   /// Track this socket's presence under a key in a topic and broadcast the
   /// corresponding `presence_diff` join. This effect requires a presence
@@ -234,7 +259,7 @@ pub type Effect {
   /// key is never absent during the replacement. One `presence_diff` contains
   /// both the leave and the join. Later effects wait for the mutation, as
   /// described in the module documentation. Other sockets do not wait.
-  PresenceTrack(topic: String, key: String, meta: Json)
+  PresenceTrack(topic: String, key: String, metadata: Json)
   /// Untrack a presence previously tracked with `PresenceTrack` and
   /// broadcast the corresponding `presence_diff` leave. When the topic
   /// closes, the runtime removes the remaining tracked keys in one batch and
@@ -267,9 +292,13 @@ pub type Effect {
     event: String,
     encode: fn(List(PresenceEntry)) -> Json,
   )
-  /// Close this socket's subscription to a topic. The topic receives
-  /// `Closed(topic, Shutdown)`. If the codec has a close encoder, the client
-  /// also receives its terminal frame.
+  /// Schedule this socket's subscription to a topic to close at the end of
+  /// the effects list. Later effects in the same list can still push to the
+  /// joined topic, even when `KickTopic` comes first.
+  ///
+  /// After the list completes, the topic receives `Closed(topic, Shutdown)`.
+  /// If the codec has a close encoder, the client also receives its terminal
+  /// frame after those effects.
   KickTopic(topic: String)
 }
 
@@ -277,12 +306,55 @@ pub type Effect {
 ///
 /// `Message` inputs carry `Option(ReplyReference)`, while `ReplyOk` requires
 /// a `ReplyReference`. This helper returns no effects for `None`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+/// import gleam/json
+/// import gleam/list
+/// import gleam/option.{type Option}
+///
+/// fn handle_ping(topic: String, reply: Option(socket.ReplyReference)) {
+///   list.flatten([
+///     [socket.Push(topic, "pong", json.object([]))],
+///     socket.reply_ok(reply, json.object([#("status", json.string("ok"))])),
+///   ])
+/// }
+/// ```
 pub fn reply_ok(
   reference: Option(ReplyReference),
   payload: Json,
 ) -> List(Effect) {
   case reference {
     Some(reply_reference) -> [ReplyOk(reply_reference, payload)]
+    None -> []
+  }
+}
+
+/// Return a `ReplyError` effect when the client requested a reply.
+///
+/// Like `reply_ok`, this helper returns no effects for `None`. For `Some`,
+/// it returns one effect with the exact reply reference and payload.
+pub fn reply_error(
+  reference: Option(ReplyReference),
+  payload: Json,
+) -> List(Effect) {
+  case reference {
+    Some(reply_reference) -> [ReplyError(reply_reference, payload)]
+    None -> []
+  }
+}
+
+/// Return a `DiscardReply` effect when the client requested a reply.
+///
+/// This helper returns no effects for `None`. For `Some`, it returns one
+/// effect that releases the exact reply reference without sending a reply.
+/// Use it only when the app will not answer the message; an empty effects
+/// list can defer a reply.
+pub fn discard_reply(reference: Option(ReplyReference)) -> List(Effect) {
+  case reference {
+    Some(reply_reference) -> [DiscardReply(reply_reference)]
     None -> []
   }
 }
@@ -295,9 +367,9 @@ pub type ConnectSeed {
   ConnectSeed(
     /// Request path of the upgrade request (e.g. `"/socket"`).
     path: String,
-    /// Query parameters of the upgrade request.
+    /// Decoded query parameters from the upgrade URL.
     query: List(#(String, String)),
-    /// HTTP headers of the upgrade request.
+    /// HTTP headers from the upgrade request.
     headers: List(#(String, String)),
     /// Transport- or app-provided extras (e.g. values produced by a
     /// transport `on_connect` hook).
@@ -322,6 +394,8 @@ pub opaque type Sender(message) {
   )
 }
 
+/// Constructs a `Sender` wrapping queue admission and occupancy snapshot
+/// callbacks.
 @internal
 pub fn make_sender(
   send: fn(message) -> Result(Nil, AdmissionError),
@@ -330,7 +404,8 @@ pub fn make_sender(
   Sender(send, snapshot)
 }
 
-/// Read socket queue accounting without waiting for its callback.
+/// Returns a point-in-time `overload.Occupancy` snapshot for the socket queue
+/// targeted by `sender`.
 pub fn queue_snapshot(
   sender: Sender(message),
 ) -> Result(overload.Occupancy, AdmissionError) {
@@ -342,6 +417,20 @@ pub fn queue_snapshot(
 /// The socket's `update` function receives `Info(message)`. The runtime
 /// reports an admission error if the socket is closed or its queue is full.
 /// `Ok` means admitted, not handled by the application's callback.
+///
+/// ## Examples
+///
+/// ```gleam
+/// import beryl/socket
+///
+/// type AppMessage {
+///   Refresh
+/// }
+///
+/// fn request_refresh(sender: socket.Sender(AppMessage)) {
+///   socket.notify(sender, Refresh)
+/// }
+/// ```
 pub fn notify(
   sender: Sender(message),
   message: message,
@@ -349,25 +438,26 @@ pub fn notify(
   sender.send(message)
 }
 
-/// Everything the app's `init` receives when a socket connects.
+/// Connection metadata passed to the application's `init` callback when a
+/// socket is admitted.
 pub type ConnectInfo(message) {
   ConnectInfo(
-    /// Unique id of the connecting socket.
+    /// Unique identifier generated for this WebSocket connection.
     socket_id: String,
-    /// Request data assembled by the transport.
+    /// Handshake path, query parameters, headers, and `on_connect` metadata.
     seed: ConnectSeed,
-    /// Sender for delivering typed `Info` messages to this socket.
+    /// Typed sender for delivering `Info(message)` events to this socket.
     self: Sender(message),
   )
 }
 
 // ---------------------------------------------------------------------------
-// Topic worker seam
+// Topic worker interface
 //
 // These package-internal types connect the runtime to `beryl/channel`. The
 // runtime starts one worker for each accepted join. The worker owns one topic
 // and runs its callbacks. The socket actor applies the effects from the
-// worker. Raw dispatch (`beryl.child_spec`) does not use these types because
+// worker. Raw dispatch (`beryl.supervised`) does not use these types because
 // its model contains all topics for one socket.
 // ---------------------------------------------------------------------------
 
@@ -413,10 +503,10 @@ pub type Worker {
   )
 }
 
-/// The result of one worker callback.
+/// Transition returned by a `Worker` callback.
 @internal
 pub type WorkerStep {
-  /// Apply `effects`, then keep serving with `next`.
+  /// Replace the worker with `next` and execute `effects`.
   WorkerContinue(next: Worker, effects: List(Effect))
   /// Apply `effects`, then close the topic. `on_terminate` still runs.
   WorkerClose(effects: List(Effect))
@@ -428,6 +518,8 @@ pub type WorkerStep {
 /// them after the join acknowledgment in the same turn.
 @internal
 pub type WorkerOutcome {
+  /// Join succeeded with optional `reply`, initial `effects`, and `worker`.
   WorkerAccepted(reply: Option(Json), effects: List(Effect), worker: Worker)
+  /// Join was rejected with JSON error `reason`.
   WorkerRejected(reason: Json)
 }

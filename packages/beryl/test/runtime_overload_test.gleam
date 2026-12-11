@@ -14,13 +14,140 @@ import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option
+import gleam/set
 import gleam/string
 import gleeunit/should
+import rasa/atomic
 import test_helper
 import unitest
 
 @external(erlang, "beryl_test_process_ffi", "with_suspended")
 fn with_suspended(pid: process.Pid, action: fn() -> a) -> a
+
+@external(erlang, "beryl_test_process_ffi", "recovery_wake_counts")
+fn recovery_wake_counts(router: process.Pid) -> List(Int)
+
+pub fn recovery_ticks_do_not_multiply_pending_drain_wakes_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      config() |> beryl.with_router_queue_limits(limits(64, 32_768)),
+      init: app_test_helper.accepting_init,
+      update: app_test_helper.accepting_update,
+    )
+  let router = app_test_helper.runtime_pid(sockets)
+  recovery_wake_counts(router) |> should.equal(list.repeat(1, 8))
+  transport.runtime_pid(sockets) |> should.equal(Ok(router))
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+}
+
+pub fn rejected_socket_closer_does_not_block_or_kill_router_test() -> Nil {
+  use <- unitest.tag("serial")
+  list.each([False, True], fn(raise) {
+    use <- test_helper.with_isolated_caller(5000)
+    let entered = process.new_subject()
+    let closing = process.new_subject()
+    // Match real transports' coalesced close callback.
+    let close_once = atomic.new()
+    let senders = process.new_subject()
+    let assert Ok(sockets) =
+      app_test_helper.start_app(
+        config() |> beryl.with_socket_queue_limits(limits(2, 4096)),
+        init: fn(info) {
+          case info.socket_id {
+            "overloaded" -> process.send(senders, info.self)
+            _ -> Nil
+          }
+          #(Nil, [])
+        },
+        update: fn(model, input) {
+          case input {
+            socket.Info(Nil) -> {
+              let release = process.new_subject()
+              process.send(entered, release)
+              process.receive(release, 2000) |> should.equal(Ok(Nil))
+              socket.Next(model, [])
+            }
+            socket.Join(..)
+            | socket.Message(..)
+            | socket.Binary(..)
+            | socket.Closed(..) ->
+              app_test_helper.accepting_update(model, input)
+          }
+        },
+      )
+    let router = app_test_helper.runtime_pid(sockets)
+    let assert Ok(owner) = transport.runtime_pid(sockets)
+    transport.admit_socket(
+      sockets:,
+      owner:,
+      socket_id: "overloaded",
+      send: fn(_) { Ok(Nil) },
+      send_binary: fn(_) { Ok(Nil) },
+      codec: option.None,
+      seed: socket.empty_seed(),
+      close: fn() {
+        case atomic.compare_exchange(close_once, 0, 1) {
+          Error(_) -> Nil
+          Ok(Nil) -> {
+            let close_release = process.new_subject()
+            process.send(closing, #(process.self(), close_release))
+            case raise {
+              True -> panic as "test closer failed"
+              False ->
+                process.receive(close_release, 2000) |> should.equal(Ok(Nil))
+            }
+          }
+        }
+      },
+    )
+    |> should.equal(Ok(Nil))
+    let healthy = app_test_helper.connect(sockets, "healthy")
+    let assert Ok(sender) = process.receive(senders, 1000)
+    socket.notify(sender, Nil) |> should.equal(Ok(Nil))
+    let assert Ok(release) = process.receive(entered, 1000)
+    app_test_helper.route(
+      sockets,
+      "overloaded",
+      "[null,\"fill\",\"phoenix\",\"heartbeat\",{}]",
+    )
+    app_test_helper.route(
+      sockets,
+      "overloaded",
+      "[null,\"overflow\",\"phoenix\",\"heartbeat\",{}]",
+    )
+    let assert Ok(#(closer, close_release)) = process.receive(closing, 1000)
+    app_test_helper.route(
+      sockets,
+      "healthy",
+      "[null,\"live-router\",\"phoenix\",\"heartbeat\",{}]",
+    )
+    app_test_helper.recv(healthy)
+    |> should.equal(
+      "[null,\"live-router\",\"phoenix\",\"phx_reply\",{\"status\":\"ok\",\"response\":{}}]",
+    )
+    transport.runtime_pid(sockets) |> should.equal(Ok(router))
+    let monitor = process.monitor(closer)
+    process.send(close_release, Nil)
+    process.send(release, Nil)
+    test_helper.wait_until(
+      fn() {
+        let assert Ok(current) = snapshot.get(sockets)
+        snapshot.connected_sockets(current) == 1
+      },
+      1000,
+      5,
+    )
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+    |> should.be_ok
+    process.demonitor_process(monitor)
+    process.receive(closing, 0) |> should.be_error
+    beryl.stop(sockets) |> should.equal(Ok(Nil))
+  })
+}
 
 pub fn rejected_broadcast_aborts_later_effects_test() -> Nil {
   use <- unitest.tag("serial")
@@ -51,7 +178,11 @@ fn rejected_broadcast_aborts_later_effects(disconnect_first: Bool) -> Nil {
               socket.Push(topic, "unexpected", json.null()),
             ])
           }
-          _ -> app_test_helper.accepting_update(model, input)
+          socket.Join(..)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> app_test_helper.accepting_update(model, input)
         }
       },
     )
@@ -95,6 +226,7 @@ pub fn full_presence_queue_during_close_finishes_teardown_test() -> Nil {
   list.each(
     [#(False, False), #(True, False), #(False, True), #(True, True)],
     fn(scenario) {
+      use <- test_helper.with_isolated_caller(5000)
       let #(explicit_untrack, stale_ack) = scenario
       let entered = process.new_subject()
       let assert Ok(handle) =
@@ -299,7 +431,7 @@ fn rejected_index_closes(disconnect_first: Bool) -> Nil {
       },
       update: fn(model, input) {
         case input {
-          socket.Join("room:a", _, _) -> {
+          socket.Join("room:a", _, _) | socket.Join("room:existing", _, _) -> {
             let release = process.new_subject()
             process.send(healthy_entered, release)
             process.receive_forever(release)
@@ -315,7 +447,11 @@ fn rejected_index_closes(disconnect_first: Bool) -> Nil {
               socket.Broadcast("room:a", "unexpected", json.null()),
             ])
           }
-          _ -> app_test_helper.accepting_update(model, input)
+          socket.Join(..)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> app_test_helper.accepting_update(model, input)
         }
       },
     )
@@ -330,6 +466,7 @@ fn rejected_index_closes(disconnect_first: Bool) -> Nil {
   )
   helper.join(sockets, "healthy", "room:a", "j", "r")
   let assert Ok(healthy_release) = process.receive(healthy_entered, 1000)
+  // AcceptJoin must not compete with its inbound join's router reservation.
   test_helper.wait_until(
     fn() {
       let assert Ok(queue) = snapshot.queue(sockets)
@@ -368,8 +505,28 @@ fn rejected_index_closes(disconnect_first: Bool) -> Nil {
       close: fn() { process.send(closed, Nil) },
     )
   let assert Ok(sender) = process.receive(senders, 1000)
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(queue) = snapshot.queue(sockets)
+      queue.items == 0
+    },
+    1000,
+    5,
+  )
   helper.join(sockets, "rejected", "room:existing", "existing", "first")
-  let _ = helper.recv(frames)
+  let assert Ok(existing_release) = process.receive(healthy_entered, 1000)
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(queue) = snapshot.queue(sockets)
+      queue.items == 0
+    },
+    1000,
+    5,
+  )
+  process.send(existing_release, Nil)
+  helper.recv(frames)
+  |> string.contains("\"status\":\"ok\"")
+  |> should.be_true
   test_helper.wait_until(
     fn() {
       let assert Ok(queue) = snapshot.queue(sockets)
@@ -396,6 +553,15 @@ fn rejected_index_closes(disconnect_first: Bool) -> Nil {
       socket.notify(sender, Nil) |> should.equal(Error(overload.Closed))
     }
   }
+  // The stats reply can arrive before its router reservation is released.
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(queue) = snapshot.queue(sockets)
+      queue.items == 0
+    },
+    1000,
+    5,
+  )
   with_suspended(owner, fn() {
     beryl.broadcast(sockets, "room:a", "queued", json.null())
     |> should.equal(Ok(Nil))
@@ -542,7 +708,10 @@ pub fn shutdown_sends_one_terminal_request_per_socket_test() -> Nil {
             process.receive_forever(release)
             socket.Next(id, [])
           }
-          _ -> socket.Next(id, [])
+          socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> socket.Next(id, [])
         }
       },
     )
@@ -646,7 +815,10 @@ pub fn discarded_ignored_and_broadcast_refs_reclaim_socket_capacity_test() -> Ni
             ])
           socket.Message(_, _, _, option.Some(ref)) ->
             socket.Next(model, [socket.DiscardReply(ref)])
-          _ -> socket.Next(model, [])
+          socket.Message(_, _, _, option.None)
+          | socket.Binary(..)
+          | socket.Closed(..)
+          | socket.Info(..) -> socket.Next(model, [])
         }
       },
     )
@@ -703,7 +875,10 @@ pub fn repeated_disconnects_coalesce_while_callback_is_blocked_test() -> Nil {
             process.receive_forever(release)
             socket.Next(model, [])
           }
-          _ -> app_test_helper.accepting_update(model, input)
+          socket.Join(..)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Closed(..) -> app_test_helper.accepting_update(model, input)
         }
       },
     )
@@ -766,7 +941,9 @@ pub fn disconnect_drains_socket_and_router_input_before_closed_test() -> Nil {
             process.send(events, "closed:" <> topic)
             socket.Next(model, [])
           }
-          _ -> socket.Next(model, [])
+          socket.Message(_, _, _, option.None)
+          | socket.Binary(..)
+          | socket.Info(..) -> socket.Next(model, [])
         }
       },
     )
@@ -946,26 +1123,89 @@ pub fn saturated_router_rejects_admission_and_both_transport_frame_kinds_test() 
 }
 
 pub fn group_reports_partial_router_admission_test() -> Nil {
+  use <- unitest.tag("serial")
+  list.each([0, 1, 3], fn(admitted_count) {
+    use <- test_helper.with_isolated_caller(5000)
+    group_retries_original_remainder(admitted_count)
+  })
+}
+
+fn group_retries_original_remainder(admitted_count: Int) -> Nil {
   let assert Ok(sockets) =
     app_test_helper.start_app(
-      config() |> beryl.with_router_queue_limits(limits(1, 4096)),
+      config()
+        |> beryl.with_router_queue_limits(limits(3, 4096))
+        |> beryl.with_effect_limits(limits(8, 4096)),
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
     )
   let assert Ok(groups) = group.start()
   let assert Ok(Nil) = group.create(groups, "rooms")
-  let assert Ok(Nil) = group.add(groups, "rooms", "room:a")
-  let assert Ok(Nil) = group.add(groups, "rooms", "room:b")
-  let assert Ok(owner) = transport.runtime_pid(sockets)
-  with_suspended(owner, fn() {
-    group.broadcast(groups, sockets, "rooms", "event", json.null())
-    |> should.equal(
-      Error(group.BroadcastRejected(
-        1,
-        overload.Overloaded(overload.RouterQueue),
-      )),
-    )
+  group.broadcast(groups, sockets, "rooms", "event", json.null())
+  |> should.equal(Ok(Nil))
+  let topics = ["room:a", "room:b", "room:c", "room:d"]
+  let frames = helper.connect(sockets, "group-retry")
+  list.each(topics, fn(topic) {
+    group.add(groups, "rooms", topic) |> should.equal(Ok(Nil))
+    helper.join(sockets, "group-retry", topic, topic, topic)
+    helper.recv(frames)
+    |> string.contains("\"status\":\"ok\"")
+    |> should.be_true
   })
+  let assert Ok(original_topics) = group.topics(groups, "rooms")
+  let original_order = set.to_list(original_topics)
+  let assert Ok(owner) = transport.runtime_pid(sockets)
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(current) = snapshot.queue(sockets)
+      current.items == 0
+    },
+    1000,
+    5,
+  )
+  let remainder =
+    with_suspended(owner, fn() {
+      list.each(list.repeat(Nil, 3 - admitted_count), fn(_) {
+        beryl.broadcast(sockets, "unjoined", "filler", json.null())
+        |> should.equal(Ok(Nil))
+      })
+      let assert Error(group.BroadcastRejected(
+        admitted_topics: admitted,
+        rejected_topic: rejected,
+        remaining_topics: remaining,
+        reason: overload.Overloaded(overload.RouterQueue),
+      )) = group.broadcast(groups, sockets, "rooms", "event", json.null())
+      admitted |> should.equal(admitted_count)
+      let remainder = [rejected, ..remaining]
+      remainder |> should.equal(list.drop(original_order, admitted_count))
+      let assert Ok(current) = snapshot.queue(sockets)
+      current.items |> should.equal(3)
+      remainder
+    })
+  // Retry the captured traversal even after the group no longer exists.
+  group.delete(groups, "rooms") |> should.equal(Ok(Nil))
+  list.each(remainder, fn(topic) {
+    test_helper.wait_until(
+      fn() {
+        let assert Ok(current) = snapshot.queue(sockets)
+        current.items == 0
+      },
+      1000,
+      5,
+    )
+    beryl.broadcast(sockets, topic, "event", json.null())
+    |> should.equal(Ok(Nil))
+  })
+  let received = list.map(topics, fn(_) { helper.recv(frames) })
+  list.each(topics, fn(topic) {
+    received
+    |> list.filter(fn(frame) {
+      frame == "[null,null,\"" <> topic <> "\",\"event\",null]"
+    })
+    |> list.length
+    |> should.equal(1)
+  })
+  app_test_helper.recv_none(frames)
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
@@ -1000,6 +1240,77 @@ pub fn oversized_init_is_not_registered_test() -> Nil {
     close: fn() { Nil },
   )
   |> should.equal(Error(Nil))
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+}
+
+pub fn downstream_init_rejection_aborts_later_broadcast_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let started = process.new_subject()
+  let released = process.new_subject()
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      config()
+        |> beryl.with_max_connections_per_ip(1)
+        |> beryl.with_effect_limits(limits(2, 32_768))
+        |> beryl.with_router_queue_limits(limits(64, 4096)),
+      init: fn(info) {
+        case info.socket_id {
+          "init-rejected" -> {
+            process.send(started, process.self())
+            #(Nil, [
+              socket.Broadcast(
+                "room:a",
+                "oversized",
+                json.string(string.repeat("x", 8192)),
+              ),
+              socket.Broadcast("room:a", "unexpected", json.null()),
+            ])
+          }
+          _ -> #(Nil, [])
+        }
+      },
+      update: app_test_helper.accepting_update,
+    )
+  let peer = app_test_helper.connect(sockets, "healthy")
+  app_test_helper.join_ok(sockets, peer, "healthy", "room:a", "healthy", "join")
+  let assert Ok(owner) = transport.runtime_pid(sockets)
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(sockets, "192.0.2.88")
+  transport.bind_connection_slot(permit) |> should.equal(Ok(Nil))
+  transport.admit_socket(
+    sockets:,
+    owner:,
+    socket_id: "init-rejected",
+    send: fn(_) { Ok(Nil) },
+    send_binary: fn(_) { Ok(Nil) },
+    codec: option.None,
+    seed: socket.empty_seed(),
+    close: fn() {
+      transport.release_connection_slot(permit)
+      process.send(released, Nil)
+    },
+  )
+  |> should.equal(Error(Nil))
+  let assert Ok(initializer) = process.receive(started, 1000)
+  test_helper.wait_until(fn() { !process.is_alive(initializer) }, 1000, 5)
+  app_test_helper.route(
+    sockets,
+    "healthy",
+    "[null,\"after-init\",\"phoenix\",\"heartbeat\",{}]",
+  )
+  app_test_helper.recv(peer)
+  |> should.equal(
+    "[null,\"after-init\",\"phoenix\",\"phx_reply\",{\"status\":\"ok\",\"response\":{}}]",
+  )
+  app_test_helper.recv_none(peer)
+  let assert Ok(current) = snapshot.get(sockets)
+  snapshot.connected_sockets(current) |> should.equal(1)
+  process.receive(released, 1000) |> should.equal(Ok(Nil))
+  let assert Ok(replacement_permit) =
+    transport.acquire_connection_slot(sockets, "192.0.2.88")
+  transport.bind_connection_slot(replacement_permit) |> should.equal(Ok(Nil))
+  transport.acquire_connection_slot(sockets, "192.0.2.88") |> should.be_error
+  transport.release_connection_slot(replacement_permit)
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
@@ -1180,7 +1491,7 @@ pub fn saturated_worker_rejects_notify_while_sibling_progresses_test() -> Nil {
   test_helper.wait_until(
     fn() {
       let assert Ok(snapshot) = channel.queue_snapshot(hot)
-      snapshot.oldest_age_ms > 0
+      snapshot.oldest_age_milliseconds > 0
     },
     1000,
     1,

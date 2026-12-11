@@ -4,15 +4,15 @@
 
 The `beryl` entry module builds typed application dispatch and supervision.
 Native Erlang modules implement process calls, ETS queues/read models, pg
-integration, and telemetry. The internal `heirloom` module wraps ETS ownership.
+integration, and telemetry. The bundled `beryl_heirloom` package wraps ETS ownership.
 
 ## Interface
 
 - `beryl.Config`, `LoggingConfig`, and `Sockets` are opaque. Construct them with
-  `config(codec)`, `logging_config`, and `child_spec`; `LogLevel` selects
+  `config(codec)`, `logging_config`, and `supervised`; `LogLevel` selects
   diagnostic severity (`beryl.gleam:Config`, `beryl.gleam:LoggingConfig`,
   `beryl.gleam:Sockets`, `beryl.gleam:config`, `beryl.gleam:logging_config`,
-  `beryl.gleam:child_spec`, `beryl.gleam:LogLevel`).
+  `beryl.gleam:supervised`, `beryl.gleam:LogLevel`).
 - Configuration builders cover router/socket/worker/effect queues, PubSub,
   presence, telemetry/logging, heartbeat, connection limits, frame/message/
   join/channel rates, topic rules, and frame/topic/event sizes
@@ -20,7 +20,7 @@ integration, and telemetry. The internal `heirloom` module wraps ETS ownership.
   `beryl.gleam:with_worker_queue_limits`, `beryl.gleam:with_effect_limits`,
   `beryl.gleam:with_pubsub`, `beryl.gleam:with_presence_handle`,
   `beryl.gleam:with_telemetry`, `beryl.gleam:with_logging`,
-  `beryl.gleam:with_payload_preview_bytes`, `beryl.gleam:with_heartbeat`,
+  `beryl.gleam:with_payload_preview_graphemes`, `beryl.gleam:with_heartbeat`,
   `beryl.gleam:with_max_connections_per_ip`,
   `beryl.gleam:with_connection_rate_per_ip`, `beryl.gleam:with_max_connections`,
   `beryl.gleam:with_frame_rate`, `beryl.gleam:with_message_rate`,
@@ -39,18 +39,23 @@ integration, and telemetry. The internal `heirloom` module wraps ETS ownership.
 - [Module contracts](./beryl/README.md) cover raw socket and channel APIs,
   presence, PubSub, groups, snapshots, transport support, and wire encoding.
 - Native exports and `@internal` entry-module dispatch helpers are package
-  implementation details. `heirloom` also appears in the manifest's
-  `internal_modules` list (`beryl.gleam:app_dispatch`,
-  `heirloom.gleam:Table`, `../gleam.toml:internal_modules`).
+  implementation details (`beryl.gleam:app_dispatch`,
+  `../gleam.toml:internal_modules`). ETS primitives live in the independent
+  [beryl_heirloom package](../../beryl_heirloom/README.md); checkpoint process
+  lifecycle and recovery policy remain in `beryl/connection_limit`.
 
 ## Invariants
 
+- Payload previews are opt-in. `with_payload_preview_graphemes(graphemes: n)`
+  limits whole grapheme clusters, not UTF-8 bytes. Preview limits are separate
+  from the 256-byte diagnostic-field cap
+  (`beryl.gleam:with_payload_preview_graphemes`).
 - A codec is required. Configuration validation requires heartbeat timeout
   at least 2, rates at most 1,000,000,000, and valid topic-rate patterns.
   Non-positive rates mean unlimited; the first matching topic rule wins
   (`beryl.gleam:config`, `beryl.gleam:validate_config`,
   `beryl.gleam:with_topic_rate`).
-- `child_spec` builds a specification; a supervisor starts it. Name-backed
+- `supervised` builds a specification; a supervisor starts it. Name-backed
   handles survive runtime restarts. The factory starts before the runtime,
   so shutdown drains the runtime first (`beryl.gleam:build_app_subtree`,
   `beryl.gleam:child_spec_supervisor`).
@@ -58,8 +63,12 @@ integration, and telemetry. The internal `heirloom` module wraps ETS ownership.
   failed/timed-out admission releases the reservation and stops the child
   (`beryl.gleam:reserve_socket_start`, `beryl.gleam:finish_socket_admission`).
 - Reply-alias calls capture a PID and monitor it. Timeout/owner-down failures
-  remain distinct (`beryl_ffi.erl:pin_subject`, `beryl_ffi.erl:actor_call`,
-  `beryl_ffi.erl:connection_limit_call`).
+  remain distinct (`beryl/endpoint.gleam:capture`, `beryl_ffi.erl:actor_call`,
+  `beryl_work_queue_ffi.erl:bounded_call`).
+- Actors publish a PID-bound subject and its owner in one protected ETS row.
+  Actor exit removes the row. Stable handles can find a replacement endpoint;
+  subscriptions and timers retain their captured actor incarnation
+  (`beryl/endpoint.gleam:publish`, `beryl/endpoint.gleam:capture`).
 - The presence read model stores one protected ETS row per topic as
   `{Topic, Count, Entries}`. An absent topic differs from an unavailable table
   (`beryl_presence_read_ffi.erl:new_table`,
@@ -74,23 +83,22 @@ integration, and telemetry. The internal `heirloom` module wraps ETS ownership.
   dequeue until release, and recovery reclaims dead producers' reservations
   (`beryl_work_queue_ffi.erl:retain`, `beryl_work_queue_ffi.erl:recover`,
   `beryl_work_queue_ffi.erl:payload_bytes`).
-- `heirloom` key/value types provide compile-time tracking only. Ownership
+- `beryl_heirloom` key/value types provide compile-time tracking only. Ownership
   changes require the caller to own the table and recipients/heirs to be live
-  local processes (`heirloom.gleam:Table`, `heirloom_ffi.erl:ownership_precheck`,
-  `heirloom_ffi.erl:valid_local_process`, `heirloom_ffi.erl:give_away`).
+  local processes (see [beryl_heirloom](../../beryl_heirloom/README.md)).
 
 ## Side effects
 
 - Building the child specification allocates names and may warn about disabled
   abuse controls. Starting it creates the supervised runtime, factory, and
   optional limiter. `stop` drains sockets and closes transports; it does not
-  stop the separately owned presence process (`beryl.gleam:child_spec`,
+  stop the separately owned presence process (`beryl.gleam:supervised`,
   `beryl.gleam:build_app_subtree`, `beryl.gleam:child_spec_supervisor`,
   `beryl.gleam:stop`).
-- Native calls send messages, monitor processes, update checkpoint
-  `persistent_term` entries, and stop supervisors (`beryl_ffi.erl:actor_call`,
-  `beryl_ffi.erl:connection_limit_checkpoint_registry_put`,
-  `beryl_ffi.erl:stop_supervisor`).
+- Native calls send messages, monitor processes, and stop supervisors
+  (`beryl_ffi.erl:actor_call`, `beryl_ffi.erl:stop_supervisor`). Connection
+  limit checkpoints live in `beryl_heirloom` ETS tables
+  (`beryl/connection_limit.gleam:CheckpointTable`).
 - Presence and queue helpers mutate ETS; queue operations may invoke wake/
   cleanup callbacks (`beryl_presence_read_ffi.erl:put_topic`,
   `beryl_work_queue_ffi.erl:update`, `beryl_work_queue_ffi.erl:finish`).
@@ -98,14 +106,12 @@ integration, and telemetry. The internal `heirloom` module wraps ETS ownership.
   (`beryl_pubsub_supervisor.erl:start_scope`, `beryl_pubsub_ffi.erl:try_pg_join`,
   `beryl_pubsub_ffi.erl:publish_readiness`).
 - Telemetry FFI emits events and reads mailbox length; error FFI only formats
-  bounded diagnostic text (`beryl_telemetry_ffi.erl:execute`,
+  length-limited diagnostic text (`beryl_telemetry_ffi.erl:execute`,
   `beryl_telemetry_ffi.erl:mailbox_length`,
   `beryl_error_ffi.erl:describe_operation_failure`).
-- `heirloom` creates/mutates/deletes ETS tables, configures heirs, transfers
-  ownership, and converts table names to atoms (`heirloom_ffi.erl:create`,
-  `heirloom_ffi.erl:insert`, `heirloom_ffi.erl:delete`,
-  `heirloom_ffi.erl:set_heir`, `heirloom_ffi.erl:give_away`,
-  `heirloom_ffi.erl:table_name`).
+- `beryl_heirloom` creates/mutates/deletes ETS tables, configures heirs, transfers
+  ownership, and converts table names to atoms (see
+  [beryl_heirloom](../../beryl_heirloom/README.md)).
 
 ## Verification
 

@@ -1,6 +1,6 @@
 ---
 title: "beryl/snapshot"
-description: "A point-in-time snapshot of local runtime state."
+description: "Runtime occupancy and connection-count snapshots for `beryl.Sockets`."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,7 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-A point-in-time snapshot of local runtime state.
+Runtime occupancy and connection-count snapshots for `beryl.Sockets`.
 
  Snapshots are point-in-time values as observed by the runtime process
  servicing the request. Counts may lag in-flight connect and disconnect
@@ -54,7 +54,11 @@ A point-in-time snapshot of local runtime state.
 pub type Snapshot
 ```
 
-A point-in-time snapshot of local runtime state.
+Point-in-time counts of active connections, joined memberships, and active
+ topics for a beryl runtime.
+
+ Inspect with `connected_sockets`, `joined_socket_topic_pairs`, and
+ `active_topics`.
 
 <div class="api-entry-anchor" id="api-type-snapshoterror" aria-hidden="true"></div>
 
@@ -65,10 +69,14 @@ pub type SnapshotError {
   RuntimeUnavailable
   RequestTimedOut
   AdmissionRejected(overload.AdmissionError)
+  InvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 Errors from a runtime snapshot request.
+
+ Exhaustive matches must include `InvalidTimeout`, although `get` uses
+ a fixed valid timeout.
 
 #### Constructors
 
@@ -78,7 +86,7 @@ Errors from a runtime snapshot request.
 RuntimeUnavailable
 ```
 
-The local socket runtime is not running.
+The runtime process is stopped, unreachable, or on another node.
 
 ##### `RequestTimedOut`
 
@@ -86,7 +94,7 @@ The local socket runtime is not running.
 RequestTimedOut
 ```
 
-The runtime did not process the request before the timeout.
+The runtime did not reply before the configured call timeout elapsed.
 
 ##### `AdmissionRejected`
 
@@ -94,7 +102,16 @@ The runtime did not process the request before the timeout.
 AdmissionRejected(overload.AdmissionError)
 ```
 
-The request did not enter the runtime queue.
+The router queue rejected the snapshot request (for example due to
+ overload or closure).
+
+##### `InvalidTimeout`
+
+```gleam
+InvalidTimeout(timeout_milliseconds: Int)
+```
+
+The internal request timeout was invalid; no request was admitted.
 
 ## Functions
 
@@ -106,7 +123,8 @@ The request did not enter the runtime queue.
 pub fn active_topics(Snapshot) -> Int
 ```
 
-Return the number of topics with at least one local joined socket.
+Returns the number of distinct topics with at least one established socket
+ membership in `snapshot`.
 
 <div class="api-entry-anchor" id="api-function-connected_sockets" aria-hidden="true"></div>
 
@@ -129,13 +147,29 @@ pub fn get(beryl.Sockets) -> Result(Snapshot, SnapshotError)
 Request a snapshot from the local runtime.
 
  The request waits for about one second at most. During a runtime restart,
- this function returns `RuntimeUnavailable` or `RequestTimedOut`. An
- full runtime queue returns `AdmissionRejected`.
+ this function returns `RuntimeUnavailable` or `RequestTimedOut`. A
+ full runtime queue returns `AdmissionRejected`. A handle from another BEAM
+ node returns `RuntimeUnavailable` without reading a local namesake.
  Neither condition panics. This API reports only the node represented by
  `sockets`; aggregate multi-node statistics outside beryl.
 
  Start with roughly once-per-second polling or less, then measure the
  observation load for your workload.
+
+ #### Examples
+
+ ```gleam
+ import beryl/snapshot
+
+ let _counts = case snapshot.get(sockets) {
+   Ok(current) -> #(
+     snapshot.connected_sockets(current),
+     snapshot.joined_socket_topic_pairs(current),
+     snapshot.active_topics(current),
+   )
+   Error(_) -> #(0, 0, 0)
+ }
+ ```
 
 <div class="api-entry-anchor" id="api-function-joined_socket_topic_pairs" aria-hidden="true"></div>
 
@@ -157,4 +191,16 @@ Return the number of joined socket/topic pairs.
 pub fn queue(beryl.Sockets) -> Result(overload.Occupancy, overload.AdmissionError)
 ```
 
-Read local router admission accounting without waiting for a router turn.
+Returns a point-in-time `overload.Occupancy` snapshot of the runtime's
+ router work queue.
+
+ #### Examples
+
+ ```gleam
+ import beryl/snapshot
+
+ let _queue_usage = case snapshot.queue(sockets) {
+   Ok(occupancy) -> #(occupancy.items, occupancy.max_items)
+   Error(_) -> #(0, 0)
+ }
+ ```

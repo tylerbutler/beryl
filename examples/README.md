@@ -10,7 +10,8 @@ the tree from release.
 ## Subdirectories and boundaries
 
 - [Chat rooms](./chatrooms/README.md): authenticated chat, lobby invalidations,
-  groups, and capped session presence.
+  groups, and capped session presence. Its separate `/phoenix` page runs the
+  official Phoenix Channels chat tutorial against beryl.
 - [Collaborative documents](./collab_docs/README.md): tenant-signed document
   channels, an actor store, and a nested JavaScript CRDT client.
 - [Cursors](./cursors/README.md): raw per-topic dispatch, cursor movement,
@@ -22,17 +23,17 @@ the tree from release.
 - [Lustre presence](./lustre_presence/README.md): signed browser sessions and a
   nested Lustre/JavaScript client.
 - [Portable channels](./portable_channels/README.md): a Cloudflare Durable
-  Object host for bounded protocol transitions and Roost framing.
+  Object host for pure protocol transitions and Roost framing.
 - [Showcase](./showcase/README.md): sibling demo composition behind one server;
   its document HTTP route remains disabled.
 
 ## Interface
 
 The child contracts identify executable modules, handler factories, and
-browser APIs. The manifests declare local package ownership: most server
-examples use beryl and transport path dependencies; `portable_channels`
-uses the portable protocol package and Roost. The nested document and
-Lustre clients are separate JavaScript-targeted Gleam packages.
+browser APIs. The browser demos use `beryl_ewe` for WebSockets and Ewe for
+HTTP on the same listener. `load_test` runs the same benchmark on Mist or Ewe;
+`portable_channels` uses the portable protocol package and Roost. The nested
+document and Lustre clients are separate JavaScript-targeted Gleam packages.
 
 ## Invariants
 

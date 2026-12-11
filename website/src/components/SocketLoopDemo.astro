@@ -100,7 +100,7 @@ import "../styles/tutorial-demos.css";
 				animate(packet, [
 					{ transform: "translateX(-14px)", opacity: 1 },
 					{ transform: `translateX(${wire.clientWidth - 14}px)`, opacity: 1 },
-				], 600, () => {
+				], 1800, () => {
 					received = sent;
 					client.textContent = String(sent);
 					client.removeAttribute("aria-label");

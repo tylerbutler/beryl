@@ -1,10 +1,12 @@
 -module(beryl_test_process_ffi).
 -export([limit_schedulers/1, mailbox_length/1, queue_memory_evidence/0,
-         with_suspended/2,
+         with_suspended/2, recovery_wake_counts/1,
          queue_call_lifecycle/0, publication_cleanup_races/0,
          stale_lifecycle_signals/3, monitored_by_count/1, monitor_count/1,
          suspend_process/1, resume_process/1, socket_queue/2,
-         socket_actor/2, worker_report_pending/3, queue_ledger_bytes/1]).
+         socket_actor/2, worker_report_pending/3, queue_ledger_bytes/1,
+         socket_subject/2, socket_shutdown_snapshot/2,
+         awaiting_stopping_worker/1, socket_control_counts/2]).
 
 queue_ledger_bytes({Table, _, _, _, _, _, _}) ->
     [{state, State}] = ets:lookup(Table, state),
@@ -25,6 +27,83 @@ socket_queue(Router, SocketId) ->
 socket_actor(Router, SocketId) ->
     {_, Owner, _, _, _, _, _} = socket_queue(Router, SocketId),
     Owner.
+
+%% Regression-only inspection. Layout mismatches, missing actors, process exits
+%% and system-message timeouts are test failures, not empty snapshots.
+%% timer_subject is appended after role at element 25: earlier indices stay fixed.
+runtime_state(Pid) ->
+    State = sys:get_state(Pid, 1000),
+    true = is_tuple(State)
+        andalso tuple_size(State) =:= 26
+        andalso element(1, State) =:= state,
+    State.
+
+%% Return the real Subject from SocketActorRef, never a reconstructed subject
+%% or an identity conversion of a private record into an invented Gleam type.
+-spec socket_subject(pid(), binary()) -> {subject, pid(), reference()}.
+socket_subject(Router, SocketId) when is_binary(SocketId) ->
+    State = runtime_state(Router),
+    {router_role, Actors, Monitors, _StopReply, _StopFinalized} =
+        element(25, State),
+    true = is_map(Actors) andalso is_map(Monitors),
+    {socket_actor_ref, Subject, Pid, ActorMonitor, AdmissionMonitor,
+     _Admission, Close, _Queue, _Topics, _ConnectedAt} = maps:get(SocketId, Actors),
+    true = is_pid(Pid) andalso is_reference(ActorMonitor)
+        andalso is_reference(AdmissionMonitor) andalso is_function(Close, 0),
+    {subject, Pid, Tag} = Subject,
+    true = is_reference(Tag),
+    Subject.
+
+%% sys:get_state is a between-turn barrier: observing WorkerWait here proves
+%% the actor has actually parked, rather than merely entered on_terminate.
+%% Do not use this once synchronous stopping wait has begun; it cannot reply
+%% to system messages until that turn finishes.
+-spec socket_shutdown_snapshot(pid(), binary()) ->
+    {boolean(), non_neg_integer(), boolean()}.
+socket_shutdown_snapshot(SocketPid, SocketId) when is_binary(SocketId) ->
+    State = runtime_state(SocketPid),
+    Suspended = element(20, State),
+    Queued = element(21, State),
+    Stopping = element(23, State),
+    true = is_map(Suspended) andalso is_map(Queued) andalso is_boolean(Stopping),
+    IsWorkerWait = case maps:find(SocketId, Suspended) of
+        {ok, {suspension, {worker_wait, _Topic, _Worker, _JoinRef,
+                          _Reason, _Continuation}, _Timer, _Stack}} -> true;
+        {ok, {suspension, {presence_wait, _OperationId, _Operation},
+              _Timer, _Stack}} -> false;
+        error -> false
+    end,
+    {IsWorkerWait, length(maps:get(SocketId, Queued, [])), Stopping}.
+
+%% One bounded-depth VM stack sample, no sleeps or internal polling. The
+%% caller owns the polling deadline and worker gate. A dead actor is not
+%% waiting; observing true is only a point-in-time scheduling observation.
+-spec awaiting_stopping_worker(pid()) -> boolean().
+awaiting_stopping_worker(SocketPid) ->
+    case process_info(SocketPid, current_stacktrace) of
+        {current_stacktrace, Stack} ->
+            lists:any(fun
+                ({'beryl@runtime', await_worker_message, 4, _Location}) -> true;
+                (_) -> false
+            end, Stack);
+        undefined -> false
+    end.
+
+%% Inspect without consuming. Only the exact socket Subject tag and the two
+%% nullary runtime control constructors count; unrelated mailbox traffic does
+%% not. The caller must suspend the actor if it needs stable mailbox counts.
+-spec socket_control_counts(pid(), {subject, pid(), reference()}) ->
+    {non_neg_integer(), non_neg_integer()}.
+socket_control_counts(SocketPid, {subject, SocketPid, Tag})
+        when is_reference(Tag) ->
+    {messages, Messages} = process_info(SocketPid, messages),
+    lists:foldl(fun
+        ({MessageTag, work_available}, {Wakes, Ticks}) when MessageTag =:= Tag ->
+            {Wakes + 1, Ticks};
+        ({MessageTag, work_recovery_tick}, {Wakes, Ticks}) when MessageTag =:= Tag ->
+            {Wakes, Ticks + 1};
+        (_, Counts) -> Counts
+    end, {0, 0}, Messages).
 
 worker_report_pending(Router, SocketId, Worker) ->
     {Table, _, _, _, _, _, _} = socket_queue(Router, SocketId),
@@ -53,6 +132,79 @@ with_suspended(Pid, Action) ->
     true = erlang:suspend_process(Pid),
     try Action()
     after erlang:resume_process(Pid)
+    end.
+
+%% Call from with_isolated_caller with a fresh, idle router whose queue admits
+%% eight stats requests. The caller owns app shutdown; this helper always
+%% resumes the router and removes its private reply alias and monitor.
+recovery_wake_counts(Router) ->
+    {registered_name, Name} = process_info(Router, registered_name),
+    %% Queue wakes use the actor-published PID subject, not the named ingress.
+    {ok, {{subject, Router, WakeTag}, Router}} = beryl_endpoint_ffi:lookup(Name),
+    true = is_reference(WakeTag),
+    {ok, Queue = {_, Router, _, _, _, _, _}} =
+        beryl_work_queue_ffi:lookup(Name),
+    Alias = erlang:alias(),
+    Tag = make_ref(),
+    Monitor = erlang:monitor(process, Router),
+    try
+        with_suspended(Router, fun() ->
+            {ok, {occupancy, router_queue, 0, 0, _, _, _, _, _, _, _}} =
+                beryl_work_queue_ffi:snapshot(Queue),
+            0 = work_available_count(Router, WakeTag),
+            lists:foreach(fun(_) ->
+                Router ! {Name, work_recovery_tick}
+            end, lists:seq(1, 4)),
+            lists:foreach(fun(Index) ->
+                Reply = fun(_) ->
+                    Count = work_available_count(self(), WakeTag),
+                    Alias ! {Tag, Index, Count},
+                    nil
+                end,
+                {ok, _} = beryl_work_queue_ffi:publish_value(
+                    Queue, {get_stats, Reply})
+            end, lists:seq(1, 8)),
+            %% All publications share the real queue's single notification.
+            1 = work_available_count(Router, WakeTag)
+        end),
+        Deadline = erlang:monotonic_time(millisecond) + 1000,
+        Counts = [receive
+            {Tag, Index, Count} when is_integer(Count), Count >= 0 -> Count;
+            {'DOWN', Monitor, process, Router, Reason} ->
+                error({recovery_wake_router_down, Reason})
+        after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+            error({recovery_wake_reply_timeout, Index})
+        end || Index <- lists:seq(1, 8)],
+        %% The final request's continuation was queued before its reply.
+        %% This raw barrier therefore observes its reservation released.
+        Router ! {Name, {get_stats, fun(_) ->
+            Alias ! {Tag, barrier}, nil
+        end}},
+        receive
+            {Tag, barrier} -> ok;
+            {'DOWN', Monitor, process, Router, Reason} ->
+                error({recovery_wake_router_down, Reason})
+        after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+            error(recovery_wake_barrier_timeout)
+        end,
+        {ok, {occupancy, router_queue, 0, 0, _, _, _, _, _, _, _}} =
+            beryl_work_queue_ffi:snapshot(Queue),
+        Counts
+    after
+        erlang:unalias(Alias),
+        erlang:demonitor(Monitor, [flush]),
+        flush_recovery_wake_replies(Tag)
+    end.
+
+work_available_count(Pid, WakeTag) ->
+    {messages, Messages} = process_info(Pid, messages),
+    length([ok || {Tag, work_available} <- Messages, Tag =:= WakeTag]).
+
+flush_recovery_wake_replies(Tag) ->
+    receive
+        {Tag, _, _} -> flush_recovery_wake_replies(Tag);
+        {Tag, barrier} -> flush_recovery_wake_replies(Tag)
+    after 0 -> ok
     end.
 
 queue_call_lifecycle() ->

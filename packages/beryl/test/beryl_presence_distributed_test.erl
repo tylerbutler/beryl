@@ -6,7 +6,7 @@
          start_reply_gate/1, held_reply_count/1, release_replies/1,
          start_lagging_replica/2, start_held_replica/2, legacy_snapshot/1,
          start_subscriber/1, broadcast_matrix/1, detailed_view/1,
-         detailed_diffs/1]).
+         detailed_diffs/1, start_supervised_replica/3]).
 
 -define(TOPIC, <<"room:distributed">>).
 -define(SYNC_TOPIC, <<"beryl:presence:sync">>).
@@ -14,6 +14,230 @@
 -define(SOCKET_SCOPE, <<"beryl_presence_socket_frames_test">>).
 -define(PUBSUB_SCOPE, <<"beryl_distributed_pubsub">>).
 -define(ISOLATED_SCOPE, <<"beryl_distributed_isolated">>).
+-define(TABLE_LOSS_SCOPE, <<"beryl_presence_read_table_loss_test">>).
+
+remote_sync_read_table_loss_restarts_presence_test_() ->
+    {timeout, 30, fun() ->
+        with_read_table_loss_pair(fun(Source, Receiver) ->
+            {OldTable, StaleReply} = with_read_table_loss(Source, Receiver, fun() ->
+                {ok, _} = local_track(Source, <<"extra">>),
+                %% No periodic ticks: only this requested snapshot can merge
+                %% the extra entry into the receiver's now-missing table.
+                held_snapshot_round(Source, Receiver)
+            end),
+            Restarted = await_read_table_rebuild(Receiver, OldTable),
+            await_local_view(Restarted, [<<"initial">>, <<"fault">>, <<"extra">>]),
+            assert_stale_snapshot_ignored(Restarted, StaleReply),
+            {ok, _} = local_track(Restarted, <<"rebuilt">>),
+            await_local_view(Restarted,
+                [<<"initial">>, <<"fault">>, <<"extra">>, <<"rebuilt">>])
+        end)
+    end}.
+
+replica_down_read_table_loss_restarts_presence_test_() ->
+    {timeout, 30, fun() ->
+        with_read_table_loss_pair(fun(Source, Receiver) ->
+            %% Save an authentic, correlated snapshot before its owner dies.
+            StaleReply = held_snapshot_round(Source, Receiver),
+            await_snapshot_settled(Source, Receiver),
+            {OldTable, nil} = with_read_table_loss(Source, Receiver, fun() ->
+                kill_replica(Source)
+            end),
+            Restarted = await_read_table_rebuild(Receiver, OldTable),
+            await_local_view(Restarted, []),
+            assert_stale_snapshot_ignored(Restarted, StaleReply),
+            {ok, _} = local_track(Restarted, <<"rebuilt">>),
+            await_local_view(Restarted, [<<"rebuilt">>])
+        end)
+    end}.
+
+with_read_table_loss_pair(Run) ->
+    Source = start_replica(?TABLE_LOSS_SCOPE, <<"source">>, 0),
+    try
+        await(source_initial_round, fun() -> sync_round(Source) > 0 end),
+        {ok, _} = local_track(Source, <<"initial">>),
+        %% Only this fixture's callback consumes the public one-shot control
+        %% request. No actor system-message support or production hook is needed.
+        Control = ets:new(?MODULE, [set, public]),
+        try
+            Receiver0 = start_supervised_replica(
+                ?TABLE_LOSS_SCOPE, <<"receiver">>, 0,
+                fun(Config, Collector) ->
+                    'beryl@presence':with_on_diff(Config, fun(Diff) ->
+                        read_table_loss_callback(Collector, Control, Diff)
+                    end)
+                end),
+            Receiver = Receiver0#{fault_control => Control},
+            try
+                await_local_view(Receiver, [<<"initial">>]),
+                await_snapshot_settled(Source, Receiver),
+                ?assertEqual(#{joins => [<<"initial">>], leaves => []},
+                    diff_history(Receiver)),
+                Run(Source, Receiver)
+            after
+                try
+                    ok = gen_server:stop(maps:get(supervisor, Receiver), shutdown, 5000)
+                after
+                    stop_read_table_loss_process(maps:get(collector, Receiver))
+                end
+            end
+        after
+            true = ets:delete(Control)
+        end
+    after
+        try
+            stop_read_table_loss_process(maps:get(pid, Source))
+        after
+            stop_read_table_loss_process(maps:get(collector, Source))
+        end
+    end.
+
+read_table_loss_callback(Collector, Control, Diff) ->
+    Ref = make_ref(),
+    Collector ! {presence_diff, Diff, self(), Ref},
+    receive {Ref, diff_recorded} -> ok
+    after 5000 -> error(diff_recording_timeout)
+    end,
+    case ets:take(Control, delete_read_table) of
+        [] -> nil;
+        [{delete_read_table, Table, Caller, FaultRef}] ->
+            %% A preparatory remote join leaves the table absent before the
+            %% sync or DOWN under test. Older callback ordering also makes
+            %% this preparatory merge fail; neither path is a local mutation.
+            local_node = 'beryl@presence':diff_scope(Diff),
+            [<<"fault">>] = diff_keys([Diff], diff_joins),
+            [] = diff_keys([Diff], diff_leaves),
+            Owner = self(),
+            Owner = ets:info(Table, owner),
+            true = ets:delete(Table),
+            Caller ! {FaultRef, table_deleted},
+            nil
+    end.
+
+local_track(Instance, Key) ->
+    'beryl@presence':track(handle(Instance), ?TOPIC, Key, Key, 'gleam@json':null()).
+
+await_local_view(Instance, Keys) ->
+    Entries = lists:sort([{Key, Key} || Key <- Keys]),
+    Expected = #{entries => Entries, count => length(Keys), crdt => Entries},
+    await({local_presence_view, Keys}, fun() -> view(Instance) =:= Expected end).
+
+await_snapshot_settled(Source, Receiver) ->
+    await(snapshot_requests_settled, fun() ->
+        lists:all(fun(#{pid := Pid}) ->
+            {some, Sync} = element(6, sys:get_state(Pid)),
+            map_size(element(3, Sync)) =:= 0
+        end, [Source, Receiver])
+    end).
+
+held_snapshot_round(#{pid := SourcePid} = Source, Receiver) ->
+    %% Suspend only the snapshot owner, not distribution or pg. The explicit
+    %% receiver round records a request before the source is allowed to reply.
+    ok = sys:suspend(SourcePid),
+    try
+        nil = request_round(Receiver),
+        {some, Sync} = element(6, sys:get_state(maps:get(pid, Receiver))),
+        Pending = maps:get(SourcePid, element(3, Sync)),
+        {sync_reply, element(2, Pending), SourcePid,
+            beryl_presence_state_ffi:owner_snapshot(crdt(Source))}
+    after
+        ok = sys:resume(SourcePid)
+    end.
+
+with_read_table_loss(Source, #{pid := Pid, supervisor := Supervisor,
+        collector := Collector, fault_control := Control} = Receiver, Trigger) ->
+    %% Keep the supervisor from retrying until the original actor's callback
+    %% history is fenced. This separates failed publication from valid repair.
+    ok = sys:suspend(Supervisor),
+    try
+        %% GetState is supported by gleam_otp; ReplaceState is not. Instead,
+        %% arm the fixture callback, which executes in the ETS owner's context.
+        Table = element(12, sys:get_state(Pid)),
+        TableId = ets:whereis(Table),
+        ?assertNotEqual(undefined, TableId),
+        FaultRef = make_ref(),
+        true = ets:insert(Control, {delete_read_table, Table, self(), FaultRef}),
+        {ok, _} = local_track(Source, <<"fault">>),
+        nil = request_round(Receiver),
+        receive {FaultRef, table_deleted} -> ok
+        after 5000 -> error(read_table_deletion_timeout)
+        end,
+        await_snapshot_settled(Source, Receiver),
+        ?assertEqual(undefined, ets:info(Table)),
+        %% Fence the preparatory callback before recording history for the
+        %% subsequent failed publication.
+        History = read_table_loss_history(Receiver),
+        Ref = make_ref(),
+        Collector ! {watch_replica, Pid, self(), Ref},
+        receive {Ref, watching} -> ok
+        after 5000 -> error(replica_watch_timeout)
+        end,
+        Result = Trigger(),
+        receive {Ref, replica_stopped, Pid} -> ok
+        after 5000 -> error({presence_did_not_stop_after_table_loss, Pid})
+        end,
+        ?assertNot(is_process_alive(Pid)),
+        %% Neither the failed merge nor the failed replica removal may emit a
+        %% callback. Check before resuming the supervisor (and any valid retry).
+        ?assertEqual(History, collected_diffs(Collector)),
+        {{Table, TableId}, Result}
+    after
+        ok = sys:resume(Supervisor)
+    end.
+
+await_read_table_rebuild(#{pid := OldPid} = Receiver, {OldTable, OldTableId}) ->
+    Subject = 'beryl@presence':subject(handle(Receiver)),
+    await(presence_read_table_restarted, fun() ->
+        case 'gleam@erlang@process':subject_owner(Subject) of
+            {ok, Pid} when Pid =/= OldPid -> is_process_alive(Pid);
+            _ -> false
+        end
+    end),
+    {ok, NewPid} = 'gleam@erlang@process':subject_owner(Subject),
+    NewTable = element(12, sys:get_state(NewPid)),
+    %% The stable name is reused, but the ETS table identity must be new.
+    ?assertEqual(OldTable, NewTable),
+    ?assertNotEqual(OldTableId, ets:whereis(NewTable)),
+    ?assertEqual(NewPid, ets:info(NewTable, owner)),
+    %% Preserve the original name-backed handle; only private inspection needs
+    %% the replacement PID. Public list/count/track must resolve it themselves.
+    Receiver#{pid := NewPid}.
+
+assert_stale_snapshot_ignored(Receiver, StaleReply) ->
+    Before = view(Receiver),
+    History = read_table_loss_history(Receiver),
+    'gleam@erlang@process':send('beryl@presence':subject(handle(Receiver)),
+        {remote_snapshot, StaleReply}),
+    After = read_table_loss_history(Receiver),
+    ?assertEqual(Before, view(Receiver)),
+    ?assertEqual(History, After).
+
+read_table_loss_history(#{pid := Pid, collector := Collector}) ->
+    %% Every fixture callback waits for the collector's acknowledgement.
+    %% Therefore this supported actor barrier also fences callback collection.
+    _ = sys:get_state(Pid),
+    collected_diffs(Collector).
+
+stop_read_table_loss_process(Pid) ->
+    Monitor = monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Monitor, process, Pid, _Reason} -> ok
+    after 5000 -> error({fixture_did_not_stop, Pid})
+    end.
+
+foreign_handles_do_not_resolve_local_namesakes_test_() ->
+    {timeout, 30, fun() ->
+        with_peers(2, fun([A, B]) ->
+            connect(A, B),
+            Foreign = call(A, foreign_handle_test, start_fixture, []),
+            Local = call(B, foreign_handle_test, start_fixture, []),
+            %% Assertions run in Gleam, including every public error match
+            %% and the PubSub query that formerly raised badarg.
+            nil = call(B, foreign_handle_test, reject_foreign, [Foreign, Local]),
+            nil = call(A, foreign_handle_test, assert_unchanged, [Foreign]),
+            nil = call(B, foreign_handle_test, assert_unchanged, [Local])
+        end)
+    end}.
 
 pubsub_wire_scope_and_sender_exclusion_test_() ->
     {timeout, 30, fun() ->
@@ -255,6 +479,73 @@ quiet_pg_recovery_test_() ->
         end)
     end}.
 
+registry_replacement_recovers_supervised_presence_test_() ->
+    {timeout, 30, fun() ->
+        with_peers(2, fun([A, B]) ->
+            connect(A, B),
+            Source = call(A, ?MODULE, start_supervised_replica,
+                [?SCOPE, <<"source">>, 30]),
+            Receiver = start(B, <<"receiver">>, 30),
+            Supervisor = maps:get(supervisor, Source),
+            OldPid = maps:get(pid, Source),
+            OldPubSub = presence_pubsub(A),
+            Scope = binary_to_existing_atom(?SCOPE, utf8),
+            {ok, Registry} = call(A, beryl_pubsub_ffi, start_pg_scope, [Scope]),
+            OldRegistry = call(A, 'beryl@pubsub_membership', pid, [Registry]),
+            {ok, OldRef} = track(A, Source, <<"before-restart">>),
+            {ok, _} = track(B, Receiver, <<"survivor">>),
+            await_view(A, Source, [<<"before-restart">>, <<"survivor">>]),
+            await_view(B, Receiver, [<<"before-restart">>, <<"survivor">>]),
+
+            %% Replace the registry, not merely pg. Captured PubSub handles
+            %% cannot adopt this new registry; the child must start afresh
+            %% from the scope config in its original application supervisor.
+            nil = call(A, beryl_pubsub_test_ffi, kill_registry, [Scope]),
+            Subject = presence_call(A, subject, [handle(Source)]),
+            await({presence_restarted, element(2, A)}, fun() ->
+                case call(A, 'gleam@erlang@process', subject_owner, [Subject]) of
+                    {ok, Pid} when Pid =/= OldPid ->
+                        call(A, erlang, is_process_alive, [Pid]);
+                    _ -> false
+                end
+            end),
+            {ok, NewPid} = call(A, 'gleam@erlang@process', subject_owner, [Subject]),
+            %% Keep the original name-backed handle, refreshing only the PID
+            %% used by the private CRDT inspection helpers.
+            Restarted = Source#{pid := NewPid},
+            ?assertNot(call(A, erlang, is_process_alive, [OldPid])),
+            ?assert(call(A, erlang, is_process_alive, [Supervisor])),
+            [{_, NewPid, worker, _}] =
+                call(A, supervisor, which_children, [Supervisor]),
+            {ok, NewRegistry} = call(A, beryl_pubsub_ffi, start_pg_scope, [Scope]),
+            ?assertNotEqual(OldRegistry,
+                call(A, 'beryl@pubsub_membership', pid, [NewRegistry])),
+            ?assertNot(call(A, erlang, is_process_alive, [OldRegistry])),
+            Unavailable = {error, {membership_call_failed, call_unavailable}},
+            ?assertEqual(Unavailable,
+                call(A, 'beryl@pubsub', subscribers, [OldPubSub, ?SYNC_TOPIC])),
+            await_members(A, 2),
+            await_members(B, 2),
+            await_view(A, Restarted, [<<"survivor">>]),
+            await_view(B, Receiver, [<<"survivor">>]),
+            %% A pre-restart ref is gone, but untrack remains idempotent.
+            {ok, nil} = presence_call(A, untrack, [handle(Source), OldRef]),
+            {ok, RefA} = track(A, Source, <<"after-a">>),
+            {ok, RefB} = track(B, Receiver, <<"after-b">>),
+            lists:foreach(fun({Peer, Instance}) ->
+                await_view(Peer, Instance,
+                    [<<"after-a">>, <<"after-b">>, <<"survivor">>])
+            end, [{A, Restarted}, {B, Receiver}]),
+            {ok, nil} = presence_call(A, untrack, [handle(Source), RefA]),
+            {ok, nil} = presence_call(B, untrack, [handle(Receiver), RefB]),
+            await_view(A, Restarted, [<<"survivor">>]),
+            await_view(B, Receiver, [<<"survivor">>]),
+            ?assertEqual(Unavailable,
+                call(A, 'beryl@pubsub', subscriber_count, [OldPubSub, ?SYNC_TOPIC])),
+            ?assert(call(A, erlang, is_process_alive, [Supervisor]))
+        end)
+    end}.
+
 empty_restart_repairs_without_track_test_() ->
     {timeout, 30, fun() ->
         with_peers(2, fun([A, B]) ->
@@ -401,7 +692,20 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
         with_peers(2, fun([A, B]) ->
             {Old, Current, Receiver, Proxy, CurrentRef} = held_predecessor(A, B),
             OldPid = maps:get(pid, Old),
+            CurrentPid = maps:get(pid, Current),
             CurrentReplica = call(A, ?MODULE, replica, [Current]),
+            StableMeta = 'gleam@json':object([
+                {<<"status">>, 'gleam@json':string(<<"untouched">>)}]),
+            {ok, StableRef} = presence_call(A, track,
+                [handle(Current), ?TOPIC, <<"stable">>, <<"stable">>, StableMeta]),
+            Stable = {<<"stable">>, <<"stable">>,
+                #{<<"status">> => <<"untouched">>, <<"phx_ref">> => StableRef}},
+            Changed = {<<"current">>, <<"current">>, null},
+            Local = {<<"local">>, <<"local">>, null},
+            Fresh = {<<"after-retention">>, <<"after-retention">>, null},
+            nil = call(A, ?MODULE, request_round, [Current]),
+            await_details(B, Receiver, [Changed, Stable]),
+            await_detailed_diffs(B, Receiver, [Changed, Stable], []),
             PendingScope = <<"beryl_presence_unconfirmed_retirement_test">>,
             PendingOnly = call(B, ?MODULE, start_replica,
                 [PendingScope, <<"pending-only">>, 0]),
@@ -419,13 +723,14 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
             {ok, _} = track(B, Receiver, <<"local">>),
             Started = call(B, erlang, monotonic_time, [millisecond]),
             disconnect(A, B),
-            await_view(B, Receiver, [<<"local">>]),
-            #{clocks := Retained, entries := 2} =
+            await_details(B, Receiver, [Local]),
+            #{clocks := Retained, entries := 3} =
                 call(B, ?MODULE, retained, [Receiver]),
             ?assert(maps:is_key(CurrentReplica, Retained)),
             ?assert(call(B, ?MODULE, pending_request, [Receiver, OldPid])),
             {ok, nil} = presence_call(A, untrack, [handle(Current), CurrentRef]),
             {ok, _} = track(A, Current, <<"after-retention">>),
+            await_details(A, Current, [Fresh, Stable]),
             %% Exercise the real 60-second policy, including with periodic
             %% requests disabled. No clock rewriting or shortened test TTL.
             await({retirement, element(2, B)}, fun() ->
@@ -435,6 +740,9 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
             end, 70000),
             Elapsed = call(B, erlang, monotonic_time, [millisecond]) - Started,
             ?assert(Elapsed >= 60000),
+            #{clocks := Watermarks, entries := 1, owners := 0} =
+                call(B, ?MODULE, retained, [Receiver]),
+            ?assert(maps:is_key(CurrentReplica, Watermarks)),
             ?assertNot(call(B, ?MODULE, pending_request, [Receiver, OldPid])),
             %% PendingOnly retires requests on its own independent tick.
             await({pending_request_retirement, element(2, B)}, fun() ->
@@ -445,16 +753,27 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
             nil = call(B, ?MODULE, release_replies, [PendingGate]),
             await_view(B, PendingOnly, []),
             nil = call(B, ?MODULE, release_replies, [Proxy]),
-            await_view(B, Receiver, [<<"local">>]),
-            await_diff(B, Receiver, leaves, [<<"current">>]),
+            await_details(B, Receiver, [Local]),
+            await_detailed_diffs(B, Receiver, [Changed, Stable, Local],
+                [Changed, Stable]),
+            #{clocks := Watermarks} = call(B, ?MODULE, retained, [Receiver]),
+            await_details(A, Current, [Fresh, Stable]),
             connect(A, B),
             await_member(A, maps:get(pid, Receiver)),
-            await_member(B, maps:get(pid, Current)),
+            await_member(B, CurrentPid),
+            %% Only a fresh owner snapshot may restore compacted entries.
+            %% Stable keeps its original ref/meta: no update or re-track.
+            nil = call(B, ?MODULE, request_round, [Receiver]),
             nil = call(A, ?MODULE, request_round, [Current]),
-            await_view(B, Receiver, [<<"after-retention">>, <<"local">>]),
+            await_details(B, Receiver, [Fresh, Local, Stable]),
+            await_detailed_diffs(B, Receiver,
+                [Changed, Stable, Local, Fresh, Stable], [Changed, Stable]),
             await_diff(B, Receiver, joins,
-                [<<"after-retention">>, <<"current">>, <<"local">>]),
-            await_diff(B, Receiver, leaves, [<<"current">>]),
+                [<<"after-retention">>, <<"current">>, <<"local">>,
+                 <<"stable">>, <<"stable">>]),
+            await_diff(B, Receiver, leaves, [<<"current">>, <<"stable">>]),
+            await_details(A, Current, [Fresh, Local, Stable]),
+            ?assert(call(A, erlang, is_process_alive, [CurrentPid])),
             ?assertEqual(CurrentReplica, call(A, ?MODULE, replica, [Current]))
         end)
     end}.
@@ -616,20 +935,42 @@ await_frame_barrier(Peer, Client, Replica, Side, Key, Ref, Count) ->
     end).
 
 start_replica(Scope, Replica, Interval) ->
-    {ok, PubSub} = 'beryl@pubsub':start('beryl@pubsub':config_with_scope(Scope)),
     Collector = spawn(fun() -> collect_diffs([]) end),
-    Config0 = 'beryl@presence':default_config(Replica),
-    Config1 = 'beryl@presence':with_pubsub(Config0, PubSub),
-    Config2 = 'beryl@presence':with_broadcast_interval(Config1, Interval),
-    Config = 'beryl@presence':with_on_diff(Config2, fun(Diff) ->
-        Collector ! {presence_diff, Diff},
-        nil
-    end),
+    Config = replica_config(Scope, Replica, Interval, Collector),
     {ok, Presence} = 'beryl@presence':start(Config),
     {ok, Pid} = 'gleam@erlang@process':subject_owner(
         'beryl@presence':subject(Presence)),
     unlink(Pid),
     #{handle => Presence, pid => Pid, collector => Collector}.
+
+start_supervised_replica(Scope, Replica, Interval) ->
+    start_supervised_replica(Scope, Replica, Interval,
+        fun(Config, _Collector) -> Config end).
+
+start_supervised_replica(Scope, Replica, Interval, Configure) ->
+    Collector = spawn(fun() -> collect_diffs([]) end),
+    Config = Configure(replica_config(Scope, Replica, Interval, Collector), Collector),
+    {Presence, Spec} = 'beryl@presence':supervised(Config),
+    Builder = 'gleam@otp@static_supervisor':add(
+        'gleam@otp@static_supervisor':new(one_for_one), Spec),
+    {ok, {started, Supervisor, _}} = 'gleam@otp@static_supervisor':start(Builder),
+    %% peer:call workers are transient. The surrounding with_peers owns
+    %% this fixture's lifetime, including assertion-failure cleanup.
+    unlink(Supervisor),
+    {ok, Pid} = 'gleam@erlang@process':subject_owner(
+        'beryl@presence':subject(Presence)),
+    #{handle => Presence, pid => Pid, collector => Collector,
+      supervisor => Supervisor}.
+
+replica_config(Scope, Replica, Interval, Collector) ->
+    PubsubConfig = 'beryl@pubsub':config_with_scope(Scope),
+    Config0 = 'beryl@presence':default_config(Replica),
+    Config1 = 'beryl@presence':with_pubsub(Config0, PubsubConfig),
+    Config2 = 'beryl@presence':with_broadcast_interval(Config1, Interval),
+    'beryl@presence':with_on_diff(Config2, fun(Diff) ->
+        Collector ! {presence_diff, Diff},
+        nil
+    end).
 
 handle(#{handle := Presence}) -> Presence.
 
@@ -721,7 +1062,7 @@ view(#{handle := Presence, pid := Pid}) ->
 
 sync_round(#{pid := Pid}) ->
     %% Inspect the private sync bookkeeping only for an ordered tick barrier.
-    {some, Sync} = element(5, sys:get_state(Pid)),
+    {some, Sync} = element(6, sys:get_state(Pid)),
     element(4, Sync).
 
 replica(#{pid := Pid}) ->
@@ -733,7 +1074,7 @@ crdt(#{pid := Pid}) ->
 retained(#{pid := Pid}) ->
     Actor = sys:get_state(Pid),
     Crdt = element(2, Actor),
-    {some, Sync} = element(5, Actor),
+    {some, Sync} = element(6, Actor),
     Values = 'lattice_presence@presence_state':internal_values(Crdt),
     #{clocks => 'lattice_presence@presence_state':compacted_clocks(Crdt),
       entries => 'lattice_presence@presence_state':entry_count(Crdt),
@@ -747,7 +1088,7 @@ request_round(#{handle := Presence, pid := Pid}) ->
     nil.
 
 pending_request(#{pid := Pid}, Owner) ->
-    {some, Sync} = element(5, sys:get_state(Pid)),
+    {some, Sync} = element(6, sys:get_state(Pid)),
     maps:is_key(Owner, element(3, Sync)).
 
 start_reply_gate(#{pid := Pid}) ->
@@ -903,8 +1244,29 @@ end_outage(Supervisor) ->
 collect_diffs(Diffs) ->
     receive
         {presence_diff, Diff} -> collect_diffs([Diff | Diffs]);
+        {presence_diff, Diff, Caller, Ref} ->
+            Caller ! {Ref, diff_recorded},
+            collect_diffs([Diff | Diffs]);
+        {watch_replica, Pid, Caller, Ref} ->
+            Monitor = monitor(process, Pid),
+            Caller ! {Ref, watching},
+            collect_diffs_until_down(Diffs, Monitor, Pid, Caller, Ref);
         {diff_history, Caller, Ref} ->
             Caller ! {Ref, lists:reverse(Diffs)},
+            collect_diffs(Diffs)
+    end.
+
+collect_diffs_until_down(Diffs, Monitor, Pid, Caller, Ref) ->
+    receive
+        {presence_diff, Diff} ->
+            collect_diffs_until_down([Diff | Diffs], Monitor, Pid, Caller, Ref);
+        {presence_diff, Diff, Actor, DiffRef} ->
+            Actor ! {DiffRef, diff_recorded},
+            collect_diffs_until_down([Diff | Diffs], Monitor, Pid, Caller, Ref);
+        {'DOWN', Monitor, process, Pid, _Reason} ->
+            %% Actor -> collector signals are ordered: any callback sent by
+            %% the failed actor is collected before this monitor notification.
+            Caller ! {Ref, replica_stopped, Pid},
             collect_diffs(Diffs)
     end.
 

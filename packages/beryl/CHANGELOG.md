@@ -1,5 +1,236 @@
 # beryl changelog
 
+## v0.6.2 - 2026-11-23
+
+### Fixed
+
+#### Connection admission fails closed on invalid recovered checkpoints.
+
+beryl refuses admission when a remembered connection checkpoint is deleted,
+lacks its state row, or cannot be read. Worker recovery no longer resets live
+connection accounting within the same supervisor generation. First startup
+and replacement of the whole supervisor subtree still start with fresh state.
+
+#### Lifecycle failures preserve socket isolation.
+
+A blocked or raising socket closer no longer stalls or kills the shared
+router. Fatal downstream admission during socket initialization stops later
+effects and rejects the socket.
+
+Recovery ticks no longer multiply pending work continuations while the queue
+remains busy. Socket lifecycle messages keep their bounded wake schedule.
+
+Old-reference leaves no longer cancel replacement joins awaiting authorization
+or admission. A duplicate drain completion cannot replace an already committed
+fault with a normal close.
+
+#### Named ETS handles preserve their table instance.
+
+Typed ETS handles retain the original table identity after a named table is
+deleted and recreated. Ownership transfers carry that identity in a private
+gift envelope while typed selectors expose the original gift. Native consumers
+must use the typed selector; legacy name-only transfer messages are rejected
+because they cannot identify a table generation.
+
+#### Only table owners can delete ETS tables.
+
+The bundled `beryl_heirloom` API now returns `AccessDenied` when a non-owner
+tries to delete a table, including a writer with `Public` access. Public
+writers can still insert rows, and the owner retains control of whole-table
+deletion.
+
+#### Ownership transfers report recipient death.
+
+Callers now receive `RecipientNotAlive` if the recipient exits after the
+liveness check but before ETS transfers ownership. The caller keeps the table
+and its configured heir; heir-setting errors remain unchanged.
+
+#### Unchanged presence entries return after retirement.
+
+An unchanged presence entry is restored when the same owner reconnects after
+retirement and answers a fresh snapshot request. Causal history and stale-reply
+fencing remain intact.
+
+#### Unnamed table labels no longer create atoms.
+
+Creating unnamed `beryl_heirloom` tables validates each label without adding it
+to the permanent VM atom table. Services can use distinct labels for scratch
+tables without accumulating label atoms. UTF-8 validation and the 255-code-point
+limit remain unchanged.
+
+Native `ets:info(Table, name)` now reports `beryl_heirloom` for unnamed tables
+instead of the configured label. Use the returned handle to identify a table.
+Named tables still convert configured names to atoms and require a fixed,
+finite set of names.
+
+
+### Performance
+
+#### Presence selects only the refs affected by local cleanup and replacement.
+
+Runtime presence replacement, socket-owner cleanup, and `untrack_all` use
+local ownership indexes instead of scanning unrelated tracking refs. Public
+refs remain independent, and replacement socket owners keep their entries
+when an old owner exits. CRDT mutation and read-model publication costs are
+unchanged.
+
+## v0.6.1 - 2026-11-20
+
+### Added
+
+#### Socket helpers support optional error replies and reply discards.
+
+Use `socket.reply_error` and `socket.discard_reply` with optional reply
+references. Deferred replies keep their existing behavior.
+
+#### Log preview configuration names the grapheme limit.
+
+Use `with_payload_preview_graphemes(graphemes:)` to opt in to log previews.
+The `with_payload_preview_bytes(bytes:)` builder is deprecated but keeps
+its grapheme-based truncation behavior.
+
+#### Channel handlers can decode typed client commands.
+
+Use `channel.on_decoded_message` to decode client events and payloads into
+typed commands. Supply an explicit error callback to handle decode failures.
+Both callbacks receive the original optional reply handle.
+
+Channels with unrelated command and error types can share one handler list.
+Raw message callbacks remain available.
+
+#### Protocol builders let callers configure individual limits.
+
+Use the focused `beryl_protocol` builders to set topic bytes, event bytes,
+channels, pending operations, or heartbeat timeout. Each builder preserves
+other settings and prior overrides and uses the same validation as
+`with_limits`.
+
+
+### Changed
+
+#### Group broadcast rejections identify topics for retry.
+
+`BroadcastRejected` now includes `rejected_topic` and `remaining_topics`
+from the original group broadcast traversal. Callers can use these fields
+to retry only topics not admitted to the router.
+
+#### Portable protocol operations distinguish capability kinds.
+
+`Operation(kind)` distinguishes join, reply, admission, and cleanup
+capabilities. Hosts must return each action's handle in a matching input.
+Stale handles of the correct kind remain no-ops.
+
+#### The transport origin policy uses the name SameAuthority.
+
+Replace `transport.SameOrigin` with `transport.SameAuthority`.
+Host-and-port matching, absent-Origin admission, and explicit allow-list
+rules keep their existing behavior.
+
+
+### Fixed
+
+#### Public presence removal preserves runtime-owned entries.
+
+Calls to `presence.untrack` with runtime-owned refs now return `Ok(Nil)`
+without changing the live socket presence.
+
+#### Presence recovers its configured replication scope after registry replacement.
+
+Presence now reacquires the configured replication scope after PubSub
+registry replacement. Pass `PubSubConfig` to `presence.with_pubsub`
+instead of a running handle.
+
+#### Snapshot decoding keeps unsupported versions distinct from invalid data.
+
+The decoder now reads the snapshot version before decoding its
+version-specific layout. Callers can distinguish unsupported versions
+from invalid snapshots.
+
+#### Node-local handles reject use on another BEAM node.
+
+beryl now rejects these handles before accessing local state on the
+other node.
+
+#### Configuration validation rejects invalid connection and protocol limits.
+
+Negative total and per-IP connection ceilings now return
+`NegativeConnectionLimit`; zero remains unlimited. beryl validates
+translated protocol limits before building a child specification.
+`InvalidProtocolConfig` identifies the rejected limit and value.
+Add both variants to exhaustive `ConfigError` matches.
+
+`beryl_protocol.InvalidConfig` now includes a `ConfigLimit` and rejected
+value. Update matches from `InvalidConfig` to `InvalidConfig(limit, value)`.
+
+
+### Removed
+
+#### beryl removes the bridge forwarding API before 1.0.
+
+Replace `beryl/bridge` and its forwarding process API with `socket.notify`
+or `channel.notify` when the producer accepts a typed sender or callback.
+For Subject-only producers, the application must provide adaptation and
+lifecycle handling.
+
+## v0.6.0 - 2026-11-18
+
+### Added
+
+- Add `beryl_protocol`, a pure channel lifecycle core for Erlang and JavaScript with connection-scoped join/reply capabilities, ordered actions, heartbeat deadlines, and versioned snapshot export/restoration that preserves closed-connection reasons. Hosts supply I/O, authorization, and application state; the beryl runtime remains Erlang-only.
+- Add `with_connection_queue_limits`, defaulting to 256 items and 8 MiB of accounted payload, including executing work. Each acquire reserves two items. When a connection ceiling or per-IP connection rate is enabled, saturation rejects upgrades with HTTP 429. Preserve connection capacity across cancellations, caller exits, and limiter restarts. Byte accounting is structural, not a total-memory cap.
+- Support the fixed Custom telemetry identity for third-party transports; exhaustive TelemetryTransport matches must handle Custom.
+
+### Changed
+
+- Return `Result(Frame, EncodeError)` from outbound codec callbacks and `apply_encode_*` helpers; close/error helpers return `Option(Result(Frame, EncodeError))`. Custom encoders must return `Ok(frame)` or `Error(error)`, and exhaustive `socket.StopReason` matches must handle `EncodingFailed(error)`. Runtime encoding failures close the socket, release pending replies and resources, and stop later effects without rolling back earlier effects. Direct helpers only return the callback result.
+- Preserve socket-write error reasons through `transport/server.finish_outbound_write`, which now accepts `Result(Nil, WriteError)` instead of `Bool`. Custom transports must replace `True` with `Ok(Nil)` and `False` with `Error(server.WriteFailed(reason))`. Reasons are logged even with payload logging disabled and must exclude payloads and connection metadata.
+- Reject negative burst capacities for enabled rate limits with ConfigError.InvalidRateLimitBurst instead of silently dropping all traffic. Zero bursts still default to the rate; disabled limits still ignore bursts. Add a beryl.InvalidRateLimitBurst(burst) branch to exhaustive matches on beryl.ConfigError.
+- Reject partial-byte payloads in Phoenix binary encoders with `PayloadNotByteAligned`. Exhaustive `BinaryEncodeError` matches must handle the new variant.
+- Rename app-facing JoinRef and ReplyRef to JoinReference and ReplyReference, and rename socket handle arguments from ref to reference. Update type imports and named constructor arguments; the old names have no compatibility aliases. Phoenix wire and codec ref/join_ref names and runtime behavior are unchanged.
+- Return errors instead of timing out on failed presence CRDT clock lookups, and acknowledge failed asynchronous mutations. Failed replacements retain existing entries; socket exit releases reserved cleanup capacity. Match track call errors as `TrackRequestFailed(error)` in `PresenceTrackError`, and handle `TrackInvalidCrdtState` and `UpdateInvalidCrdtState`.
+- Return typed errors from group and PubSub operations instead of exiting callers. Handle Results from `group.list_groups` and PubSub startup, join/leave, broadcasts, and subscriber queries; match `GroupCallFailed` and `PubSubError`. PubSub broadcasts and queries return `Error(ScopeRecovering)` during local membership replay; broadcasts remain best-effort and are not buffered or replayed. The scoped broadcast wire format is unchanged.
+
+### Fixed
+
+- Count referenced binary sizes against outbound queue byte limits until the transport finishes writing or the connection closes.
+- Avoid collisions with downstream heirloom modules by placing the internal ETS helper in the beryl namespace.
+- Keep the socket router responsive to shutdown while it processes large disconnects, and skip later callback effects when broadcast admission fails.
+- Clarify the caller-enforced same-scope PubSub payload contract, including distinct fixed scopes for incompatible types and presence replication.
+- Clarify typed errors returned by synchronous presence mutations.
+- Clean up bridge forwarders when startup times out.
+- Correct the core API quick-start example to handle payload conversion failures and consume reply references explicitly.
+- Discard reply refs in the default channel message handler and document explicit disposal for handlers that do not reply.
+- Emit one invalid-message telemetry outcome for decoded events with invalid topics or event names.
+- Emit one socket disconnect telemetry event after actor crashes and forced shutdown drains, with documented lifetime measurements.
+- Honor opt-in grapheme-limited text-frame previews in Mist and Ewe decode diagnostics; keep binary previews disabled.
+- Include inline sender delivery in the local recipient count for socket broadcasts without emitting a second telemetry event.
+- Keep local socket routing active during PubSub recovery, wait for the full beryl subtree to exit before reporting a successful stop, and prevent caught group-call timeouts from retaining monitors or late replies.
+- Log routine client rejections at debug level, bound diagnostic fields to 256 UTF-8 bytes, and skip rejection formatting when debug is disabled.
+- Name the invalid field in binary push frame UTF-8 errors: join_ref or ref.
+- Preserve application-owned OTP Logger configuration across runtime starts and restarts, with independent runtime and transport log thresholds for each socket system.
+- Report a callback failure to the client as phx_error instead of phx_close when the channel closes before the failure is processed.
+- Preserve channel and topic rate-limit allowances across leave/rejoin and duplicate joins for the life of the socket. Previously joined topics count toward `with_channel_rate_max_keys_per_socket` until disconnect. The default cap is 1000; messages requiring a new bucket after the cap is reached are dropped.
+- Prevent late shutdown completion messages from remaining in the caller mailbox after stop returns.
+- Drain admitted inbound work before delivering Closed on client disconnect, including frames waiting in the router queue.
+- Reclaim blocked socket actors when their admitting router exits.
+- Reject rate limits whose token cost rounds to zero during config validation.
+- Release connection slots and notify the runtime before forced transport shutdown, including shutdowns that bypass the transport close callback.
+- Retain bounded callback stack call sites in crash diagnostics without logging stack argument values.
+- Run channel termination cleanup when socket output capacity is full, and report rejected cleanup actions as admission failures.
+
+### Performance
+
+- Reduce decoder overhead when converting dynamic JSON payloads and remove temporary value lists from object depth checks. UTF-8 validation and the 64-level nesting limit are unchanged.
+
+### Security
+
+- Preserve exact Unicode suffixes in prefix wildcard captures so distinct topics cannot share channel parameters.
+
+### Dependencies
+
+- Bundle the beryl_heirloom workspace package for typed ETS ownership; beryl consumers need no separate installation or API migration.
+- Restrict `lattice_presence` to `>= 2.0.0 and < 2.1.0` for presence-state compatibility.
+
 ## v0.5.0 - 2026-09-24
 
 ### Added

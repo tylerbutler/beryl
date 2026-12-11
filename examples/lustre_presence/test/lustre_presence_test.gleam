@@ -19,7 +19,7 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
-pub fn signed_session_authenticates_request_test() {
+pub fn signed_session_authenticates_request_test() -> Nil {
   let secret = bit_array.from_string("test-secret")
   let assert Ok(user) = auth.find_user("ada")
   let cookie = auth.session_cookie(user, secret)
@@ -31,7 +31,7 @@ pub fn signed_session_authenticates_request_test() {
   |> should.equal(Ok(user))
 }
 
-pub fn tampered_session_is_rejected_test() {
+pub fn tampered_session_is_rejected_test() -> Nil {
   let secret = bit_array.from_string("test-secret")
   let http_request =
     request.new()
@@ -41,9 +41,9 @@ pub fn tampered_session_is_rejected_test() {
   |> should.equal(Error(Nil))
 }
 
-pub fn dashboard_join_requires_authenticated_metadata_test() {
+pub fn dashboard_join_requires_authenticated_metadata_test() -> Nil {
   let assert Ok(#(channels, specification)) =
-    channel.child_spec(beryl.config(wire.phoenix_codec()), handlers: [
+    channel.supervised(beryl.config(wire.phoenix_codec()), handlers: [
       dashboard.channel(),
     ])
   let assert Ok(_) =

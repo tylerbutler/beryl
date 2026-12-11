@@ -33,7 +33,7 @@ pub fn main() -> Nil {
 fn start_system() -> beryl.Sockets {
   let assert Ok(presence_tracker) = session_presence.start()
   let assert Ok(#(sockets, specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: channel.init,
       update: fn(model, input) {
@@ -103,7 +103,7 @@ fn push(
   )
 }
 
-fn recv(subject: process.Subject(String)) -> String {
+fn receive(subject: process.Subject(String)) -> String {
   let assert Ok(message) = process.receive(subject, 500)
   message
 }
@@ -141,21 +141,21 @@ pub fn forbidden_topic_rejects_join_test() -> Nil {
   let sockets = start_system()
   let frames = connect(sockets, "forbidden")
   join(sockets, "forbidden", "guardrail:forbidden")
-  recv(frames) |> string.contains("forbidden") |> should.be_true
+  receive(frames) |> string.contains("forbidden") |> should.be_true
 }
 
 pub fn echo_replies_with_unchanged_payload_test() -> Nil {
   let sockets = start_system()
   let frames = connect(sockets, "echo")
   join(sockets, "echo", "bench:fanout")
-  let _ = recv(frames)
+  let _ = receive(frames)
   push(
     sockets,
     "echo",
     "echo",
     "{\"marker\":\"same\",\"sent_at\":123,\"publisher_id\":\"publisher\"}",
   )
-  let reply = recv(frames)
+  let reply = receive(frames)
   reply |> string.contains("\"marker\":\"same\"") |> should.be_true
   reply |> string.contains("\"sent_at\":123") |> should.be_true
 }
@@ -165,9 +165,9 @@ pub fn broadcast_fans_out_full_payload_test() -> Nil {
   let publisher = connect(sockets, "publisher")
   let peer = connect(sockets, "peer")
   join(sockets, "publisher", "bench:fanout")
-  let _ = recv(publisher)
+  let _ = receive(publisher)
   join(sockets, "peer", "bench:fanout")
-  let _ = recv(peer)
+  let _ = receive(peer)
 
   push(
     sockets,
@@ -176,9 +176,9 @@ pub fn broadcast_fans_out_full_payload_test() -> Nil {
     "{\"marker\":\"fanout-1\",\"sent_at\":123456,\"publisher_id\":\"publisher\"}",
   )
 
-  let publisher_messages = recv(publisher) <> recv(publisher)
+  let publisher_messages = receive(publisher) <> receive(publisher)
   publisher_messages |> string.contains("fanout-1") |> should.be_true
-  recv(peer) |> string.contains("fanout-1") |> should.be_true
+  receive(peer) |> string.contains("fanout-1") |> should.be_true
 }
 
 pub fn callback_elapsed_knob_uses_elapsed_time_name_test() -> Nil {

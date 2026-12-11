@@ -52,7 +52,7 @@ type ResumedLoop {
     sender: socket.Sender(LoopMessage),
     frames: Subject(String),
     closed: Subject(socket.StopReason),
-    pid: process.Pid,
+    monitor: process.Monitor,
   )
 }
 
@@ -69,7 +69,7 @@ fn start_resumed_loop(heartbeat_ms: Int, continuous: Bool) -> ResumedLoop {
       beryl.config(wire.phoenix_codec())
         |> beryl.with_presence_handle(handle)
         |> beryl.with_socket_queue_limits(limits)
-        |> beryl.with_heartbeat(timeout_ms: heartbeat_ms),
+        |> beryl.with_heartbeat(timeout_milliseconds: heartbeat_ms),
       init: fn(info) {
         process.send(ready, #(info.self, process.self()))
         #(info.self, [])
@@ -107,6 +107,8 @@ fn start_resumed_loop(heartbeat_ms: Int, continuous: Bool) -> ResumedLoop {
     )
   let frames = app_test_helper.connect(sockets, "resumed")
   let assert Ok(#(sender, pid)) = process.receive(ready, 1000)
+  // Monitor before releasing work so a fast exit retains its actual reason.
+  let monitor = process.monitor(pid)
   app_test_helper.join_ok(sockets, frames, "resumed", "room:a", "j", "r")
   arm(gate)
   socket.notify(sender, Park) |> should.equal(Ok(Nil))
@@ -135,7 +137,7 @@ fn start_resumed_loop(heartbeat_ms: Int, continuous: Bool) -> ResumedLoop {
   list.each(["presence_diff", "presence_diff", "resumed"], fn(event) {
     app_test_helper.recv(frames) |> string.contains(event) |> should.be_true
   })
-  ResumedLoop(sockets, sender, frames, closed, pid)
+  ResumedLoop(sockets, sender, frames, closed, monitor)
 }
 
 fn await_normal_exit(monitor: process.Monitor) -> Nil {
@@ -148,26 +150,24 @@ fn await_normal_exit(monitor: process.Monitor) -> Nil {
 
 pub fn resumed_work_allows_shutdown_test() -> Nil {
   let loop = start_resumed_loop(60_000, True)
-  let monitor = process.monitor(loop.pid)
   beryl.stop(loop.sockets) |> should.equal(Ok(Nil))
   process.receive(loop.closed, 1000) |> should.equal(Ok(socket.Shutdown))
   app_test_helper.recv(loop.frames)
   |> string.contains("phx_close")
   |> should.be_true
-  await_normal_exit(monitor)
+  await_normal_exit(loop.monitor)
   socket.queue_snapshot(loop.sender)
   |> should.equal(Error(overload.Unavailable))
 }
 
 pub fn resumed_work_allows_heartbeat_eviction_test() -> Nil {
   let loop = start_resumed_loop(2000, True)
-  let monitor = process.monitor(loop.pid)
   process.receive(loop.closed, 4000)
   |> should.equal(Ok(socket.HeartbeatTimeout))
   app_test_helper.recv(loop.frames)
   |> string.contains("phx_close")
   |> should.be_true
-  await_normal_exit(monitor)
+  await_normal_exit(loop.monitor)
   socket.queue_snapshot(loop.sender)
   |> should.equal(Error(overload.Unavailable))
   beryl.stop(loop.sockets) |> should.equal(Ok(Nil))
@@ -175,10 +175,14 @@ pub fn resumed_work_allows_heartbeat_eviction_test() -> Nil {
 
 pub fn resumed_work_allows_owner_monitor_test() -> Nil {
   let loop = start_resumed_loop(60_000, True)
-  let monitor = process.monitor(loop.pid)
   let owner = app_test_helper.runtime_pid(loop.sockets)
   process.kill(owner)
-  await_normal_exit(monitor)
+  let assert Ok(process.ProcessDown(reason:, ..)) =
+    process.new_selector()
+    |> process.select_specific_monitor(loop.monitor, fn(down) { down })
+    |> process.selector_receive(3000)
+  // Either cooperative cleanup or the external guardian can win this race.
+  should.be_true(reason == process.Normal || reason == process.Killed)
   socket.queue_snapshot(loop.sender)
   |> should.equal(Error(overload.Unavailable))
   test_helper.wait_until(
@@ -209,6 +213,7 @@ pub fn resumed_work_releases_reservations_test() -> Nil {
   app_test_helper.recv(loop.frames)
   |> string.contains("phx_close")
   |> should.be_true
+  await_normal_exit(loop.monitor)
 }
 
 @external(erlang, "beryl_test_process_ffi", "socket_queue")
@@ -230,7 +235,7 @@ pub fn resumed_work_allows_worker_monitor_test() -> Nil {
       beryl.config(wire.phoenix_codec())
         |> beryl.with_presence_handle(handle)
         |> beryl.with_socket_queue_limits(limits)
-        |> beryl.with_heartbeat(timeout_ms: 60_000),
+        |> beryl.with_heartbeat(timeout_milliseconds: 60_000),
       [
         channel.handler("room:*", fn(context) {
           process.send(worker_ready, #(context.self, process.self()))
@@ -269,7 +274,8 @@ pub fn resumed_work_allows_worker_monitor_test() -> Nil {
             _ -> Nil
           }
         }
-        _ -> process.send(frames, frame)
+        codec.Join | codec.Leave | codec.Heartbeat | codec.Event(_) ->
+          process.send(frames, frame)
       }
       Ok(Nil)
     },
@@ -395,6 +401,78 @@ fn drain_report_frames(frames: Subject(String)) -> Nil {
     Ok(_) -> drain_report_frames(frames)
     Error(Nil) -> Nil
   }
+}
+
+pub fn shutdown_presence_wait_releases_worker_without_replaying_effects_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(8000)
+  let entered = process.new_subject()
+  let gate = start_gate(entered)
+  let handle = start_gated_presence(gate)
+  let ready = process.new_subject()
+  let terminated = process.new_subject()
+  let channels =
+    channel_dispatch_helper.start(
+      beryl.config(wire.phoenix_codec())
+        |> beryl.with_presence_handle(handle)
+        |> beryl.with_heartbeat(timeout_milliseconds: 60_000),
+      [
+        channel.handler("room:*", fn(context) {
+          process.send(ready, #(context.self, process.self()))
+          channel.accept(None)
+          |> channel.on_info(fn(_, queue) {
+            channel.next(Some(queue), [
+              channel.presence_track("user", json.null()),
+              channel.presence_track("abandoned", json.null()),
+              channel.push("abandoned", json.null()),
+              channel.broadcast("abandoned", json.null()),
+            ])
+          })
+          |> channel.on_terminate(fn(model, reason) {
+            let assert Some(queue) = model
+            process.send(terminated, #(
+              reason,
+              channel.queue_snapshot(context.self),
+              work_queue.snapshot(queue),
+            ))
+            []
+          })
+        }),
+      ],
+    )
+  let frames = app_test_helper.connect(channels, "cancelled")
+  app_test_helper.join_ok(channels, frames, "cancelled", "room:a", "j", "r")
+  let assert Ok(#(sender, worker)) = process.receive(ready, 1000)
+  let monitor = process.monitor(worker)
+  let queue = socket_queue(app_test_helper.runtime_pid(channels), "cancelled")
+  arm(gate)
+  channel.notify(sender, queue) |> should.equal(Ok(Nil))
+  await_entered(entered)
+  let assert Ok(held_input) = channel.queue_snapshot(sender)
+  held_input.items |> should.equal(1)
+  let assert Ok(held_output) = work_queue.snapshot(queue)
+  held_output.items |> should.equal(1)
+
+  // Keep the actual presence acknowledgement held throughout shutdown.
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  let assert Ok(#(reason, Ok(input), Ok(output))) =
+    process.receive(terminated, 0)
+    as "on_terminate finished before shutdown returned"
+  reason |> should.equal(socket.Shutdown)
+  #(input.items, input.bytes) |> should.equal(#(0, 0))
+  #(output.items, output.bytes) |> should.equal(#(0, 0))
+  await_normal_exit(monitor)
+  process.receive(terminated, 0) |> should.equal(Error(Nil))
+  app_test_helper.recv(frames)
+  |> string.contains("phx_close")
+  |> should.be_true
+  process.receive(frames, 0) |> should.equal(Error(Nil))
+
+  release(gate)
+  // The same-sender sweep is behind the held track; use a presence barrier.
+  let assert Ok(_) = presence.untrack(handle, "no-such-ref")
+  presence_entries(handle, "room:a") |> should.equal([])
+  process.receive(frames, 0) |> should.equal(Error(Nil))
 }
 
 // ── Gate ────────────────────────────────────────────────────────────────────
@@ -568,7 +646,7 @@ fn start_recording_gated_presence(
 }
 
 fn entry_refs(entries: List(presence.PresenceEntry)) -> List(String) {
-  list.map(entries, fn(entry) { meta_phx_ref(entry.meta) })
+  list.map(entries, fn(entry) { meta_phx_ref(entry.metadata) })
 }
 
 fn meta_phx_ref(meta: json.Json) -> String {
@@ -591,7 +669,9 @@ fn meta(status: String) -> json.Json {
 }
 
 fn encode_users(entries: List(presence.PresenceEntry)) -> json.Json {
-  json.object(list.map(entries, fn(entry) { #(entry.session_id, entry.meta) }))
+  json.object(
+    list.map(entries, fn(entry) { #(entry.session_id, entry.metadata) }),
+  )
 }
 
 /// Joins on `room:*` track one key and broadcast a snapshot; joins on
@@ -640,6 +720,20 @@ fn app_update(
         PresenceTrack(topic, "user:" <> model, meta("away")),
         BroadcastPresence(topic, "presence_list", encode_users),
       ])
+    Message(topic, "invalid", _payload, _ref) -> {
+      let nested =
+        list.fold(list.repeat(Nil, 65), json.null(), fn(value, _) {
+          json.object([#("nested", value)])
+        })
+      Next(model, [
+        PresenceTrack(
+          topic,
+          "user:" <> model,
+          json.object([#("value", nested)]),
+        ),
+        BroadcastPresence(topic, "presence_list", encode_users),
+      ])
+    }
     Message(topic, "untrack", _payload, _ref) ->
       Next(model, [
         PresenceUntrack(topic, "user:" <> model),
@@ -751,6 +845,116 @@ pub fn rejected_track_resumes_the_socket_without_waiting_for_timeout_test() -> N
   test_helper.kill_presence(handle)
 }
 
+pub fn late_invalid_replacement_does_not_leak_or_sweep_other_presences_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let entered = process.new_subject()
+  let gate = start_gate(entered)
+  let diffs = process.new_subject()
+  let handle = start_recording_gated_presence(gate, diffs)
+  let events = process.new_subject()
+  let channels =
+    start_system(handle, events, beryl.with_presence_op_timeout(_, 1000))
+  let frames = app_test_helper.connect(channels, "s1")
+  app_test_helper.join(channels, "s1", "room:a", "jr-1", "r-1")
+  app_test_helper.recv(frames)
+  |> string.contains("\"status\":\"ok\"")
+  |> should.be_true
+  let runtime_ref = phx_ref_of(app_test_helper.recv(frames), "joins")
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  next_diff(diffs) |> should.equal(#([runtime_ref], []))
+
+  // An in-time rejection keeps the old reference usable.
+  app_test_helper.push(channels, "s1", "room:a", "invalid", "r-invalid")
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  stored_phx_ref(handle, "room:a") |> should.equal(runtime_ref)
+  process.receive(diffs, 0) |> should.equal(Error(Nil))
+
+  app_test_helper.join(channels, "s1", "room:b", "jr-2", "r-2")
+  let _reply = app_test_helper.recv(frames)
+  let _join = app_test_helper.recv(frames)
+  let _snapshot = app_test_helper.recv(frames)
+  next_diff(diffs) |> should.equal(#([], []))
+  let other_topic = presence_entries(handle, "room:b")
+  let assert Ok(public_ref) =
+    presence.track(handle, "room:a", "user:s1", "s1", meta("public"))
+  next_diff(diffs) |> should.equal(#([public_ref], []))
+
+  // Hold another mutation so the invalid replacement is queued at timeout.
+  arm(gate)
+  let blocker_done = process.new_subject()
+  let _blocker =
+    process.spawn_unlinked(fn() {
+      process.send(
+        blocker_done,
+        presence.track(
+          handle,
+          "room:blocker",
+          "blocker",
+          "blocker",
+          meta("held"),
+        ),
+      )
+    })
+  await_entered(entered)
+  next_diff(diffs) |> should.equal(#([], []))
+  app_test_helper.push(channels, "s1", "room:a", "invalid", "r-late")
+  let assert Ok(leave) = process.receive(frames, 2000)
+  phx_ref_of(leave, "leaves") |> should.equal(runtime_ref)
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+
+  // The gate holds the blocker in flight through the timeout. The queue
+  // still charges the blocker, the queued replacement, and socket cleanup.
+  let assert Ok(blocked) = presence.queue_snapshot(handle)
+  blocked.items |> should.equal(3)
+  release(gate)
+  let assert Ok(Ok(blocker_ref)) = process.receive(blocker_done, 2000)
+  test_helper.wait_until(
+    fn() {
+      let assert Ok(queue) = presence.queue_snapshot(handle)
+      // Only the socket's cleanup reservation remains.
+      queue.items == 1
+    },
+    1000,
+    5,
+  )
+
+  // The rejection acknowledgement has been sent before these cleanup requests.
+  app_test_helper.push(channels, "s1", "room:a", "untrack", "r-untrack")
+  app_test_helper.recv(frames)
+  |> string.contains("presence_list")
+  |> should.be_true
+  app_test_helper.route(
+    channels,
+    "s1",
+    "[\"jr-1\",\"r-close\",\"room:a\",\"phx_leave\",{}]",
+  )
+  process.receive(events, 1000) |> should.equal(Ok("closed:room:a"))
+  let _reply = app_test_helper.recv(frames)
+  let assert Ok(_) = presence.untrack(handle, "no-such-ref")
+  entry_refs(presence_entries(handle, "room:a")) |> should.equal([public_ref])
+  presence_entries(handle, "room:b") |> should.equal(other_topic)
+  next_diff(diffs) |> should.equal(#([], [runtime_ref]))
+
+  presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
+  next_diff(diffs) |> should.equal(#([], [public_ref]))
+  presence.untrack(handle, blocker_ref) |> should.equal(Ok(Nil))
+  next_diff(diffs) |> should.equal(#([], []))
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+  next_diff(diffs) |> should.equal(#([], []))
+  presence_entries(handle, "room:a") |> should.equal([])
+  presence_entries(handle, "room:b") |> should.equal([])
+  test_helper.kill_presence(handle)
+  let assert Ok(gate_pid) = process.subject_owner(gate)
+  process.kill(gate_pid)
+}
+
 pub fn forced_stop_releases_rejected_tracks_cleanup_capacity_test() -> Nil {
   use <- unitest.tag("serial")
   assert_rejected_track_cleanup(False)
@@ -774,7 +978,7 @@ fn assert_rejected_track_cleanup(parent_shutdown: Bool) -> Nil {
   let gate = start_gate(entered)
   let owners = process.new_subject()
   let assert Ok(#(channels, specification)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_presence_handle(handle)
         |> beryl.with_presence_op_timeout(60_000),
@@ -856,7 +1060,7 @@ fn assert_rejected_track_cleanup(parent_shutdown: Bool) -> Nil {
   |> should.equal(Ok(Nil))
   process.receive(reply, 1000)
   |> should.equal(
-    Ok(presence.MutationAck("after-stop", 1, presence.TrackFailed)),
+    Ok(presence.MutationAck("after-stop", 1, presence.TrackFailed(None))),
   )
   presence.untrack_runtime_owner_async(handle, process.self())
   test_helper.wait_until(
@@ -1277,8 +1481,8 @@ pub fn timed_out_track_is_cleaned_after_socket_disconnect_test() -> Nil {
   presence.untrack(handle, "no-such-ref") |> should.equal(Ok(Nil))
   presence_count(handle, "room:a") |> should.equal(1)
   let assert [entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(entry.meta) |> should.equal(public_ref)
-  json.to_string(entry.meta) |> string.contains("public") |> should.be_true
+  meta_phx_ref(entry.metadata) |> should.equal(public_ref)
+  json.to_string(entry.metadata) |> string.contains("public") |> should.be_true
   let assert Ok(Nil) = beryl.stop(channels)
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
 }
@@ -1381,7 +1585,7 @@ pub fn queued_track_from_dead_owner_preserves_fresh_replacement_test() -> Nil {
     10,
   )
   let assert [public_entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(public_entry.meta) |> should.equal(public_ref)
+  meta_phx_ref(public_entry.metadata) |> should.equal(public_ref)
   let assert Ok(Nil) = beryl.stop(channels)
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
 }
@@ -1436,9 +1640,9 @@ pub fn router_crash_cleans_old_socket_presence_test() -> Nil {
   )
   presence_count(handle, "room:a") |> should.equal(1)
   let assert [entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(entry.meta) |> should.equal(public_ref)
-  meta_phx_ref(entry.meta) |> should.not_equal(runtime_ref)
-  json.to_string(entry.meta) |> string.contains("public") |> should.be_true
+  meta_phx_ref(entry.metadata) |> should.equal(public_ref)
+  meta_phx_ref(entry.metadata) |> should.not_equal(runtime_ref)
+  json.to_string(entry.metadata) |> string.contains("public") |> should.be_true
   let assert Ok(Nil) = beryl.stop(channels)
   presence.untrack(handle, public_ref) |> should.equal(Ok(Nil))
   test_helper.wait_until(
@@ -1545,7 +1749,7 @@ pub fn retrack_after_timeout_does_not_double_count_test() -> Nil {
   // timed-out first attempt plus the retry.
   presence_count(handle, "room:a") |> should.equal(1)
   let assert [entry] = presence_entries(handle, "room:a")
-  json.to_string(entry.meta) |> string.contains("away") |> should.be_true
+  json.to_string(entry.metadata) |> string.contains("away") |> should.be_true
 }
 
 /// A stale acknowledgement can arrive for an operation the runtime has
@@ -1625,7 +1829,7 @@ pub fn stale_ack_during_newer_pending_op_does_not_corrupt_it_test() -> Nil {
 }
 
 /// The same-key version of the race above, which the `(session, topic,
-/// key)` shape of the CRDT's removal primitive makes the dangerous one.
+/// key)` signature of the CRDT's removal primitive makes the dangerous one.
 ///
 /// A track on `room:a`/`user:s1` times out while the presence actor is
 /// blocked, so the runtime never learns its ref. The very same socket then
@@ -1718,7 +1922,7 @@ pub fn same_key_retrack_while_stale_track_is_in_flight_keeps_one_entry_test() ->
   stored_phx_ref(handle, "room:a") |> should.equal(second_ref)
   let assert [entry] = presence_entries(handle, "room:a")
   entry.key |> should.equal("user:s1")
-  json.to_string(entry.meta) |> string.contains("away") |> should.be_true
+  json.to_string(entry.metadata) |> string.contains("away") |> should.be_true
   // The compensation changed nothing: no leave diff for the live entry.
   process.receive(diffs, 200) |> should.be_error
 
@@ -1774,9 +1978,9 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
   |> should.be_true
 
   // Queue the public track behind that in-flight runtime mutation before
-  // releasing it. Mailbox observation makes the ordering deterministic.
+  // releasing it. Admission, not a queued actor wakeup, establishes the order.
   let public_done = process.new_subject()
-  let assert Ok(presence_pid) = process.subject_owner(presence.subject(handle))
+  let assert Ok(before_public) = presence.queue_snapshot(handle)
   let _public_tracker =
     process.spawn_unlinked(fn() {
       let assert Ok(ref) =
@@ -1784,7 +1988,10 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
       process.send(public_done, ref)
     })
   test_helper.wait_until(
-    fn() { test_helper.mailbox_length(presence_pid) >= 1 },
+    fn() {
+      let assert Ok(queued) = presence.queue_snapshot(handle)
+      queued.items > before_public.items
+    },
     1000,
     5,
   )
@@ -1803,8 +2010,8 @@ pub fn stale_runtime_ack_preserves_newer_public_same_key_track_test() -> Nil {
   let assert Ok(_) = presence.untrack(handle, "no-such-ref")
 
   let assert [public_entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(public_entry.meta) |> should.equal(public_ref)
-  json.to_string(public_entry.meta)
+  meta_phx_ref(public_entry.metadata) |> should.equal(public_ref)
+  json.to_string(public_entry.metadata)
   |> string.contains("public")
   |> should.be_true
 
@@ -1903,7 +2110,7 @@ pub fn shutdown_stale_track_cleanup_preserves_newer_public_track_test() -> Nil {
   let assert Ok(_) = presence.untrack(handle, "no-such-ref")
 
   let assert [public_entry] = presence_entries(handle, "room:a")
-  meta_phx_ref(public_entry.meta) |> should.equal(public_ref)
+  meta_phx_ref(public_entry.metadata) |> should.equal(public_ref)
   let assert Ok(_) = presence.untrack(handle, runtime_ref)
   presence_count(handle, "room:a") |> should.equal(1)
   process.receive(diffs, 100) |> should.be_error
@@ -2330,7 +2537,7 @@ fn stored_phx_ref(handle: presence.Presence, topic: String) -> String {
   let assert [entry] = presence_entries(handle, topic)
   let assert Ok(ref) =
     json.parse(
-      json.to_string(entry.meta),
+      json.to_string(entry.metadata),
       decode.at(["phx_ref"], decode.string),
     )
   ref

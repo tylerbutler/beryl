@@ -1,42 +1,70 @@
-//// Native PubSub operations
+//// Erlang FFI bindings over OTP `:pg`, generation-checked readiness tables,
+//// and raw five-tuple PubSub wire sends (`beryl_pubsub_ffi`).
 ////
-//// This internal module keeps raw Erlang `pg`, process-subject, and message
-//// operations behind typed Gleam functions. `beryl/pubsub` owns the public
-//// API and wire contract. `beryl/pubsub_membership` uses the fallible
-//// operations during scope recovery.
+//// ## Readiness gating
+////
+//// `new_readiness` allocates an unnamed, `protected`, `read_concurrency` ETS
+//// table owned by the `pubsub_membership` actor. `get_members` and
+//// `get_local_members` verify the registry owner, the `{ready, PgPid}` row,
+//// and `whereis(scope) == PgPid` both before and after calling `:pg`. That
+//// double check prevents a `:pg` restart mid-query from turning into a false
+//// empty member list.
+////
+//// ## Cross-node wire contract
+////
+//// `send` transmits `#(scope, topic, event, payload, from)` as a raw Erlang
+//// five-tuple via `erlang:send/2`. This tuple shape is a frozen cross-node
+//// wire contract; receivers decode it via `coerce_scoped_message`.
 
 import beryl/error
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
-import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/process.{type Pid}
 
-/// An error returned by a protected Erlang `pg` operation.
+/// Operational failure returned when an OTP `:pg` call exits or raises
+/// `badarg`.
 pub type PgError =
   error.OperationFailure
 
-/// Registry-owned, protected readiness storage. The table dies with its owner.
+/// Opaque ETS table handle recording the recovered `:pg` scope PID for one
+/// `pubsub_membership` actor incarnation.
 pub type Readiness
 
-/// A nonblocking query could not read a reconciled membership generation.
+/// Error returned by `get_members` and `get_local_members` when a readiness-
+/// gated scope query cannot return a verified member list.
 pub type QueryError {
+  /// The local membership registry process is dead, remote, or no longer owns
+  /// the readiness table.
   RegistryUnavailable
+  /// The `:pg` scope restarted or changed generation before
+  /// `pubsub_membership` finished replaying local subscriptions into it.
   ScopeRecovering
+  /// The underlying `:pg` lookup raised `badarg`.
   PgUnavailable(PgError)
 }
 
-/// Create readiness storage in the membership actor, initially recovering.
+/// Allocates a cleared `Readiness` ETS table owned by `process.self()`.
+///
+/// Erlang deletes the table when its owning `pubsub_membership` actor exits.
 @external(erlang, "beryl_pubsub_ffi", "new_readiness")
 pub fn new_readiness() -> Readiness
 
-/// Publish a pg generation only after stable local membership reconciliation.
+/// Writes `{ready, pg}` into `readiness` so queries succeed while `pg`
+/// remains the registered PID of the `:pg` scope.
 @external(erlang, "beryl_pubsub_ffi", "publish_readiness")
 pub fn publish_readiness(readiness: Readiness, pg: Pid) -> Nil
 
-/// Clear readiness while the membership actor reconciles or recovers.
+/// Removes the `{ready, _}` marker from `readiness` so queries return
+/// `ScopeRecovering` until membership replay completes for the next `:pg`
+/// incarnation.
 @external(erlang, "beryl_pubsub_ffi", "clear_readiness")
 pub fn clear_readiness(readiness: Readiness) -> Nil
 
-/// Return all members of a topic across connected nodes.
+/// Returns all cluster-wide member PIDs subscribed to `topic` in `scope`.
+///
+/// Verifies that `registry` is local, alive, and owns `readiness`, and that
+/// the `{ready, pg}` PID matches `whereis(scope)` both before and after
+/// `:pg:get_members/2`.
 @external(erlang, "beryl_pubsub_ffi", "query_members")
 pub fn get_members(
   scope: atom.Atom,
@@ -45,7 +73,8 @@ pub fn get_members(
   topic: String,
 ) -> Result(List(Pid), QueryError)
 
-/// Return members of a topic on the local node.
+/// Returns local-node member PIDs subscribed to `topic` in `scope`, using the
+/// same double-checked generation guard as `get_members`.
 @external(erlang, "beryl_pubsub_ffi", "query_local_members")
 pub fn get_local_members(
   scope: atom.Atom,
@@ -54,11 +83,13 @@ pub fn get_local_members(
   topic: String,
 ) -> Result(List(Pid), QueryError)
 
-/// Return the process registered for a `pg` scope.
+/// Returns `Ok(pid)` for the process registered under `scope`, or `Error(Nil)`
+/// when the `:pg` scope is not registered.
 @external(erlang, "beryl_pubsub_ffi", "registered_scope")
 pub fn registered_scope(scope: atom.Atom) -> Result(Pid, Nil)
 
-/// Join a local owner to a topic without raising an Erlang exception.
+/// Joins `owner` to `topic` in `:pg` scope `scope`, converting `gen_server`
+/// call exits and `badarg` errors into `Error(PgError)`.
 @external(erlang, "beryl_pubsub_ffi", "try_pg_join")
 pub fn try_join(
   scope: atom.Atom,
@@ -66,7 +97,17 @@ pub fn try_join(
   owner: Pid,
 ) -> Result(Nil, PgError)
 
-/// Leave a local owner from a topic without raising an Erlang exception.
+/// Joins all `owners` to `topic` in `:pg` scope `scope` in one `:pg:join/3`
+/// call during scope recovery replay.
+@external(erlang, "beryl_pubsub_ffi", "try_pg_join")
+pub fn try_join_many(
+  scope: atom.Atom,
+  topic: String,
+  owners: List(Pid),
+) -> Result(Nil, PgError)
+
+/// Removes one membership entry for `owner` from `topic` in `:pg` scope
+/// `scope`.
 @external(erlang, "beryl_pubsub_ffi", "try_pg_leave")
 pub fn try_leave(
   scope: atom.Atom,
@@ -74,25 +115,28 @@ pub fn try_leave(
   owner: Pid,
 ) -> Result(Nil, PgError)
 
-/// Return local topic members without raising an Erlang exception.
+/// Calls `:pg:get_local_members/2` without a `Readiness` table, still
+/// checking that `whereis(scope)` does not change across the lookup.
+///
+/// Used by `pubsub_membership` itself while reconciling a restarted `:pg`
+/// generation before republishing readiness.
 @external(erlang, "beryl_pubsub_ffi", "try_pg_local_members")
 pub fn try_local_members(
   scope: atom.Atom,
   topic: String,
 ) -> Result(List(Pid), PgError)
 
-/// Build a typed subject for a known process and message tag.
-@external(erlang, "gleam@erlang@process", "unsafely_create_subject")
-pub fn subject_for_pid(pid: Pid, tag: atom.Atom) -> Subject(message)
-
-/// Check whether a PID belongs to the local BEAM node.
+/// Returns `True` when `pid` is a PID hosted on the local BEAM node.
 @external(erlang, "beryl_pubsub_ffi", "is_local_pid")
 pub fn is_local_pid(pid: Pid) -> Bool
 
 @external(erlang, "erlang", "send")
 fn raw_send(pid: Pid, message: message) -> message
 
-/// Send one raw scope-tagged PubSub message to a subscriber.
+/// Sends `#(scope, topic, event, payload, from)` to `pid` via `erlang:send/2`.
+///
+/// Preserves the frozen five-tuple cross-node PubSub wire format without
+/// wrapping in a Gleam subject tag.
 pub fn send(
   pid: Pid,
   scope: atom.Atom,
@@ -106,7 +150,8 @@ pub fn send(
   }
 }
 
-/// Convert a scope-and-arity-matched PubSub tuple to its message representation.
-/// Field types rely on the same-scope caller obligation; they are not decoded.
+/// Converts a raw five-tuple `#(_scope, topic, event, payload, from)` matched
+/// by a `scope`-tagged `select_record` selector into `{message, topic, event,
+/// payload, from}` (`pubsub.Message(payload)`).
 @external(erlang, "beryl_pubsub_ffi", "scoped_to_message")
 pub fn coerce_scoped_message(value: Dynamic) -> message

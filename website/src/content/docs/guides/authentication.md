@@ -1,22 +1,19 @@
 ---
 title: Authenticate WebSocket connections
-description: Verify tokens in on_connect, store verified identity data, and authorize topic joins.
+description: Verify tokens in on_connect, block cross-site WebSocket hijacking, and authorize topic joins.
 ---
 
-beryl authenticates a connection once in the transport `on_connect` hook,
-before any topic join. This guide reads a token from the WebSocket request and
-verifies it as typed **claims**, which are identity and authorization data. It
-stores the claims in the socket model. Then `update` uses them to authorize
-topic joins.
+beryl authenticates each connection once inside the transport's `on_connect`
+hook before the WebSocket handshake completes, much like Phoenix
+`UserSocket.connect/3`. Verified identity pairs travel into your application
+through `ConnectSeed.metadata`, where channel handlers (or raw dispatch `init`
+and `update`) use them to authorize individual topic joins without re-verifying
+credentials.
 
-For the mechanics of `with_on_connect` and rejection behavior, see the
-[WebSocket Transport guide](/guides/websocket#authenticate-before-the-upgrade). This page focuses
-on complete token verification.
+## 1. Define verified identity claims
 
-## 1. Define the verified identity data
-
-Decode the token into a typed record. Do not use raw token strings in app
-logic:
+Model verified credentials as a typed Gleam record instead of passing raw
+tokens through handler code:
 
 ```gleam
 pub type Claims {
@@ -24,178 +21,154 @@ pub type Claims {
 }
 ```
 
-Store the claims in the per-socket model. Each `Join` and `Message` branch can
-then read them without another authentication check.
+## 2. Extract the token from the handshake request
 
-## 2. Read the token from the WebSocket request
-
-Browsers cannot set custom headers on a WebSocket handshake, so browser
-clients usually send a token in a **query parameter**; server clients can use
-the **`Authorization` header**. Support the methods your clients need.
+Because browsers cannot set custom headers on a WebSocket handshake, browser
+clients often pass a short-lived ticket in a **query parameter**
+(`?token=...`), while server and native clients send an
+**`Authorization: Bearer`** header:
 
 ```gleam
-import beryl/socket
+import gleam/bool
 import gleam/http/request.{type Request}
 import gleam/list
 import gleam/result
 import gleam/string
-import mist
 
-/// Prefer the Authorization: Bearer header, fall back to a ?token= query param.
-fn extract_token(http_request: Request(mist.Connection)) -> Result(String, Nil) {
+/// Prefer Authorization: Bearer, falling back to a ?token= query parameter.
+fn extract_token(http_request: Request(body)) -> Result(String, Nil) {
   case bearer_token(request.get_header(http_request, "authorization")) {
     Ok(token) -> Ok(token)
-    Error(_) ->
-      request.get_query(http_request)
-      |> result.try(list.key_find(_, "token"))
+    Error(_) -> query_token(http_request)
   }
 }
 
 fn bearer_token(header: Result(String, Nil)) -> Result(String, Nil) {
   use header <- result.try(header)
-  case string.split(header, " ") {
-    ["Bearer", token] -> Ok(token)
-    _ -> Error(Nil)
-  }
+  use #(scheme, token) <- result.try(string.split_once(header, " "))
+  let token = string.trim(token)
+  use <- bool.guard(
+    when: string.lowercase(scheme) != "bearer" || token == "",
+    return: Error(Nil),
+  )
+  Ok(token)
+}
+
+fn query_token(http_request: Request(body)) -> Result(String, Nil) {
+  use query <- result.try(request.get_query(http_request))
+  use token <- result.try(list.key_find(query, "token"))
+  use <- bool.guard(when: token == "", return: Error(Nil))
+  Ok(token)
 }
 ```
 
-Use the same approach for the `ConnectSeed` delivered to `init`. Read
-`seed.headers` and `seed.query` (both `List(#(String, String))`) with
-`list.key_find` instead of `request.get_header`/`request.get_query`.
+:::caution[Protect tokens in query strings]
+Query parameters appear in reverse-proxy access logs, browser history,
+`Referer` headers, and `ConnectSeed.query` (which every channel `join`
+callback receives). When browsers authenticate with `?token=`, issue
+short-lived, single-use connection tickets rather than long-lived session
+tokens or API keys, and strip query strings from proxy logs. If
+authentication can wait until the first join, send the credential in the
+`phx_join` payload instead (as in the portable channels example).
+:::
 
 ## 3. Verify the token in `on_connect`
 
-Implement `verify_token` with your token library. For example, use
-[`gleam_crypto`](https://hexdocs.pm/gleam_crypto/) to check an HMAC signature.
-You can also use a JWT library for signed identity-provider tokens. The
-function must validate the signature and expiry and return typed `Claims`.
+Configure `server.with_on_connect` on your transport config. The same builder
+works with `beryl_ewe.handler` (`Request(ewe.Connection)`) and
+`beryl_mist.handler` (`Request(mist.Connection)`). Implement `verify_token`
+with a signature or JWT library such as
+[`gleam_crypto`](https://hexdocs.pm/gleam_crypto/) for HMAC tokens to check
+signature validity and expiry:
 
 ```gleam
-import beryl_mist as mist_transport
 import beryl/transport/server
 
-// let verify_token: fn(String) -> Result(Claims, Nil)
-
-let websocket_config =
+pub fn websocket_config(
+  verify_token: fn(String) -> Result(Claims, Nil),
+) -> server.TransportConfig(body) {
   server.default_config("/socket/websocket")
-  // Reject cross-site handshakes when auth relies on ambient credentials.
-  |> server.with_allowed_origins(["https://app.example.com"])
   |> server.with_on_connect(fn(http_request) {
     case extract_token(http_request) {
       Ok(token) ->
         case verify_token(token) {
-          Ok(claims) -> Ok(claims_metadata(claims))
+          // ConnectSeed.metadata holds string pairs, so encode lists into one value.
+          Ok(claims) ->
+            Ok([
+              #("user_id", claims.user_id),
+              #("username", claims.username),
+              #("roles", string.join(claims.roles, ",")),
+            ])
           Error(_) -> Error(server.ConnectRejected)
         }
       Error(_) -> Error(server.ConnectRejected)
     }
   })
-
-/// `ConnectSeed.metadata` holds string pairs, so a list of roles becomes
-/// one comma-joined value.
-fn claims_metadata(claims: Claims) -> List(#(String, String)) {
-  [
-    #("user_id", claims.user_id),
-    #("username", claims.username),
-    #("roles", string.join(claims.roles, ",")),
-  ]
 }
 ```
 
-Return `Error(server.ConnectRejected)` to send HTTP 403 before the upgrade.
-The app does not receive an unauthenticated connection.
+`server.ConnectError` has a single variant, `ConnectRejected`, which sends
+HTTP `403` with an empty body before the WebSocket upgrade finishes (it does
+not support custom status codes such as `401` or custom response headers).
+Because `on_connect` blocks the HTTP request process after origin, `?vsn=`,
+IP, and connection-limit checks (see
+[Upgrade admission order](/guides/websocket/#upgrade-admission-order)), prefer
+local signature verification over blocking external lookups, or give external
+calls a strict timeout.
 
-`Ok(metadata)` accepts the connection and hands that list to the app. This passes the verified identity from the transport to the application.
-Verify the token in `on_connect`, then use the claims metadata in `init` and
-`update`. `init` still receives the
-original request headers and query through `ConnectInfo.seed`, so do not assume
-the raw token was removed. Return `Ok([])` to accept a connection with no
-metadata.
+Returning `Ok(metadata)` admits the connection and attaches those verified
+pairs to `ConnectSeed.metadata` while leaving `seed.headers` and `seed.query`
+available for non-auth values such as locale or client version. Keep the
+default `SameAuthority` policy above (or call `server.with_allow_all_origins()`
+for a public cross-origin token endpoint) when non-browser clients connect
+with `Authorization: Bearer`: `server.with_allowed_origins` rejects requests
+that omit an `Origin` header before `on_connect` runs.
 
-## 4. Build the socket model from verified data
+## 4. Authorize topic joins in channel handlers
 
-`on_connect` accepts or rejects the connection. `init` builds the socket state.
-The claims `on_connect` verified reach `init` as `ConnectInfo.seed.metadata`,
-so rebuild the record from those pairs instead of checking the token again:
+In `beryl/channel`, every handler's `join` callback receives the socket's
+`ConnectSeed` as `context.seed`. Decode the verified claims from
+`context.seed.metadata`, check whether those claims allow the requested topic,
+and store the `Claims` record in the channel's private state:
 
 ```gleam
-pub type Model {
-  Authenticated(claims: Claims)
-  Anonymous
+import beryl/channel
+import gleam/json
+
+pub fn room_handler() -> channel.Handler {
+  channel.handler("room:*", fn(context) {
+    case claims_from_metadata(context.seed.metadata) {
+      Ok(claims) ->
+        case authorized_for_topic(claims, context.topic) {
+          True -> channel.accept(claims)
+          False -> channel.reject(forbidden())
+        }
+      // Fail closed if on_connect metadata is ever absent.
+      Error(_) -> channel.reject(forbidden())
+    }
+  })
 }
 
-beryl.child_spec(
-  config,
-  init: fn(info: socket.ConnectInfo(Message)) {
-    #(model_from_metadata(info.seed.metadata), [])
-  },
-  update: update,
-)
-
-fn model_from_metadata(metadata: List(#(String, String))) -> Model {
-  case list.key_find(metadata, "user_id"), list.key_find(metadata, "username") {
-    Ok(user_id), Ok(username) ->
-      Authenticated(Claims(
-        user_id: user_id,
-        username: username,
-        roles: decode_roles(metadata),
-      ))
-    Ok(_), Error(_) -> Anonymous
-    Error(_), Ok(_) -> Anonymous
-    Error(_), Error(_) -> Anonymous
-  }
-}
-
-fn decode_roles(metadata: List(#(String, String))) -> List(String) {
-  case list.key_find(metadata, "roles") {
+fn claims_from_metadata(metadata: List(#(String, String))) -> Result(Claims, Nil) {
+  use user_id <- result.try(list.key_find(metadata, "user_id"))
+  use username <- result.try(list.key_find(metadata, "username"))
+  let roles = case list.key_find(metadata, "roles") {
     Ok("") | Error(_) -> []
-    Ok(roles) -> string.split(roles, ",")
+    Ok(raw_roles) -> string.split(raw_roles, ",")
   }
-}
-```
-
-Signature and expiry checks stay in `on_connect`, where they run once per
-socket. This `init` reads only verified metadata, so a wrong or expired token
-cannot produce an authenticated model. The `Anonymous` branch covers a socket that connected without `on_connect`
-configured. With the configuration above, the branch is unreachable and
-rejects every join.
-
-The seed's `headers` and `query` remain available to `init`, for request data
-that authentication does not produce, such as a locale, client version, or room
-preselected in the URL.
-
-## 5. Authorize each topic join
-
-The model already contains the claims. `update` only decides whether the user
-can join the topic:
-
-```gleam
-fn update(model: Model, input: socket.Input(Message)) -> socket.Next(Model) {
-  case input {
-    socket.Join(topic, _payload, reference) ->
-      case model {
-        Authenticated(claims) ->
-          case authorized_for_topic(claims, topic) {
-            True -> socket.Next(model, [socket.AcceptJoin(reference, option.None)])
-            False -> socket.Next(model, [socket.RejectJoin(reference, forbidden())])
-          }
-        Anonymous -> socket.Next(model, [socket.RejectJoin(reference, forbidden())])
-      }
-    // ...
-  }
+  Ok(Claims(user_id:, username:, roles:))
 }
 
-/// Example policy: "room:<user_id>:*" is private to that user.
+/// Shared policy across handlers (such as "lobby" and "room:*"): any signed-in
+/// user can join "lobby", only the owner or an admin can join "room:<user_id>:*",
+/// and every other topic fails authorization.
 fn authorized_for_topic(claims: Claims, topic: String) -> Bool {
   case string.split(topic, ":") {
-    ["room", owner, ..] -> owner == claims.user_id || has_role(claims, "admin")
-    _ -> True
+    ["lobby"] -> True
+    ["room", owner, ..] ->
+      owner == claims.user_id || list.contains(claims.roles, "admin")
+    _ -> False
   }
-}
-
-fn has_role(claims: Claims, role: String) -> Bool {
-  list.contains(claims.roles, role)
 }
 
 fn forbidden() -> json.Json {
@@ -203,28 +176,66 @@ fn forbidden() -> json.Json {
 }
 ```
 
-## Use authentication with `beryl/channel`
+Reading only verified metadata inside `join` keeps signature and expiry checks
+in one place (`on_connect`), while failing closed even if a refactor removes
+`on_connect` from the transport config. If your role names can contain commas,
+serialize `roles` with JSON instead of `string.join(..., ",")`. See
+[Read `JoinContext`](/guides/channels/#read-joincontext-and-use-its-typed-sender)
+for all fields available during join.
 
-Transport authentication is the same for the channel layer.
-`with_on_connect` validates the handshake before the upgrade. A channel system
-has no app-level `init`. Each handler receives the same `ConnectSeed` as
-`channel.JoinContext.seed`, so read the verified identity from
-`seed.metadata` with a function like `model_from_metadata`. Apply topic
-authorization and store the typed claims with `channel.accept`.
+With [raw dispatch](/guides/dispatch/) (`beryl.supervised`), decode
+`info.seed.metadata` once inside `init` into an `Authenticated(Claims) | Anonymous`
+socket model, check `authorized_for_topic` in the `socket.Join` branch of
+`update` (returning `socket.AcceptJoin` or `socket.RejectJoin`), and call
+`socket.discard_reply` on unhandled `socket.Message` frames so pending-reply
+capacity stays free.
 
-Put signature and expiry checks in `with_on_connect`. In each join callback,
-only read the metadata and apply authorization rules.
-See [Use the typed sender](/guides/channels/#read-joincontext-and-use-its-typed-sender).
+## Block cross-site WebSocket hijacking (CSWSH)
 
-## Authentication rules
+Because browsers attach cookies to cross-site WebSocket handshakes, a
+malicious page can open a WebSocket to your server from a victim's browser if
+you authenticate with cookies and skip `Origin` validation.
 
-- **Verify once per connection.** Check the signature and expiry at connect
-  time and return the result as `on_connect` metadata. The `Join` branches in
-  `update` should only apply authorization rules to the verified claims.
-- **Cookie sessions need origin checks.** If you authenticate from a cookie
-  instead of a token, keep the default same-origin policy or configure an
-  explicit `with_allowed_origins` list to prevent Cross-Site WebSocket
-  Hijacking. See
-  [Block Cross-Site WebSocket Hijacking](/guides/websocket#block-cross-site-websocket-hijacking-cswsh).
-- **Rejection response.** For the client-visible error when a join or connection is
-  refused, see [Reject a connection during authentication](/guides/error-handling#reject-a-connection-during-authentication).
+Configure `server.with_allowed_origins` to restrict handshakes to exact,
+case-sensitive origin matches (scheme, host, and any explicit port, with no
+trailing slash):
+
+```gleam
+pub fn cookie_websocket_config(
+  validate_cookie_session: fn(Request(body)) ->
+    Result(List(#(String, String)), server.ConnectError),
+) -> server.TransportConfig(body) {
+  server.default_config("/socket/websocket")
+  |> server.with_allowed_origins(["https://app.example.com"])
+  |> server.with_on_connect(validate_cookie_session)
+}
+```
+
+`beryl/transport/server` supports three origin policies:
+
+- **Default (`SameAuthority`):** compares the `Origin` authority (host and any
+  explicit port, ignoring case) against the request `Host` header, while
+  ignoring scheme and not normalizing default ports such as `:443`. Admits
+  requests that omit `Origin` (such as native and server clients).
+- **`server.with_allowed_origins(origins)` (`AllowList`):** requires an exact,
+  case-sensitive match against one of the listed origin strings. Rejects
+  requests with a non-matching or missing `Origin` header with HTTP `403`
+  before `on_connect` runs. Use this for cookie-authenticated browser sockets
+  or when you must enforce HTTPS origins.
+- **`server.with_allow_all_origins()` (`AllowAll`):** disables `Origin`
+  checking for every request. Use this only when authentication relies on
+  explicit tokens and never on ambient browser cookies.
+
+Behind a reverse proxy, preserve the public `Host` header or configure an
+explicit `with_allowed_origins` list; beryl never trusts `X-Forwarded-Host`
+(Ewe's HTTP/2 extended `CONNECT` uses `:authority` when `Host` is absent). If
+your app serves both cookie-authenticated browser clients and header-based
+native clients, mount them on separate socket paths with separate transport
+configs.
+
+## Next steps
+
+- [WebSocket transport](/guides/websocket/#upgrade-admission-order): see the full upgrade admission pipeline and `ConnectSeed` fields
+- [Error handling](/guides/error-handling/#reject-a-connection-during-authentication): handle authentication rejections and join failures
+- [Production hardening](/guides/production-hardening/): pair origin checks with rate limits, connection ceilings, and trusted-proxy IP extraction
+- [Troubleshooting](/troubleshooting/#authentication-failures): diagnose rejected upgrades and missing metadata

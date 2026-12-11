@@ -40,15 +40,27 @@ jobs:
         with:
           filters: |
             source:
+              - '.github/actions/restore-gleam-deps/**'
+              - '.github/workflows/ci.yml'
               - 'packages/**'
               - '**/gleam.toml'
               - '**/manifest.toml'
               - '.mise.toml'
               - 'justfile'
               - 'scripts/prepare-gleam-deps*.mjs'
+              - 'scripts/archive-gleam-deps*'
               - 'scripts/check-ffi-*.sh'
               - 'scripts/check-portable-deps*.mjs'
+              - 'scripts/fixtures/heirloom_namespace/**'
             docs:
+              - '.github/actions/restore-gleam-deps/**'
+              - '.github/aw/actions-lock.json'
+              - '.github/workflows/beryl-docs-tender.*'
+              - 'scripts/docs-tender.test.mjs'
+              - 'README.md'
+              - 'examples/README.md'
+              - 'examples/*/README.md'
+              - 'examples/live_poll/**'
               - '.github/workflows/ci.yml'
               - 'packages/**'
               - 'website/**'
@@ -57,7 +69,9 @@ jobs:
               - '.mise.toml'
               - 'justfile'
               - 'scripts/prepare-gleam-deps*.mjs'
+              - 'scripts/archive-gleam-deps*'
             examples:
+              - '.github/actions/restore-gleam-deps/**'
               - '.github/workflows/ci.yml'
               - 'examples/**'
               - 'packages/**'
@@ -66,8 +80,10 @@ jobs:
               - '.mise.toml'
               - 'justfile'
               - 'scripts/prepare-gleam-deps*.mjs'
+              - 'scripts/archive-gleam-deps*'
               - 'scripts/check-portable-deps*.mjs'
             load:
+              - '.github/actions/restore-gleam-deps/**'
               - 'load/**'
               - 'examples/load_test/**'
               - 'packages/**'
@@ -76,14 +92,14 @@ jobs:
               - '.mise.toml'
               - 'justfile'
               - 'scripts/prepare-gleam-deps*.mjs'
+              - 'scripts/archive-gleam-deps*'
 
   dependencies:
     needs: changes
     runs-on: ubuntu-latest
     name: Dependencies
     outputs:
-      cache-key: ${{ steps.cache.outputs.cache-primary-key }}
-      prepared-cache-key: ${{ steps.prepared-cache-key.outputs.key }}
+      prepared-artifact-id: ${{ steps.prepared-artifact.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
         if: needs.changes.outputs.relevant == 'true'
@@ -118,6 +134,7 @@ jobs:
             packages/*/build/packages
             examples/*/build/packages
             examples/*/client/build/packages
+            scripts/fixtures/*/build/packages
             build/snippet-check/manifest.toml
             build/snippet-check/build/packages
           key: gleam-deps-v2-${{ runner.os }}-${{ hashFiles('.mise.toml', '**/gleam.toml', '**/manifest.toml', 'scripts/prepare-gleam-deps.mjs', 'website/scripts/check-snippets.mjs', '!**/build/**', '!**/node_modules/**') }}
@@ -142,6 +159,27 @@ jobs:
         if: needs.changes.outputs.relevant == 'true'
         run: just deps-test
 
+      - name: Check licences and vulnerabilities
+        if: needs.changes.outputs.source == 'true'
+        run: just audit-check
+
+      - name: Generate CycloneDX SBOMs
+        if: needs.changes.outputs.source == 'true'
+        run: just sbom
+
+      - name: Upload CycloneDX SBOMs
+        if: needs.changes.outputs.source == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
+        with:
+          name: sboms-${{ github.run_attempt }}
+          path: |
+            packages/beryl_heirloom/build/sbom.cdx.json
+            packages/beryl_protocol/build/sbom.cdx.json
+            packages/beryl/build/sbom.cdx.json
+            packages/beryl_mist/build/sbom.cdx.json
+            packages/beryl_ewe/build/sbom.cdx.json
+          if-no-files-found: error
+
       - name: Save Gleam dependencies
         if: >-
           ${{
@@ -155,28 +193,26 @@ jobs:
             packages/*/build/packages
             examples/*/build/packages
             examples/*/client/build/packages
+            scripts/fixtures/*/build/packages
             build/snippet-check/manifest.toml
             build/snippet-check/build/packages
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-      - name: Set prepared dependency cache key
+      - name: Archive prepared Gleam dependencies
         if: needs.changes.outputs.relevant == 'true'
-        id: prepared-cache-key
-        run: |
-          echo "key=${{ steps.cache.outputs.cache-primary-key }}-run-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+        run: bash scripts/archive-gleam-deps.sh "$RUNNER_TEMP"
 
-      - name: Save prepared Gleam dependencies for this workflow run
+      - name: Upload prepared Gleam dependencies
         if: needs.changes.outputs.relevant == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6
+        id: prepared-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
         with:
+          name: gleam-dependencies-${{ github.run_attempt }}
           path: |
-            ~/.cache/gleam/hex/hexpm/packages
-            packages/*/build/packages
-            examples/*/build/packages
-            examples/*/client/build/packages
-            build/snippet-check/manifest.toml
-            build/snippet-check/build/packages
-          key: ${{ steps.prepared-cache-key.outputs.key }}
+            ${{ runner.temp }}/gleam-dependencies.tar.gz
+            ${{ runner.temp }}/gleam-hex-cache.tar.gz
+          compression-level: 0
+          if-no-files-found: error
 
       - name: Skip dependency setup
         if: needs.changes.outputs.relevant != 'true'
@@ -213,17 +249,9 @@ jobs:
 
       - name: Restore prepared Gleam dependencies
         if: needs.changes.outputs.source == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6
+        uses: ./.github/actions/restore-gleam-deps
         with:
-          path: |
-            ~/.cache/gleam/hex/hexpm/packages
-            packages/*/build/packages
-            examples/*/build/packages
-            examples/*/client/build/packages
-            build/snippet-check/manifest.toml
-            build/snippet-check/build/packages
-          key: ${{ needs.dependencies.outputs.prepared-cache-key }}
-          fail-on-cache-miss: true
+          artifact-id: ${{ needs.dependencies.outputs.prepared-artifact-id }}
 
       - name: Check formatting
         if: needs.changes.outputs.source == 'true'
@@ -242,6 +270,10 @@ jobs:
       - name: Run tests
         if: needs.changes.outputs.source == 'true'
         run: just test
+
+      - name: Test downstream heirloom namespace
+        if: needs.changes.outputs.source == 'true'
+        run: just namespace-test
 
       - name: Test protocol on Erlang and JavaScript
         if: needs.changes.outputs.source == 'true'
@@ -273,17 +305,9 @@ jobs:
 
       - name: Restore prepared Gleam dependencies
         if: needs.changes.outputs.docs == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6
+        uses: ./.github/actions/restore-gleam-deps
         with:
-          path: |
-            ~/.cache/gleam/hex/hexpm/packages
-            packages/*/build/packages
-            examples/*/build/packages
-            examples/*/client/build/packages
-            build/snippet-check/manifest.toml
-            build/snippet-check/build/packages
-          key: ${{ needs.dependencies.outputs.prepared-cache-key }}
-          fail-on-cache-miss: true
+          artifact-id: ${{ needs.dependencies.outputs.prepared-artifact-id }}
 
       - name: Setup Node.js
         if: needs.changes.outputs.docs == 'true'
@@ -311,7 +335,9 @@ jobs:
 
       - name: Type-check documentation snippets
         if: needs.changes.outputs.docs == 'true'
-        run: pnpm -C website check:snippets
+        run: |
+          just site-snippets-test
+          pnpm -C website check:snippets
 
       - name: Validate reference docs are up to date
         if: needs.changes.outputs.docs == 'true'
@@ -366,17 +392,9 @@ jobs:
 
       - name: Restore prepared Gleam dependencies
         if: needs.changes.outputs.examples == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6
+        uses: ./.github/actions/restore-gleam-deps
         with:
-          path: |
-            ~/.cache/gleam/hex/hexpm/packages
-            packages/*/build/packages
-            examples/*/build/packages
-            examples/*/client/build/packages
-            build/snippet-check/manifest.toml
-            build/snippet-check/build/packages
-          key: ${{ needs.dependencies.outputs.prepared-cache-key }}
-          fail-on-cache-miss: true
+          artifact-id: ${{ needs.dependencies.outputs.prepared-artifact-id }}
 
       - name: Install example dependencies
         if: needs.changes.outputs.examples == 'true'
@@ -444,17 +462,9 @@ jobs:
 
       - name: Restore prepared Gleam dependencies
         if: needs.changes.outputs.load == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6
+        uses: ./.github/actions/restore-gleam-deps
         with:
-          path: |
-            ~/.cache/gleam/hex/hexpm/packages
-            packages/*/build/packages
-            examples/*/build/packages
-            examples/*/client/build/packages
-            build/snippet-check/manifest.toml
-            build/snippet-check/build/packages
-          key: ${{ needs.dependencies.outputs.prepared-cache-key }}
-          fail-on-cache-miss: true
+          artifact-id: ${{ needs.dependencies.outputs.prepared-artifact-id }}
 
       - name: Validate pinned k6 workload
         if: needs.changes.outputs.load == 'true'
@@ -480,7 +490,7 @@ jobs:
           setsid bash -c '
             cd examples/load_test
             exec env PORT="$1" gleam run -m "$2"
-          ' _ "$PORT" "load_test_${{ matrix.transport }}" >"$SERVER_LOG" 2>&1 &
+          ' _ "$PORT" "load_test/${{ matrix.transport }}_server" >"$SERVER_LOG" 2>&1 &
           server_pid=$!
           cleanup() {
             if ! kill -0 -- "-$server_pid" 2>/dev/null; then
@@ -540,7 +550,7 @@ jobs:
 
   load-smoke-report:
     name: Protocol smoke report
-    needs: load-smoke
+    needs: [changes, load-smoke]
     if: >-
       ${{
         always() &&

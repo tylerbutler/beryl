@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Shutdown keeps queued application work stopped.
+
+Stopping beryl while a channel worker finishes a leave no longer runs queued
+application frames or disconnect work. Socket actors retain their queue
+notifications and recovery timers, so shutdown broadcasts still arrive and
+each transport closes once.
+'''

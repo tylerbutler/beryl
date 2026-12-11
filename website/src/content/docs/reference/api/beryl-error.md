@@ -1,6 +1,6 @@
 ---
 title: "beryl/error"
-description: "Shared beryl-owned error helpers."
+description: "Shared error types and formatting helpers for actor calls, actor startup, and Erlang operation failures."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,7 +14,8 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Shared beryl-owned error helpers.
+Shared error types and formatting helpers for actor calls, actor startup,
+ and Erlang operation failures.
 
 <nav class="api-symbol-index" aria-label="Module contents">
 <section class="api-symbol-index__group">
@@ -28,6 +29,7 @@ Shared beryl-owned error helpers.
 <section class="api-symbol-index__group">
   <a class="api-symbol-index__section" href="#functions">Functions</a>
   <ul>
+<li><a href="#api-function-actor_start_error_to_start_failure"><code>actor_start_error_to_start_failure</code></a></li>
 <li><a href="#api-function-describe_call_error"><code>describe_call_error</code></a></li>
 <li><a href="#api-function-describe_operation_failure"><code>describe_operation_failure</code></a></li>
 <li><a href="#api-function-describe_start_failure"><code>describe_start_failure</code></a></li>
@@ -47,10 +49,48 @@ pub type CallError {
   CallUnavailable
   CallDown(reason: process.ExitReason)
   CallTimedOut
+  CallInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 A synchronous actor call could not obtain a reply.
+
+ Exhaustive matches must include `CallInvalidTimeout`, even when the
+ configured timeout is known to be valid.
+
+#### Constructors
+
+##### `CallUnavailable`
+
+```gleam
+CallUnavailable
+```
+
+The target actor process was not registered or no longer existed.
+
+##### `CallDown`
+
+```gleam
+CallDown(reason: process.ExitReason)
+```
+
+The target actor exited while handling the call.
+
+##### `CallTimedOut`
+
+```gleam
+CallTimedOut
+```
+
+The actor did not reply before the call timeout elapsed.
+
+##### `CallInvalidTimeout`
+
+```gleam
+CallInvalidTimeout(timeout_milliseconds: Int)
+```
+
+The timeout is outside the supported range of 1..4_294_967_295 ms.
 
 <div class="api-entry-anchor" id="api-type-operationfailure" aria-hidden="true"></div>
 
@@ -80,6 +120,16 @@ A stable description of an internal beryl actor startup failure.
 
 ## Functions
 
+<div class="api-entry-anchor" id="api-function-actor_start_error_to_start_failure" aria-hidden="true"></div>
+
+### `actor_start_error_to_start_failure`
+
+```gleam
+pub fn actor_start_error_to_start_failure(actor.StartError) -> StartFailure
+```
+
+Converts a `gleam/otp/actor.StartError` into a `StartFailure`.
+
 <div class="api-entry-anchor" id="api-function-describe_call_error" aria-hidden="true"></div>
 
 ### `describe_call_error`
@@ -90,6 +140,15 @@ pub fn describe_call_error(CallError) -> String
 
 Describe an actor-call failure, including its original exit reason.
 
+ #### Examples
+
+ ```gleam
+ import beryl/error
+
+ error.describe_call_error(error.CallTimedOut)
+ // -> "actor call timed out"
+ ```
+
 <div class="api-entry-anchor" id="api-function-describe_operation_failure" aria-hidden="true"></div>
 
 ### `describe_operation_failure`
@@ -98,7 +157,10 @@ Describe an actor-call failure, including its original exit reason.
 pub fn describe_operation_failure(OperationFailure) -> String
 ```
 
-Describe a native failure with bounded nesting and output length.
+Formats an `OperationFailure` term into a printable string.
+
+ Uses Erlang's `~tP` formatter at print depth `10` with a 512-character
+ limit, truncated to at most 512 graphemes.
 
 <div class="api-entry-anchor" id="api-function-describe_start_failure" aria-hidden="true"></div>
 
@@ -112,7 +174,18 @@ Return a human-readable description of a startup failure.
 
  Abnormal exits retain their underlying reason internally. Their description
  includes a depth- and length-limited rendering so large exit terms cannot
- produce unbounded diagnostic output.
+ produce diagnostic output of any size.
+
+ #### Examples
+
+ ```gleam
+ import beryl/error
+ import gleam/otp/actor
+
+ error.from_actor_start_error(actor.InitTimeout)
+ |> error.describe_start_failure()
+ // -> "actor init timed out"
+ ```
 
 <div class="api-entry-anchor" id="api-function-from_actor_start_error" aria-hidden="true"></div>
 
@@ -122,4 +195,4 @@ Return a human-readable description of a startup failure.
 pub fn from_actor_start_error(actor.StartError) -> StartFailure
 ```
 
-Convert a `gleam/otp/actor.StartError` to beryl's `StartFailure`.
+Compatibility alias for `actor_start_error_to_start_failure`.

@@ -3,19 +3,30 @@
 //// and typed server-side sends through the layer-owned `Sender`.
 
 import beryl/channel
+import beryl/internal
 import beryl/overload
 import beryl/presence
 import beryl/socket
 import gleam/dynamic
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/io
 import gleam/json
 import gleam/list
 import gleam/option
 import gleam/result
 import gleam/string
 import gleeunit/should
+import test_helper
 import unitest
+
+@external(erlang, "beryl_runtime_cleanup_test_ffi", "measure_callback")
+fn measure_callback(
+  callback: fn() -> socket.WorkerStep,
+) -> #(socket.WorkerStep, Int)
+
+@external(erlang, "beryl_runtime_cleanup_test_ffi", "owned_table_snapshot")
+fn owned_table_snapshot() -> #(Int, Int, Int)
 
 pub fn main() -> Nil {
   unitest.main()
@@ -65,7 +76,7 @@ fn describe(effect: socket.Effect) -> String {
     socket.ReplyError(payload: payload, ..) ->
       "reply_error/" <> json.to_string(payload)
     socket.DiscardReply(..) -> "discard_reply"
-    socket.PresenceTrack(key: key, meta: meta, ..) ->
+    socket.PresenceTrack(key: key, metadata: meta, ..) ->
       "presence_track/" <> key <> "/" <> json.to_string(meta)
     socket.PresenceUntrack(key: key, ..) -> "presence_untrack/" <> key
     socket.PushPresence(event: event, encode: encode, ..) ->
@@ -284,6 +295,133 @@ pub fn terminate_runs_the_terminate_callback_test() -> Nil {
 
 // --- typed server-side sends -----------------------------------------------
 
+fn handoff_sample(depth: Int) -> Int {
+  let outbox = process.new_subject()
+  let senders = process.new_subject()
+  let queued = process.new_subject()
+  let handler =
+    channel.handler("room:*", fn(context) {
+      process.send(senders, context.self)
+      channel.accept(0)
+      |> channel.on_info(fn(count, increment: Int) {
+        channel.next(count + increment, [channel.push("total", json.int(count))])
+      })
+    })
+  let live =
+    channel.open(
+      handler,
+      context(topic: "room:lobby", payload: dynamic.nil(), deliver: fn(mail) {
+        process.send(outbox, mail)
+      }),
+      [],
+    )
+    |> accepted_channel
+  let assert Ok(sender) = process.receive(senders, 100)
+  let empty_handoff = owned_table_snapshot()
+  let #(tables, entries, _) = empty_handoff
+  tables |> should.equal(1)
+  entries |> should.equal(0)
+  let queued_values =
+    list.repeat(0, depth) |> list.index_map(fn(_, index) { index })
+  queued_values
+  |> list.each(fn(index) { process.send(queued, index) })
+  let #(_, reductions) =
+    [0, 1, 2, 3, 4]
+    |> list.fold(#(live, 0), fn(acc, index) {
+      let #(worker, total) = acc
+      channel.notify(sender, 1) |> should.be_ok
+      let assert Ok(mail) = process.receive(outbox, 100)
+      let #(outcome, reductions) =
+        measure_callback(fn() { worker.on_info(mail) })
+      let assert socket.WorkerContinue(next, actions) = outcome
+      owned_table_snapshot() |> should.equal(empty_handoff)
+      actions
+      |> rendered
+      |> should.equal("push/total/" <> json.to_string(json.int(index)))
+      #(next, total + reductions)
+    })
+  test_helper.mailbox_length(process.self()) |> should.equal(depth)
+  queued_values
+  |> list.each(fn(index) {
+    process.receive(queued, 0) |> should.equal(Ok(index))
+  })
+  live.on_terminate(socket.Normal) |> should.equal([])
+  reductions
+}
+
+pub fn info_handoff_work_is_independent_of_mailbox_depth_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let samples =
+    list.map([0, 1000, 10_000], fn(depth) {
+      let reductions = handoff_sample(depth)
+      io.println(
+        json.object([
+          #("mailbox_depth", json.int(depth)),
+          #("five_info_reductions", json.int(reductions)),
+        ])
+        |> json.to_string,
+      )
+      reductions
+    })
+  let assert [empty, middle, loaded] = samples
+  { middle <= 2 * empty + 1000 } |> should.be_true
+  { loaded <= 2 * empty + 1000 } |> should.be_true
+}
+
+pub fn rejected_and_terminated_joins_release_their_handoff_test() -> Nil {
+  use <- test_helper.with_isolated_caller(1000)
+  let baseline = owned_table_snapshot()
+  let rejected =
+    channel.handler("room:*", fn(_) { channel.reject(json.null()) })
+  let assert socket.WorkerRejected(_) =
+    channel.open(rejected, quiet_context("room:lobby"), [])
+  owned_table_snapshot() |> should.equal(baseline)
+  let live =
+    channel.open(counter_handler("room:*"), quiet_context("room:lobby"), [])
+    |> accepted_channel
+  let #(tables, entries, _) = owned_table_snapshot()
+  io.println(
+    json.object([
+      #("empty_handoff_tables", json.int(tables)),
+      #("empty_handoff_memory_words", json.int(owned_table_snapshot().2)),
+    ])
+    |> json.to_string,
+  )
+  entries |> should.equal(0)
+  let _ = live.on_terminate(socket.Normal)
+  owned_table_snapshot() |> should.equal(baseline)
+  tables |> should.equal(1)
+}
+
+pub fn info_callback_failure_clears_the_handoff_before_termination_test() -> Nil {
+  use <- test_helper.with_isolated_caller(1000)
+  let outbox = process.new_subject()
+  let senders = process.new_subject()
+  let handler =
+    channel.handler("room:*", fn(context) {
+      process.send(senders, context.self)
+      channel.accept(Nil)
+      |> channel.on_info(fn(_, _: String) { panic as "info failure probe" })
+    })
+  let live =
+    channel.open(
+      handler,
+      context(topic: "room:lobby", payload: dynamic.nil(), deliver: fn(mail) {
+        process.send(outbox, mail)
+      }),
+      [],
+    )
+    |> accepted_channel
+  let empty_handoff = owned_table_snapshot()
+  let assert Ok(sender) = process.receive(senders, 100)
+  channel.notify(sender, string.repeat("payload", 10_000)) |> should.be_ok
+  let assert Ok(mail) = process.receive(outbox, 100)
+  internal.rescue(fn() { live.on_info(mail) }) |> should.be_error
+  owned_table_snapshot() |> should.equal(empty_handoff)
+  live.on_terminate(socket.Errored("probe")) |> should.equal([])
+  owned_table_snapshot() |> should.equal(#(0, 0, 0))
+}
+
 pub fn sender_seals_typed_info_into_one_mail_per_send_test() -> Nil {
   let outbox = process.new_subject()
   let senders = process.new_subject()
@@ -482,8 +620,8 @@ pub fn actions_cover_the_core_effect_capabilities_test() -> Nil {
   let reply =
     socket.make_reply_reference(
       topic: "room:lobby",
-      join_ref: option.Some("1"),
-      message_ref: option.Some("2"),
+      join_reference: option.Some("1"),
+      message_reference: option.Some("2"),
     )
 
   let built = [
@@ -526,8 +664,8 @@ pub fn optional_reply_with_a_ref_lowers_in_order_test() -> Nil {
   let reply =
     socket.make_reply_reference(
       topic: "room:lobby",
-      join_ref: option.Some("1"),
-      message_ref: option.Some("2"),
+      join_reference: option.Some("1"),
+      message_reference: option.Some("2"),
     )
 
   [

@@ -45,7 +45,7 @@ fail_exception(<<"exit">>, Shape) -> erlang:exit(reason(Shape));
 fail_exception(<<"throw">>, Shape) -> erlang:throw(reason(Shape)).
 
 abnormal_exit_description(Shape) ->
-    beryl_error_ffi:describe_abnormal_exit({abnormal, reason(Shape)}).
+    beryl_error_ffi:describe_operation_failure(reason(Shape)).
 
 referenced_byte_size(Binary) ->
     binary:referenced_byte_size(Binary).

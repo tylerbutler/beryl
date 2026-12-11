@@ -1,6 +1,6 @@
 //// Behavioral coverage for the showcase's `beryl/channel` handler table.
 ////
-//// These pin the wire shapes the bundled browser clients depend on —
+//// These pin the wire formats the bundled browser clients depend on —
 //// the join acknowledgments, the `presence_list` rosters, the chat
 //// message/reply order, the typing indicator, and the document channel's
 //// tenant-token gate — through the transport SPI, i.e. exactly the frames
@@ -10,6 +10,7 @@ import beryl
 import beryl/overload
 import beryl/wire
 import gleam/int
+import gleam/json
 import gleam/list
 import gleam/string
 import gleeunit/should
@@ -33,8 +34,8 @@ pub fn a_cursor_join_is_acknowledged_before_its_roster_test() -> Nil {
 
   // The acknowledgment is the first frame on the wire, carrying the
   // socket's identity, name, and assigned color.
-  let ack = showcase_harness.recv(frames)
-  showcase_harness.contains(ack, [
+  let acknowledgment = showcase_harness.receive(frames)
+  showcase_harness.contains(acknowledgment, [
     "phx_reply", "\"status\":\"ok\"", "cursor:main", "\"username\":\"ada\"",
     "\"socket_id\":\"s1\"", "\"color\":",
   ])
@@ -120,7 +121,7 @@ pub fn sustained_cursor_moves_with_refs_do_not_exhaust_the_socket_test() -> Nil 
       int.to_string(index),
       "{\"x\":10,\"y\":20}",
     )
-    showcase_harness.recv(bob)
+    showcase_harness.receive(bob)
     |> showcase_harness.contains(["cursor_move", "\"socket_id\":\"s1\""])
     |> should.be_true
   })
@@ -129,7 +130,7 @@ pub fn sustained_cursor_moves_with_refs_do_not_exhaust_the_socket_test() -> Nil 
     "s1",
     "[null,\"h\",\"phoenix\",\"heartbeat\",{}]",
   )
-  showcase_harness.recv(ada)
+  showcase_harness.receive(ada)
   |> showcase_harness.contains(["\"phoenix\"", "\"h\"", "\"status\":\"ok\""])
   |> should.be_true
   showcase_harness.expect_silence(ada)
@@ -272,8 +273,18 @@ pub fn a_join_for_an_unknown_room_is_rejected_test() -> Nil {
     "{\"username\":\"ada\"}",
   )
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply", "\"status\":\"error\"", "Room not found: nope",
+  ])
+  |> should.be_true
+  showcase_harness.join(system, "s1", "room:a:b", "2", "{}")
+  showcase_harness.contains(showcase_harness.receive(frames), [
+    "phx_reply", "\"status\":\"error\"", "Room not found: unknown",
+  ])
+  |> should.be_true
+  showcase_harness.join(system, "s1", "room:\u{0301}x", "3", "{}")
+  showcase_harness.contains(showcase_harness.receive(frames), [
+    "phx_reply", "\"status\":\"error\"", "Room not found: unknown",
   ])
   |> should.be_true
   showcase_harness.stop(system)
@@ -291,7 +302,7 @@ pub fn a_room_join_announces_the_member_then_the_roster_test() -> Nil {
     "{\"username\":\"ada\"}",
   )
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply", "\"status\":\"ok\"", "\"room\":\"general\"",
     "\"username\":\"ada\"",
   ])
@@ -335,7 +346,7 @@ pub fn an_empty_chat_message_is_answered_with_the_422_payload_test() -> Nil {
   )
 
   // An ok-status reply carrying an error payload, exactly as before.
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply", "\"status\":\"ok\"", "\"code\":422", "Message cannot be empty",
   ])
   |> should.be_true
@@ -363,13 +374,13 @@ pub fn a_chat_message_is_broadcast_before_its_reply_test() -> Nil {
     "{\"text\":\"hello\"}",
   )
 
-  let broadcast = showcase_harness.recv(frames)
+  let broadcast = showcase_harness.receive(frames)
   showcase_harness.contains(broadcast, [
     "new_msg", "hello", "\"type\":\"user\"", "\"username\":\"ada\"",
   ])
   |> should.be_true
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply",
     "\"status\":\"ok\"",
     "\"timestamp\":",
@@ -509,7 +520,7 @@ pub fn a_full_room_rejects_the_next_join_test() -> Nil {
       )
       frames
     })
-    |> list.map(showcase_harness.recv)
+    |> list.map(showcase_harness.receive)
 
   replies
   |> list.filter(
@@ -539,7 +550,7 @@ pub fn a_document_join_without_a_token_is_rejected_test() -> Nil {
 
   showcase_harness.join(system, "s1", "document:demo:welcome", "1", "{}")
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply", "\"status\":\"error\"", "missing_token",
   ])
   |> should.be_true
@@ -558,7 +569,7 @@ pub fn a_document_join_with_another_tenants_token_is_rejected_test() -> Nil {
     "{\"token\":\"" <> showcase_harness.token(system, "other") <> "\"}",
   )
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply",
     "\"status\":\"error\"",
     "unauthorized",
@@ -579,11 +590,48 @@ pub fn a_document_join_with_a_valid_token_is_accepted_test() -> Nil {
     "{\"token\":\"" <> showcase_harness.token(system, "demo") <> "\"}",
   )
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply", "\"status\":\"ok\"", "\"tenant\":\"demo\"",
     "\"document\":\"welcome\"", "\"state\":null",
   ])
   |> should.be_true
+  showcase_harness.stop(system)
+}
+
+pub fn document_enqueue_replies_to_the_sender_and_broadcasts_only_to_peers_test() -> Nil {
+  let system = showcase_harness.start("docs-enqueue")
+  let sender = showcase_harness.connect(system, "sender")
+  let peer = showcase_harness.connect(system, "peer")
+  let topic = "document:demo:welcome"
+  let token = "{\"token\":\"" <> showcase_harness.token(system, "demo") <> "\"}"
+  showcase_harness.join(system, "sender", topic, "sender-join", token)
+  let _sender_join = showcase_harness.receive(sender)
+  showcase_harness.join(system, "peer", topic, "peer-join", token)
+  let _peer_join = showcase_harness.receive(peer)
+
+  // The receipt covers enqueueing, even if the store later rejects the state.
+  let payload = json.object([#("state", json.string("{}"))]) |> json.to_string
+  showcase_harness.route(
+    system,
+    "sender",
+    "[\"sender-join\",\"sync-9\",\""
+      <> topic
+      <> "\",\"sync_state\","
+      <> payload
+      <> "]",
+  )
+
+  showcase_harness.receive(sender)
+  |> should.equal(
+    "[\"sender-join\",\"sync-9\",\""
+    <> topic
+    <> "\",\"phx_reply\",{\"status\":\"ok\",\"response\":{}}]",
+  )
+  showcase_harness.receive(peer)
+  |> showcase_harness.contains(["\"doc_state\"", "\"state\":\"{}\""])
+  |> should.be_true
+  showcase_harness.expect_silence(sender)
+  showcase_harness.expect_silence(peer)
   showcase_harness.stop(system)
 }
 
@@ -597,7 +645,7 @@ pub fn document_state_errors_keep_their_ok_status_replies_test() -> Nil {
     "1",
     "{\"token\":\"" <> showcase_harness.token(system, "demo") <> "\"}",
   )
-  let _ack = showcase_harness.recv(frames)
+  let _acknowledgment = showcase_harness.receive(frames)
 
   showcase_harness.push(
     system,
@@ -607,7 +655,7 @@ pub fn document_state_errors_keep_their_ok_status_replies_test() -> Nil {
     "9",
     "{}",
   )
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply",
     "\"status\":\"ok\"",
     "invalid_state",
@@ -622,7 +670,7 @@ pub fn document_state_errors_keep_their_ok_status_replies_test() -> Nil {
     "10",
     "{\"state\":\"" <> string.repeat("a", 65_537) <> "\"}",
   )
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply",
     "\"status\":\"ok\"",
     "state_too_large",
@@ -637,7 +685,7 @@ pub fn document_state_errors_keep_their_ok_status_replies_test() -> Nil {
     "11",
     "{}",
   )
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply",
     "\"status\":\"ok\"",
     "unknown_event",
@@ -651,11 +699,11 @@ pub fn a_document_topic_with_the_wrong_shape_is_rejected_by_the_channel_test() -
   let frames = showcase_harness.connect(system, "s1")
 
   // The channel claims the whole `document:` prefix, as the old app-side
-  // router did, so a wrong-shaped topic is answered by the document
+  // router did, so a malformed topic is answered by the document
   // channel with `invalid_topic` rather than left unowned.
   showcase_harness.join(system, "s1", "document:welcome", "1", "{}")
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply", "\"status\":\"error\"", "invalid_topic",
   ])
   |> should.be_true
@@ -670,7 +718,7 @@ pub fn the_read_only_lobby_receives_room_change_announcements_test() -> Nil {
   let system = showcase_harness.start("lobby")
   let lobby = showcase_harness.connect(system, "lobby-socket")
   showcase_harness.join(system, "lobby-socket", "lobby", "1", "{}")
-  showcase_harness.contains(showcase_harness.recv(lobby), [
+  showcase_harness.contains(showcase_harness.receive(lobby), [
     "phx_reply",
     "\"status\":\"ok\"",
     "lobby",
@@ -696,7 +744,7 @@ pub fn a_topic_no_channel_owns_is_refused_test() -> Nil {
 
   showcase_harness.join(system, "s1", "other", "1", "{}")
 
-  showcase_harness.contains(showcase_harness.recv(frames), [
+  showcase_harness.contains(showcase_harness.receive(frames), [
     "phx_reply",
     "\"status\":\"error\"",
     "unmatched",

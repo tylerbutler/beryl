@@ -8,7 +8,9 @@ const maximumCommands = 256;
 const encoder = new TextEncoder();
 
 function unwrap(result) {
-	if (!result.isOk()) throw new Error("Protocol transition failed");
+	if (!result.isOk()) {
+		throw new Error("Protocol transition failed", { cause: result[0] });
+	}
 	return result[0];
 }
 
@@ -25,6 +27,10 @@ export default {
 		if (!code) return new Response("Not found", { status: 404 });
 		if ([...url.searchParams.keys()].some((key) => key !== "vsn")) {
 			return new Response("Put credentials in the join payload", { status: 400 });
+		}
+		const version = url.searchParams.get("vsn");
+		if (version !== null && !version.startsWith("2.")) {
+			return new Response("Unsupported protocol version", { status: 403 });
 		}
 		return env.MATCHES.getByName(code).fetch(request);
 	},
@@ -114,10 +120,12 @@ export class Match extends DurableObject {
 								new BitArray(new Uint8Array(message)),
 								Date.now(),
 							);
-				// Codec errors drop a frame without changing the protocol ledger.
-				if (result.isOk()) await this.apply(socket, result);
-			} catch {
-				await this.finish(socket, 1011, "Reconnect required");
+				// Only decode errors leave the session safe to use.
+				if (!result.isOk() && result[0] instanceof bridge.Decode) return;
+				await this.apply(socket, result);
+			} catch (error) {
+				console.error("Closing session after host failure", error);
+				this.close(socket, 1011, "Reconnect required");
 			}
 			await this.schedule();
 		});
@@ -137,7 +145,12 @@ export class Match extends DurableObject {
 	alarm() {
 		return this.ctx.blockConcurrencyWhile(async () => {
 			for (const [socket, session] of this.sessions) {
-				await this.apply(socket, bridge.expire(session.state, Date.now()));
+				try {
+					await this.apply(socket, bridge.expire(session.state, Date.now()));
+				} catch (error) {
+					console.error("Closing session after host failure", error);
+					this.close(socket, 1011, "Reconnect required");
+				}
 			}
 			await this.schedule();
 		});
@@ -161,13 +174,14 @@ export class Match extends DurableObject {
 	}
 
 	async apply(socket, result) {
-		const transition = unwrap(result);
 		const session = this.sessions.get(socket);
 		if (!session) return;
+		const transition = unwrap(result);
 		session.state = transition.state;
 		// Commit protocol consumption before a send; command retries use durable IDs.
 		this.checkpoint(socket);
 		for (const action of transition.actions) {
+			if (!this.sessions.has(socket)) return;
 			if (action instanceof bridge.SendText) {
 				socket.send(action.data);
 			} else if (action instanceof bridge.SendBinary) {
@@ -183,8 +197,11 @@ export class Match extends DurableObject {
 					bridge.cleaned_up(session.state, action.operation, Date.now()),
 				);
 			} else if (action instanceof bridge.Disconnect) {
-				this.sessions.delete(socket);
-				socket.close(session.closeCode ?? 1000, session.closeReason ?? action.reason);
+				this.close(
+					socket,
+					session.closeCode ?? 1000,
+					session.closeReason ?? action.reason,
+				);
 			} else if (!(action instanceof bridge.Schedule)) {
 				throw new Error("Unknown host action");
 			}
@@ -303,18 +320,25 @@ export class Match extends DurableObject {
 
 	async finish(socket, code, reason) {
 		const session = this.sessions.get(socket);
+		if (!session) return;
 		const closeCode =
 			[1000, 1001, 1002, 1003, 1007, 1008, 1009, 1011, 1012, 1013].includes(code) ||
 			(code >= 3000 && code <= 4999)
 				? code
 				: 1011;
-		if (session) {
-			session.closeCode = closeCode;
-			session.closeReason = reason;
+		session.closeCode = closeCode;
+		session.closeReason = reason;
+		try {
 			await this.apply(socket, bridge.disconnect(session.state, Date.now()));
-			this.sessions.delete(socket);
+		} catch (error) {
+			console.error("Closing session after host failure", error);
+		} finally {
+			this.close(socket, closeCode, reason);
 		}
-		socket.close(closeCode, reason);
+	}
+
+	close(socket, code, reason) {
+		if (this.sessions.delete(socket)) socket.close(code, reason);
 	}
 
 	async schedule() {

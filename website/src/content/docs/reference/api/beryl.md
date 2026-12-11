@@ -1,6 +1,6 @@
 ---
 title: "beryl"
-description: "beryl: type-safe real-time communication"
+description: "Core configuration, supervision, and broadcasting entry point for beryl."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,11 +14,15 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-beryl: type-safe real-time communication
+Core configuration, supervision, and broadcasting entry point for beryl.
 
- beryl is a standalone Gleam library for building real-time applications on
- the BEAM. It provides app-side WebSocket dispatch, distributed presence
- tracking, PubSub messaging, and topic groups.
+ Configure a runtime with `config(wire.phoenix_codec())` and `with_*`
+ builders, then start it under your application's supervisor with either
+ `supervised` (raw app dispatch with one typed model per socket) or
+ `beryl/channel.supervised` (per-topic typed channel handlers). Pass the
+ returned `Sockets` handle to a transport adapter (`beryl_ewe`,
+ `beryl_mist`, or `beryl/transport/server`) and to `broadcast`,
+ `broadcast_from`, `broadcast_presence_diff`, or `stop`.
 
  ## Features
 
@@ -35,55 +39,59 @@ beryl: type-safe real-time communication
 
  ```gleam
  import beryl
- import beryl/socket.{
-   AcceptJoin, Binary, Broadcast, Closed, Info, Join, Message, Next,
- }
- import beryl/pubsub
+ import beryl/socket
  import beryl/wire
  import gleam/json
- import gleam/option
+ import gleam/option.{None}
  import gleam/otp/static_supervisor
 
  pub fn main() -> Nil {
-   // Optional: start PubSub for distributed messaging
-   let assert Ok(pubsub_handle) = pubsub.start(pubsub.default_config())
-
-   // Build the supervised system. The app supplies `init` (the per-socket
-   // model) and `update` (which routes every event by topic).
-   let config =
-     beryl.config(wire.phoenix_codec())
-     |> beryl.with_pubsub(pubsub_handle)
-   let assert Ok(#(sockets, child_specification)) =
-     beryl.child_spec(
+   let config = beryl.config(wire.phoenix_codec())
+   let assert Ok(#(sockets, beryl_spec)) =
+     beryl.supervised(
        config,
-       init: fn(_info) { #(Nil, []) },
+       init: fn(_connect_info) { #(Nil, []) },
        update: fn(model, event) {
          case event {
-           Join("room:" <> _, _payload, reference) ->
-             Next(model, [AcceptJoin(reference, option.None)])
-           Message(topic, "new_msg", payload, reference) ->
-             Next(model, [
-               Broadcast(topic, "new_msg", payload),
-               ..case reference {
-                 option.Some(reference) -> [socket.DiscardReply(reference)]
-                 option.None -> []
+           socket.Join(reference:, ..) ->
+             socket.Next(model, [socket.AcceptJoin(reference, None)])
+           socket.Message(topic:, event:, payload:, reference:) ->
+             case wire.dynamic_to_json(payload) {
+               Ok(payload) -> {
+                 let effects = [
+                   socket.Broadcast(topic, event, payload),
+                   ..socket.reply_ok(reference, json.object([]))
+                 ]
+                 socket.Next(model, effects)
                }
-             ])
-           Message(_, _, _, option.Some(reference)) ->
-             Next(model, [socket.DiscardReply(reference)])
-           Message(_, _, _, option.None)
-           | Join(..) | Binary(..) | Closed(..) | Info(..) ->
-             Next(model, [])
+               Error(Nil) ->
+                 socket.Next(
+                   model,
+                   socket.reply_error(
+                     reference,
+                     json.object([#("reason", json.string("invalid payload"))]),
+                   ),
+                 )
+             }
+           socket.Binary(..) | socket.Info(_) | socket.Closed(..) ->
+             socket.Next(model, [])
          }
        },
      )
-   let assert Ok(_root) =
+
+   let assert Ok(_supervisor) =
      static_supervisor.new(static_supervisor.OneForOne)
-     |> static_supervisor.add(child_specification)
+     |> static_supervisor.add(beryl_spec)
      |> static_supervisor.start()
 
-   // Broadcast to all subscribers of a topic
-   beryl.broadcast(sockets, "room:lobby", "announce", json.object([]))
+   let assert Ok(Nil) =
+     beryl.broadcast(
+       sockets,
+       "room:lobby",
+       "announcement",
+       json.object([#("status", json.string("ready"))]),
+     )
+   Nil
  }
  ```
 
@@ -93,6 +101,7 @@ beryl: type-safe real-time communication
   <ul>
 <li><a href="#api-type-config"><code>Config</code></a></li>
 <li><a href="#api-type-configerror"><code>ConfigError</code></a></li>
+<li><a href="#api-type-connectionlimit"><code>ConnectionLimit</code></a></li>
 <li><a href="#api-type-loggingconfig"><code>LoggingConfig</code></a></li>
 <li><a href="#api-type-loglevel"><code>LogLevel</code></a></li>
 <li><a href="#api-type-sockets"><code>Sockets</code></a></li>
@@ -105,10 +114,10 @@ beryl: type-safe real-time communication
 <li><a href="#api-function-broadcast"><code>broadcast</code></a></li>
 <li><a href="#api-function-broadcast_from"><code>broadcast_from</code></a></li>
 <li><a href="#api-function-broadcast_presence_diff"><code>broadcast_presence_diff</code></a></li>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
 <li><a href="#api-function-config"><code>config</code></a></li>
 <li><a href="#api-function-logging_config"><code>logging_config</code></a></li>
 <li><a href="#api-function-stop"><code>stop</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
 <li><a href="#api-function-validate_config"><code>validate_config</code></a></li>
 <li><a href="#api-function-with_channel_rate"><code>with_channel_rate</code></a></li>
 <li><a href="#api-function-with_channel_rate_max_keys_per_socket"><code>with_channel_rate_max_keys_per_socket</code></a></li>
@@ -127,6 +136,7 @@ beryl: type-safe real-time communication
 <li><a href="#api-function-with_max_topic_length"><code>with_max_topic_length</code></a></li>
 <li><a href="#api-function-with_message_rate"><code>with_message_rate</code></a></li>
 <li><a href="#api-function-with_payload_preview_bytes"><code>with_payload_preview_bytes</code></a></li>
+<li><a href="#api-function-with_payload_preview_graphemes"><code>with_payload_preview_graphemes</code></a></li>
 <li><a href="#api-function-with_presence_handle"><code>with_presence_handle</code></a></li>
 <li><a href="#api-function-with_pubsub"><code>with_pubsub</code></a></li>
 <li><a href="#api-function-with_router_queue_limits"><code>with_router_queue_limits</code></a></li>
@@ -161,6 +171,11 @@ Configuration for an app-side socket runtime.
 ```gleam
 pub type ConfigError {
   HeartbeatTimeoutTooLow(minimum: Int)
+  NegativeConnectionLimit(
+    limit: ConnectionLimit,
+    value: Int
+  )
+  InvalidProtocolConfig(reason: beryl_protocol.Error)
   RateLimitTooHigh(maximum: Int)
   InvalidRateLimitBurst(burst: Int)
   InvalidTopicPattern(
@@ -172,7 +187,7 @@ pub type ConfigError {
 
 Why an eagerly validated `Config` was rejected before any process started.
 
- `child_spec` validates the configuration before it allocates names or
+ `supervised` validates the configuration before it allocates names or
  starts the runtime. It returns an invalid configuration instead of
  crashing a supervised child during initialization.
 
@@ -184,11 +199,32 @@ Why an eagerly validated `Config` was rejected before any process started.
 HeartbeatTimeoutTooLow(minimum: Int)
 ```
 
-`heartbeat_timeout_ms` was below the minimum. The server derives its
- staleness check interval as `heartbeat_timeout_ms / 2` (integer
+The heartbeat timeout was below the minimum. The server derives its
+ staleness check interval as half the timeout (integer
  division). A timeout of 1 would round down to a check interval of 0 and
  disable heartbeat eviction. The wrapped `Int` is the
- smallest accepted timeout.
+ smallest accepted timeout, `2`.
+
+##### `NegativeConnectionLimit`
+
+```gleam
+NegativeConnectionLimit(
+  limit: ConnectionLimit,
+  value: Int
+)
+```
+
+A concurrent connection ceiling was negative. Only 0 means unlimited.
+
+##### `InvalidProtocolConfig`
+
+```gleam
+InvalidProtocolConfig(reason: beryl_protocol.Error)
+```
+
+A translated protocol limit cannot be represented by the portable core.
+ `beryl_protocol.InvalidConfig` identifies the rejected limit and value:
+ topic/event bytes, joined topics, socket queue items, or heartbeat timeout.
 
 ##### `RateLimitTooHigh`
 
@@ -198,7 +234,7 @@ RateLimitTooHigh(maximum: Int)
 
 A configured per-second rate was above the largest value that can still
  consume at least one token. The wrapped `Int` is the maximum accepted
- rate.
+ rate, `1_000_000_000` per second.
 
 ##### `InvalidRateLimitBurst`
 
@@ -229,6 +265,38 @@ A per-topic-pattern rate limit used a pattern string that is not a valid
  variant explicitly. Adding a variant affects API compatibility and
  requires updating exhaustive matches.
 
+<div class="api-entry-anchor" id="api-type-connectionlimit" aria-hidden="true"></div>
+
+### `ConnectionLimit`
+
+```gleam
+pub type ConnectionLimit {
+  PerIpConnections
+  TotalConnections
+}
+```
+
+Identifies which connection limit field failed validation in
+ `NegativeConnectionLimit`.
+
+#### Constructors
+
+##### `PerIpConnections`
+
+```gleam
+PerIpConnections
+```
+
+The per-IP simultaneous connection limit (`with_max_connections_per_ip`).
+
+##### `TotalConnections`
+
+```gleam
+TotalConnections
+```
+
+The global simultaneous connection limit (`with_max_connections`).
+
 <div class="api-entry-anchor" id="api-type-loggingconfig" aria-hidden="true"></div>
 
 ### `LoggingConfig`
@@ -252,7 +320,7 @@ Logging configuration for beryl diagnostics.
  error. Diagnostic string fields are limited to 256 UTF-8 bytes, including
  a trailing `...` when truncated. Control characters become `?`.
  Explicitly enabled frame previews have their own grapheme-length limit.
- Callback crash descriptions retain their separate bounded crash format.
+ Callback crash descriptions keep their separate length-limited format.
 
 <div class="api-entry-anchor" id="api-type-loglevel" aria-hidden="true"></div>
 
@@ -262,15 +330,49 @@ Logging configuration for beryl diagnostics.
 pub type LogLevel {
   DebugLevel
   InfoLevel
-  WarnLevel
+  WarningLevel
   ErrorLevel
 }
 ```
 
 Logging verbosity for beryl's internal loggers.
 
- The variants carry a `Level` suffix so `ErrorLevel` does not shadow the
+ The variants have a `Level` suffix so `ErrorLevel` does not shadow the
  prelude's `Result` `Error` constructor when imported unqualified.
+
+#### Constructors
+
+##### `DebugLevel`
+
+```gleam
+DebugLevel
+```
+
+Emit debug, info, warning, and error logs.
+
+##### `InfoLevel`
+
+```gleam
+InfoLevel
+```
+
+Emit info, warning, and error logs.
+
+##### `WarningLevel`
+
+```gleam
+WarningLevel
+```
+
+Emit warning and error logs.
+
+##### `ErrorLevel`
+
+```gleam
+ErrorLevel
+```
+
+Emit error logs only.
 
 <div class="api-entry-anchor" id="api-type-sockets" aria-hidden="true"></div>
 
@@ -282,7 +384,7 @@ pub type Sockets
 
 A runtime system handle.
 
- `child_spec` returns this opaque handle with the supervised subtree. Pass
+ `supervised` returns this opaque handle with the supervised subtree. Pass
  it to broadcast, group, and transport functions. beryl hides its internals
  so they can change without breaking application code.
 
@@ -290,6 +392,9 @@ A runtime system handle.
  generic over the application's `model`/`message`, but those types are sealed
  inside monomorphic closures at construction time. They
  never appear in this handle or in any transport signature.
+
+ Keep the handle on the BEAM node that created it. Foreign handles return
+ unavailable errors without resolving local names or accessing local state.
 
 <div class="api-entry-anchor" id="api-type-stoperror" aria-hidden="true"></div>
 
@@ -299,10 +404,14 @@ A runtime system handle.
 pub type StopError {
   NotRunning
   StopTimeout
+  StopInvalidTimeout(timeout_milliseconds: Int)
 }
 ```
 
 Errors when stopping a beryl system with [`stop`](#stop).
+
+ Exhaustive matches must include `StopInvalidTimeout`, although `stop`
+ uses fixed valid timeouts.
 
 #### Constructors
 
@@ -313,7 +422,7 @@ NotRunning
 ```
 
 The handle referred to a system that was not running: it was never
- started (for example, a `child_spec` handle whose supervisor was never
+ started (for example, a `supervised` handle whose supervisor was never
  added to a running tree) or it has already been stopped. `stop` is safe
  to call in these cases; it reports `NotRunning` rather than crashing.
 
@@ -323,8 +432,17 @@ The handle referred to a system that was not running: it was never
 StopTimeout
 ```
 
-The runtime did not acknowledge the stop request within the shutdown
- window. The system may still be terminating.
+The runtime did not accept the stop request within 1000 ms, did not
+ finish draining within 5000 ms, or its subtree did not exit within a
+ further 5000 ms. The system may still be terminating.
+
+##### `StopInvalidTimeout`
+
+```gleam
+StopInvalidTimeout(timeout_milliseconds: Int)
+```
+
+The internal stop request timeout was invalid; no request was admitted.
 
 ## Functions
 
@@ -347,15 +465,27 @@ Broadcast a message to all subscribers of a topic.
  When the system was started with PubSub, it also sends the broadcast to
  subscribers on other nodes.
 
- #### Example
+ Returns `Error(overload.AdmissionError)` when the runtime router is
+ unavailable or its queue is full; the broadcast is not sent.
+
+ #### Examples
 
  ```gleam
- beryl.broadcast(
-   sockets,
-   "room:lobby",
-   "new_message",
-   json.object([#("text", json.string("Hello!"))]),
- )
+ import beryl
+ import gleam/json
+
+ case
+   beryl.broadcast(
+     sockets,
+     "room:lobby",
+     "announcement",
+     json.object([#("text", json.string("Server restarting soon"))]),
+   )
+ {
+   Ok(Nil) -> Nil
+   // The router is unavailable or overloaded: retry later or drop it.
+   Error(_admission_error) -> Nil
+ }
  ```
 
 <div class="api-entry-anchor" id="api-function-broadcast_from" aria-hidden="true"></div>
@@ -379,16 +509,23 @@ Broadcast a message to all subscribers except one socket.
  nodes so clustered deployments do not echo the event back to that
  socket on another node.
 
- #### Example
+ Returns `Error(overload.AdmissionError)` when the runtime router is
+ unavailable or its queue is full; the broadcast is not sent.
+
+ #### Examples
 
  ```gleam
- beryl.broadcast_from(
-   sockets,
-   socket_id,
-   "room:lobby",
-   "user_typing",
-   json.object([#("user", json.string("alice"))]),
- )
+ import beryl
+ import gleam/json
+
+ let assert Ok(Nil) =
+   beryl.broadcast_from(
+     sockets,
+     sender_socket_id,
+     "room:lobby",
+     "typing",
+     json.object([#("user", json.string("alice"))]),
+   )
  ```
 
 <div class="api-entry-anchor" id="api-function-broadcast_presence_diff" aria-hidden="true"></div>
@@ -405,7 +542,8 @@ pub fn broadcast_presence_diff(
 
 Broadcast a Phoenix-compatible `presence_diff` event for a topic.
 
- This encodes the topic's joins and leaves as:
+ This encodes the topic's joins and leaves with
+ `beryl/presence/wire.encode_diff` as:
 
  ```json
  {
@@ -423,44 +561,6 @@ Broadcast a Phoenix-compatible `presence_diff` event for a topic.
  Pass the original diff from `presence.with_on_diff`. Encoding or rebuilding
  the diff before an unconditional `broadcast` loses this routing metadata.
 
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
-
-### `child_spec`
-
-```gleam
-pub fn child_spec(
-  Config,
-  init: fn(socket.ConnectInfo(a)) -> #(b, List(socket.Effect)),
-  update: fn(b, socket.Input(a)) -> socket.Next(b)
-) -> Result(#(Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ConfigError)
-```
-
-Build the app-side dispatch supervision child specification.
-
- Add the returned specification to the application's supervision tree.
- This function validates the configuration before the application's
- supervisor starts. It returns an error instead of crashing a supervised
- child during initialization.
-
- The returned `Sockets` handle is name-backed and usable immediately, even
- before the supervision tree that owns the returned child specification is
- started. Before startup, during a runtime restart window, and after
- shutdown, sends return admission errors and connection admission fails.
-
- #### Example
-
- ```gleam
- let assert Ok(#(sockets, child_specification)) =
-   beryl.child_spec(beryl.config(wire.phoenix_codec()), init:, update:)
-
- let assert Ok(_root) =
-   static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(child_specification)
-   |> static_supervisor.start()
-
- // `sockets` is usable once the tree above is running.
- ```
-
 <div class="api-entry-anchor" id="api-function-config" aria-hidden="true"></div>
 
 ### `config`
@@ -469,10 +569,36 @@ Build the app-side dispatch supervision child specification.
 pub fn config(codec.Codec) -> Config
 ```
 
-Build a configuration with the default settings.
+Creates a `Config` using the required wire `codec` (for example
+ `beryl/wire.phoenix_codec()`) and default limits.
 
- Pass `wire.phoenix_codec()` for Phoenix framing or a custom `Codec` for
- another framing.
+ Defaults:
+ - `heartbeat_timeout_ms`: `60_000`
+ - `max_topic_length`: `256`, `max_event_length`: `64`
+ - `max_inbound_frame_bytes`: `1_048_576` (1 MiB)
+ - `max_joined_topics_per_socket`: `1000`
+ - `channel_rate_max_keys_per_socket`: `1000`
+ - Connection, frame, message, join, and channel rate limits: `0` (disabled)
+ - `pubsub`: `None`, `presence`: `None`, `telemetry`: `False`
+ - `logging`: `InfoLevel` with payload previews disabled
+ - Queue limits: `overload.shared_limits()` for router,
+   `overload.socket_limits()` for sockets, `overload.worker_limits()` for
+   connection limiter, topic workers, and effects
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_heartbeat(timeout_milliseconds: 30_000)
+   |> beryl.with_max_connections(max_connections: 5000)
+   |> beryl.with_frame_rate(per_second: 50, burst: 100)
+   |> beryl.with_message_rate(per_second: 30, burst: 60)
+   |> beryl.with_join_rate(per_second: 5, burst: 10)
+ ```
 
 <div class="api-entry-anchor" id="api-function-logging_config" aria-hidden="true"></div>
 
@@ -488,13 +614,14 @@ pub fn logging_config(
 Build a logging configuration.
 
  Payloads are excluded by default to avoid accidental sensitive-data
- exposure. Use `with_payload_preview_bytes` to adjust the bounded preview
+ exposure. Use `with_payload_preview_graphemes` to adjust the preview
  size when payload previews are enabled.
 
  With `include_payloads: True`, debug text-frame decode failures include a
  `frame_preview` in both Mist and Ewe. Successful frames and binary frames
  do not include previews. Authentication headers and connect metadata are
  never added. Both this system and the host must permit debug logs.
+ The default preview limit is 200 grapheme clusters.
 
 <div class="api-entry-anchor" id="api-function-stop" aria-hidden="true"></div>
 
@@ -514,11 +641,91 @@ Stop a beryl system.
 
  You can call `stop` more than once or use a handle whose system never
  started. In these cases, it returns `Error(NotRunning)` and does not crash.
- It returns `Error(StopTimeout)` if the runtime does not drain or the
- subtree does not terminate within the shutdown window. A timeout does not
+ It returns `Error(StopTimeout)` if the runtime does not accept the request
+ within 1000 ms, does not finish draining within 5000 ms, or its subtree
+ does not exit within a further 5000 ms. A timeout does not
  cancel shutdown, and no late completion message remains in the caller's
  mailbox after `stop` returns. After a successful stop the handle should no
  longer be used.
+
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised(
+  Config,
+  init: fn(socket.ConnectInfo(a)) -> #(b, List(socket.Effect)),
+  update: fn(b, socket.Input(a)) -> socket.Next(b)
+) -> Result(#(Sockets, supervision.ChildSpecification(static_supervisor.Supervisor)), ConfigError)
+```
+
+Build the app-side dispatch supervision child specification.
+
+ Add the returned specification to the application's supervision tree.
+ This function validates the configuration before the application's
+ supervisor starts. It returns an error instead of crashing a supervised
+ child during initialization.
+
+ Each admitted connection runs `init` once with its
+ `socket.ConnectInfo(message)` to create its model and startup effects. The
+ runtime then calls `update` for each later `socket.Input(message)`.
+
+ The returned `Sockets` handle is name-backed and usable immediately, even
+ before the supervision tree that owns the returned child specification is
+ started. Before startup, during a runtime restart window, and after
+ shutdown, sends return admission errors and connection admission fails.
+
+ A successful call permanently allocates three Erlang registered-name
+ atoms, or five when the connection limiter is enabled, before the
+ supervisor starts. Dropping the specification does not reclaim them.
+ Construct it once per long-lived system and reuse it across supervised
+ restarts; restarting from the same specification allocates no new names.
+ For config-only checks, use `validate_config`, which allocates no names.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/socket
+ import beryl/wire
+ import gleam/json
+ import gleam/option.{None}
+ import gleam/otp/static_supervisor
+
+ let config = beryl.config(wire.phoenix_codec())
+ let assert Ok(#(sockets, beryl_spec)) =
+   beryl.supervised(
+     config,
+     init: fn(_info) { #(Nil, []) },
+     update: fn(model, input) {
+       case input {
+         socket.Join(topic: "room:lobby", reference: ref, ..) ->
+           socket.Next(model, [socket.AcceptJoin(ref, None)])
+         socket.Join(reference: ref, ..) ->
+           socket.Next(model, [
+             socket.RejectJoin(
+               ref,
+               json.object([#("reason", json.string("unknown topic"))]),
+             ),
+           ])
+         socket.Message(topic: topic, event: "ping", reference: ref, ..) ->
+           socket.Next(model, [
+             socket.Push(topic, "pong", json.object([])),
+             ..socket.reply_ok(ref, json.object([]))
+           ])
+         socket.Message(reference: ref, ..) ->
+           socket.Next(model, socket.discard_reply(ref))
+         socket.Binary(..) | socket.Closed(..) | socket.Info(_) ->
+           socket.Next(model, [])
+       }
+     },
+   )
+ let assert Ok(_supervisor) =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(beryl_spec)
+   |> static_supervisor.start()
+ ```
 
 <div class="api-entry-anchor" id="api-function-validate_config" aria-hidden="true"></div>
 
@@ -528,13 +735,38 @@ Stop a beryl system.
 pub fn validate_config(Config) -> Result(Nil, ConfigError)
 ```
 
-Validate a [`Config`](#config) without starting any process.
+Validate a [`Config`](#config) without starting processes or allocating
+ registered-name atoms.
 
- This checks that `heartbeat_timeout_ms` is at least 2, that every
+ This checks that the heartbeat timeout is at least 2, that every
  enabled rate limit is representable and has a non-negative burst, and
  that every per-topic rate-limit pattern is valid. A burst of 0 defaults
  to the per-second rate. Non-positive rates disable limiting and ignore
  their bursts.
+
+ Concurrent connection ceilings must be non-negative; 0 means unlimited.
+ The translated topic, event, channel, pending-operation, and heartbeat
+ limits must also pass the portable protocol's validation. This does not
+ validate a `channel.supervised` handler table.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let valid =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_heartbeat(timeout_milliseconds: 30_000)
+   |> beryl.validate_config
+ // -> Ok(Nil)
+
+ let invalid =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_heartbeat(timeout_milliseconds: 1)
+   |> beryl.validate_config
+ // -> Error(beryl.HeartbeatTimeoutTooLow(2))
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_channel_rate" aria-hidden="true"></div>
 
@@ -556,8 +788,9 @@ Configure per-channel message rate limiting.
  `with_channel_rate_max_keys_per_socket` to adjust the cap.
 
  A non-positive `per_second` disables the limit and ignores `burst`.
- When enabled, a `burst` of 0 uses `per_second`; a negative burst is rejected
- by `validate_config` with `InvalidRateLimitBurst`.
+ When enabled, `burst` is the bucket capacity: a `burst` of 0 uses
+ `per_second`, and a negative burst is rejected by `validate_config` with
+ `InvalidRateLimitBurst`.
 
 <div class="api-entry-anchor" id="api-function-with_channel_rate_max_keys_per_socket" aria-hidden="true"></div>
 
@@ -621,7 +854,7 @@ Configure a per-IP connection-attempt rate limit.
  Disabled limits ignore `burst`.
 
  Unlike per-connection frame and message buckets, this allowance is keyed by
- the real socket peer IP and lives in beryl's supervised connection limiter.
+ the effective client IP and lives in beryl's supervised connection limiter.
  Disconnecting or restarting the app runtime therefore does not refresh it.
  Idle IP buckets are removed once their allowance has fully refilled.
 
@@ -640,6 +873,12 @@ pub fn with_effect_limits(
 ```
 
 Bound each callback's effect count and inspectable result bytes.
+
+ `limits` caps the number of effects, and their total accounted bytes, that
+ one application callback may return. When a result exceeds either cap,
+ beryl logs a warning, applies none of its effects, and keeps the previous
+ model; a rejected join callback rejects the join. The default is
+ `overload.worker_limits()`.
 
 <div class="api-entry-anchor" id="api-function-with_frame_rate" aria-hidden="true"></div>
 
@@ -662,8 +901,9 @@ Configure per-connection frame-rate limiting at the transport edge.
  deadline, so a sustained flood is eventually closed by heartbeat eviction.
 
  A non-positive `per_second` disables the limit and ignores `burst`.
- When enabled, a `burst` of 0 uses `per_second`; a negative burst is rejected
- by `validate_config` with `InvalidRateLimitBurst`.
+ When enabled, `burst` is the bucket capacity: a `burst` of 0 uses
+ `per_second`, and a negative burst is rejected by `validate_config` with
+ `InvalidRateLimitBurst`.
 
 <div class="api-entry-anchor" id="api-function-with_heartbeat" aria-hidden="true"></div>
 
@@ -672,13 +912,14 @@ Configure per-connection frame-rate limiting at the transport edge.
 ```gleam
 pub fn with_heartbeat(
   Config,
-  timeout_ms: Int
+  timeout_milliseconds: Int
 ) -> Config
 ```
 
 Configure the server-side heartbeat staleness window.
 
- The runtime evicts a socket that sends no heartbeat within `timeout_ms`.
+ The runtime evicts a socket that sends no heartbeat within
+ `timeout_milliseconds` and closes it with `socket.HeartbeatTimeout`.
  It checks at half this window, so values below 2 are rejected by
  `validate_config` with `HeartbeatTimeoutTooLow`. The default is 60000 ms.
 
@@ -697,8 +938,9 @@ pub fn with_join_rate(
 Configure per-socket join rate limiting.
 
  A non-positive `per_second` disables the limit and ignores `burst`.
- When enabled, a `burst` of 0 uses `per_second`; a negative burst is rejected
- by `validate_config` with `InvalidRateLimitBurst`.
+ When enabled, `burst` is the bucket capacity: a `burst` of 0 uses
+ `per_second`, and a negative burst is rejected by `validate_config` with
+ `InvalidRateLimitBurst`.
 
 <div class="api-entry-anchor" id="api-function-with_logging" aria-hidden="true"></div>
 
@@ -738,6 +980,8 @@ Configure the maximum number of concurrent connections for this beryl
  dies, or its handshake or setup fails. The limiter actor performs the check
  and increment atomically. Concurrent opens cannot materially exceed the
  ceiling.
+ Negative ceilings are rejected by `validate_config` with
+ `NegativeConnectionLimit`.
 
  Each independently constructed `Sockets` system owns a separate limiter.
  Two systems on the same node therefore each have their own configured
@@ -779,20 +1023,22 @@ Configure the maximum number of concurrent connections allowed per client
  transport admits a new connection only while the peer is below the limit.
  It rejects other connections. The transport frees the slot when the
  connection closes.
+ Negative ceilings are rejected by `validate_config` with
+ `NegativeConnectionLimit`.
 
  #### Which IP is used
 
- The limit is enforced on the **real socket peer IP** as reported by the
- transport (for the Mist transport, the address of the TCP connection).
- beryl does **not** trust or parse forwarded headers such as
- `X-Forwarded-For`. A client can set these headers and spoof its address to
- bypass this limit.
+ The shared transport defaults to the **real TCP peer IP**. It ignores
+ forwarded headers such as `X-Forwarded-For`, which clients can forge.
+ Behind a proxy, clients share the proxy's address unless you configure
+ `beryl/transport/server.with_client_ip_extractor` with an explicit
+ trusted-proxy policy. The operator owns trusted-hop parsing and canonical
+ IP formatting. The extracted address also keys connection-attempt rates.
 
- If beryl runs behind a trusted reverse proxy or load balancer, every
- connection shares the proxy's address, so a per-IP limit throttles all
- clients as a single IP. In that topology you must resolve the real client
- IP yourself at the proxy layer, for example by enforcing limits there. See
- the WebSocket transport guide for deployment guidance.
+ When either per-IP control is enabled, the shared transport rejects an
+ upgrade with 403 if no trustworthy address is available or extraction
+ fails. It does not exempt unidentified clients or share an `"unknown"`
+ bucket. Without either control, address availability is not required.
 
 <div class="api-entry-anchor" id="api-function-with_max_event_length" aria-hidden="true"></div>
 
@@ -904,8 +1150,9 @@ Configure per-socket decoded message-rate limiting in the runtime.
  eviction. Leave enough rate and burst headroom for legitimate heartbeats.
 
  A non-positive `per_second` disables the limit and ignores `burst`.
- When enabled, a `burst` of 0 uses `per_second`; a negative burst is rejected
- by `validate_config` with `InvalidRateLimitBurst`.
+ When enabled, `burst` is the bucket capacity: a `burst` of 0 uses
+ `per_second`, and a negative burst is rejected by `validate_config` with
+ `InvalidRateLimitBurst`.
 
 <div class="api-entry-anchor" id="api-function-with_payload_preview_bytes" aria-hidden="true"></div>
 
@@ -918,11 +1165,29 @@ pub fn with_payload_preview_bytes(
 ) -> LoggingConfig
 ```
 
+Alias for `with_payload_preview_graphemes`. Despite its name, `bytes`
+ counts grapheme clusters, not UTF-8 bytes.
+
+:::caution[Deprecated]
+Use with_payload_preview_graphemes(graphemes:) instead; the limit counts grapheme clusters, not bytes.
+:::
+
+<div class="api-entry-anchor" id="api-function-with_payload_preview_graphemes" aria-hidden="true"></div>
+
+### `with_payload_preview_graphemes`
+
+```gleam
+pub fn with_payload_preview_graphemes(
+  LoggingConfig,
+  graphemes: Int
+) -> LoggingConfig
+```
+
 Configure the maximum payload and frame preview length for logs.
 
- Despite its name, `bytes` is measured in grapheme clusters, not UTF-8 bytes.
+ `graphemes` counts grapheme clusters, not UTF-8 bytes. The default is 200.
  Zero (or a negative value) produces an empty preview. Truncation preserves
- whole grapheme clusters and does not append a marker. This existing preview
+ whole grapheme clusters and does not append a marker. This preview
  contract is separate from the 256-byte diagnostic-field limit: a preview
  can exceed 256 bytes. Only opted-in debug text-frame decode failures use it.
 
@@ -937,8 +1202,9 @@ pub fn with_presence_handle(
 ) -> Config
 ```
 
-Attach the presence actor used by socket presence effects and
- `channel.on_presence` callbacks.
+Attaches a supervised `presence.Presence` handle so socket presence effects
+ (`PresenceTrack`, `PresenceUntrack`, `PushPresence`, `BroadcastPresence`)
+ and `beryl/channel.on_presence` observers operate against it.
 
 <div class="api-entry-anchor" id="api-function-with_pubsub" aria-hidden="true"></div>
 
@@ -947,7 +1213,7 @@ Attach the presence actor used by socket presence effects and
 ```gleam
 pub fn with_pubsub(
   Config,
-  pubsub.PubSub(json.Json)
+  pubsub.Pubsub(json.Json)
 ) -> Config
 ```
 
@@ -972,6 +1238,9 @@ pub fn with_router_queue_limits(
 
 Bound outstanding local router requests.
 
+ Overrides the admission queue limits for the central runtime router actor.
+ The default is `overload.shared_limits()`.
+
 <div class="api-entry-anchor" id="api-function-with_socket_queue_limits" aria-hidden="true"></div>
 
 ### `with_socket_queue_limits`
@@ -985,6 +1254,9 @@ pub fn with_socket_queue_limits(
 
 Bound outstanding socket work, including presence-suspended continuations.
 
+ Overrides the admission queue limits for each per-socket actor. The default
+ is `overload.socket_limits()`.
+
 <div class="api-entry-anchor" id="api-function-with_telemetry" aria-hidden="true"></div>
 
 ### `with_telemetry`
@@ -993,7 +1265,8 @@ Bound outstanding socket work, including presence-suspended continuations.
 pub fn with_telemetry(Config) -> Config
 ```
 
-Enable beryl's `:telemetry` events.
+Enables `:telemetry` event emission across the runtime, queues, and
+ transports built from this `Config`.
 
 <div class="api-entry-anchor" id="api-function-with_topic_rate" aria-hidden="true"></div>
 
@@ -1009,7 +1282,7 @@ pub fn with_topic_rate(
 ```
 
 Configure a per-topic-pattern message rate limit for an app-dispatch
- runtime built with `child_spec`.
+ runtime built with `supervised`.
 
  Patterns use the same syntax as topic routing (`"room:*"`,
  `"document:*:ops"`, `"*"`). The runtime checks limits in the order they
@@ -1017,12 +1290,25 @@ Configure a per-topic-pattern message rate limit for an app-dispatch
  use the global `with_channel_rate` limit. The limiter applies
  only after a socket has joined the topic. A non-positive `per_second`
  explicitly disables limiting for matching topics, including any global
- channel limit, and allocates no bucket. When enabled, a `burst` of 0 uses
- `per_second`; a negative burst is rejected by `validate_config` with
+ channel limit, and allocates no bucket. When enabled, `burst` is the bucket
+ capacity: a `burst` of 0 uses `per_second`; a negative burst is rejected by `validate_config` with
  `InvalidRateLimitBurst`. Disabled limits ignore `burst`.
 
  Buckets remain until socket teardown. Leaving or rejoining a topic does not
  reset its allowance.
+
+ #### Examples
+
+ ```gleam
+ import beryl
+ import beryl/wire
+
+ let config =
+   beryl.config(wire.phoenix_codec())
+   |> beryl.with_channel_rate(per_second: 10, burst: 20)
+   |> beryl.with_topic_rate(pattern: "cursor:*", per_second: 60, burst: 120)
+   |> beryl.with_topic_rate(pattern: "admin:*", per_second: 0, burst: 0)
+ ```
 
 <div class="api-entry-anchor" id="api-function-with_worker_queue_limits" aria-hidden="true"></div>
 
@@ -1036,3 +1322,6 @@ pub fn with_worker_queue_limits(
 ```
 
 Bound outstanding input for each topic-worker incarnation.
+
+ Overrides the admission queue limits for each `beryl/channel` topic worker.
+ The default is `overload.worker_limits()`.

@@ -15,14 +15,19 @@ pub fn main() -> Nil {
 // ── Helper ──────────────────────────────────────────────────────────
 
 /// Create a unique PubSub scope per test to avoid cross-test interference
-fn test_pubsub(name: String) -> pubsub.PubSub(presence.SyncPayload) {
-  let config = pubsub.config_with_scope("test_presence_repl_" <> name)
+fn test_pubsub(name: String) -> pubsub.PubsubConfig {
+  pubsub.config_with_scope("test_presence_repl_" <> name)
+}
+
+fn sync_pubsub(
+  config: pubsub.PubsubConfig,
+) -> pubsub.Pubsub(presence.SyncPayload) {
   let assert Ok(instance) = pubsub.start(config)
   instance
 }
 
 fn test_config(
-  pubsub_instance: pubsub.PubSub(presence.SyncPayload),
+  pubsub_instance: pubsub.PubsubConfig,
   replica: String,
   interval_ms: Int,
 ) -> presence.Config {
@@ -52,7 +57,7 @@ pub fn broadcast_tick_requests_state_test() -> Nil {
     )
 
   // Subscribe to the sync topic to observe broadcasts
-  let subscriber = pubsub.subscriber(pubsub_instance)
+  let subscriber = pubsub.subscriber(sync_pubsub(pubsub_instance))
   pubsub.join(subscriber, "beryl:presence:sync") |> should.equal(Ok(Nil))
 
   // Poll until a PubSub message arrives from the broadcast tick
@@ -148,7 +153,7 @@ pub fn remote_state_triggers_merge_via_pubsub_test() -> Nil {
   let config1 =
     presence.default_config("node1")
     |> presence.with_pubsub(pubsub_instance)
-    |> presence.with_broadcast_interval(0)
+    |> presence.with_broadcast_interval(-1)
   let assert Ok(tracker1) = presence.start(config1)
 
   // Node2 with broadcasting enabled
@@ -371,7 +376,7 @@ pub fn survives_unknown_envelope_version_test() -> Nil {
   |> should.equal(1)
 
   // Send a sync envelope with a version this node does not understand
-  let other_handle = test_pubsub("malform_version")
+  let other_handle = sync_pubsub(test_pubsub("malform_version"))
   let replies = process.new_subject()
   pubsub.broadcast(
     other_handle,
@@ -663,8 +668,8 @@ pub fn restart_prune_updates_read_model_count_test() -> Nil {
 //
 // Both tests below hold the actor busy from *inside* a test-supplied
 // `with_on_diff` callback rather than any production-only message or API:
-// `on_diff` already runs synchronously, on the actor process, before the
-// read model is published and before the triggering call replies, so a
+// `on_diff` already runs synchronously on the actor process, before a local
+// mutation publishes or replies, and after a remote merge publishes, so a
 // callback that blocks is a legitimate (if deliberately slow) user of the
 // existing public API. Synchronization uses subjects exclusively -- the
 // test always waits on an `entered` signal sent from inside the callback
@@ -754,7 +759,7 @@ pub fn reads_stay_responsive_while_actor_mailbox_is_blocked_test() -> Nil {
   |> should.equal(Ok(owner_before))
 }
 
-pub fn remote_callback_blocks_publication_and_later_mutations_test() -> Nil {
+pub fn remote_publication_precedes_callback_and_later_mutations_test() -> Nil {
   let pubsub_instance = test_pubsub("slow_remote_callback")
   let entered = process.new_subject()
   let receiver_config =
@@ -809,7 +814,7 @@ pub fn remote_callback_blocks_publication_and_later_mutations_test() -> Nil {
     5,
   )
 
-  presence_count(receiver, "room:remote") |> should.equal(0)
+  presence_count(receiver, "room:remote") |> should.equal(1)
   presence_count(receiver, "room:local") |> should.equal(0)
   process.receive(local_done, 0) |> should.equal(Error(Nil))
   process.is_alive(owner_before) |> should.be_true

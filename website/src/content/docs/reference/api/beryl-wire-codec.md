@@ -1,6 +1,6 @@
 ---
 title: "beryl/wire/codec"
-description: "Pluggable wire codec for beryl."
+description: "Wire codec abstraction for decoding inbound WebSocket frames and encoding outbound protocol frames."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,18 +14,19 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Pluggable wire codec for beryl.
+Wire codec abstraction for decoding inbound WebSocket frames and encoding
+ outbound protocol frames.
 
  A `Codec` plugs the runtime into any over-the-wire framing. The
  canonical implementation is `beryl/wire.phoenix_codec()`, which ships
  the Phoenix array format (`[join_ref, ref, topic, event, payload]`).
 
- To run beryl over your own framing, build a `Codec` value and pass it
- to `beryl.config(codec)`. The runtime decodes inbound frames and produces
+ To run beryl over your own framing, build a `Codec` with `new` and the
+ optional `with_*` builders, then pass it to `beryl.config(codec)`. The runtime decodes inbound frames and produces
  outbound frames using the configured callbacks. Codec authors can exercise
  those callbacks directly with the public `apply_*` functions.
 
- All codecs must normalise inbound traffic to the `Inbound` shape so
+ All codecs must normalise inbound traffic to the `Inbound` type so
  the runtime can stay framing-agnostic.
 
  Outbound encoders return `Result(Frame, EncodeError)`. On failure the
@@ -61,10 +62,10 @@ Pluggable wire codec for beryl.
 <li><a href="#api-function-format_decode_error"><code>format_decode_error</code></a></li>
 <li><a href="#api-function-format_encode_error"><code>format_encode_error</code></a></li>
 <li><a href="#api-function-inbound"><code>inbound</code></a></li>
-<li><a href="#api-function-inbound_join_ref"><code>inbound_join_ref</code></a></li>
+<li><a href="#api-function-inbound_join_reference"><code>inbound_join_reference</code></a></li>
 <li><a href="#api-function-inbound_kind"><code>inbound_kind</code></a></li>
 <li><a href="#api-function-inbound_payload"><code>inbound_payload</code></a></li>
-<li><a href="#api-function-inbound_ref"><code>inbound_ref</code></a></li>
+<li><a href="#api-function-inbound_reference"><code>inbound_reference</code></a></li>
 <li><a href="#api-function-inbound_topic"><code>inbound_topic</code></a></li>
 <li><a href="#api-function-new"><code>new</code></a></li>
 <li><a href="#api-function-uses_topicless_events"><code>uses_topicless_events</code></a></li>
@@ -86,10 +87,12 @@ Pluggable wire codec for beryl.
 pub type Codec
 ```
 
-A wire codec.
+Opaque wire codec bundling inbound frame decoders and outbound frame
+ encoders.
 
- `Codec` is opaque. Build one with `new`. For binary support, add
- `with_binary_decoder`.
+ Build with `new` and configure optional capabilities with
+ `with_binary_decoder`, `with_close_encoder`, `with_error_encoder`, and
+ `with_topicless_events`.
 
 <div class="api-entry-anchor" id="api-type-decodeerror" aria-hidden="true"></div>
 
@@ -103,7 +106,7 @@ pub type DecodeError {
 }
 ```
 
-Errors a codec may emit when decoding inbound bytes.
+Errors returned when a codec cannot decode an inbound frame.
 
 #### Constructors
 
@@ -147,7 +150,7 @@ pub type EncodeError {
 }
 ```
 
-Errors a codec may emit when encoding an outbound frame.
+Errors returned when a codec cannot encode an outbound frame.
 
 #### Constructors
 
@@ -160,7 +163,7 @@ MetadataTooLong(
 )
 ```
 
-A metadata component exceeds the framing's byte limit.
+A wire metadata component exceeded the format's byte length limit.
 
 ##### `PayloadNotByteAligned`
 
@@ -168,7 +171,7 @@ A metadata component exceeds the framing's byte limit.
 PayloadNotByteAligned
 ```
 
-The payload contains a partial byte.
+A binary payload `BitArray` was not aligned to whole bytes.
 
 ##### `EncodingRejected`
 
@@ -189,7 +192,7 @@ pub type Frame {
 }
 ```
 
-Encoded WebSocket frame returned by a codec.
+An encoded WebSocket frame sent to or received from a transport.
 
 #### Constructors
 
@@ -199,7 +202,7 @@ Encoded WebSocket frame returned by a codec.
 TextFrame(String)
 ```
 
-A UTF-8 text frame.
+UTF-8 text WebSocket frame.
 
 ##### `BinaryFrame`
 
@@ -207,7 +210,7 @@ A UTF-8 text frame.
 BinaryFrame(BitArray)
 ```
 
-A binary frame.
+Raw binary WebSocket frame.
 
 <div class="api-entry-anchor" id="api-type-inbound" aria-hidden="true"></div>
 
@@ -246,7 +249,7 @@ Structural inbound message kind used for protocol dispatch.
 Join
 ```
 
-A client joining a topic.
+Request to join the message's topic.
 
 ##### `Leave`
 
@@ -254,7 +257,7 @@ A client joining a topic.
 Leave
 ```
 
-A client leaving a topic.
+Request to leave the message's topic.
 
 ##### `Heartbeat`
 
@@ -262,7 +265,7 @@ A client leaving a topic.
 Heartbeat
 ```
 
-A heartbeat/keep-alive message.
+Connection keepalive heartbeat.
 
 ##### `Event`
 
@@ -283,7 +286,7 @@ pub type ReplyStatus {
 }
 ```
 
-Status of a reply produced by the app.
+Status reported in an encoded protocol reply frame.
 
 #### Constructors
 
@@ -336,6 +339,21 @@ Decode a text frame with a codec.
 
  Codec authors can use this to test the decoder supplied to `new`.
 
+ #### Examples
+
+ ```gleam
+ import beryl/wire
+ import beryl/wire/codec
+
+ let assert Ok(decoded) =
+   codec.apply_decode_text(
+     wire.phoenix_codec(),
+     text: "[null,\"1\",\"phoenix\",\"heartbeat\",{}]",
+   )
+ codec.inbound_kind(decoded)
+ // -> codec.Heartbeat
+ ```
+
 <div class="api-entry-anchor" id="api-function-apply_encode_close" aria-hidden="true"></div>
 
 ### `apply_encode_close`
@@ -343,7 +361,7 @@ Decode a text frame with a codec.
 ```gleam
 pub fn apply_encode_close(
   Codec,
-  join_ref: option.Option(String),
+  join_reference: option.Option(String),
   topic: String
 ) -> option.Option(Result(Frame, EncodeError))
 ```
@@ -361,7 +379,7 @@ Encode a graceful topic close with a codec, if it has a close encoder.
 ```gleam
 pub fn apply_encode_error(
   Codec,
-  join_ref: option.Option(String),
+  join_reference: option.Option(String),
   topic: String
 ) -> option.Option(Result(Frame, EncodeError))
 ```
@@ -380,7 +398,7 @@ Encode an abnormal topic termination with a codec, if it has an error
 ```gleam
 pub fn apply_encode_heartbeat_reply(
   Codec,
-  ref: option.Option(String)
+  reference: option.Option(String)
 ) -> Result(Frame, EncodeError)
 ```
 
@@ -412,8 +430,8 @@ Encode a server-initiated push with a codec.
 ```gleam
 pub fn apply_encode_reply(
   Codec,
-  join_ref: option.Option(String),
-  ref: option.Option(String),
+  join_reference: option.Option(String),
+  reference: option.Option(String),
   topic: String,
   status: ReplyStatus,
   response: json.Json
@@ -444,7 +462,7 @@ Format a `DecodeError` as human-readable text.
 pub fn format_encode_error(EncodeError) -> String
 ```
 
-Format an `EncodeError` as human-readable text.
+Formats an `EncodeError` as a human-readable string.
 
 <div class="api-entry-anchor" id="api-function-inbound" aria-hidden="true"></div>
 
@@ -452,8 +470,8 @@ Format an `EncodeError` as human-readable text.
 
 ```gleam
 pub fn inbound(
-  join_ref: option.Option(String),
-  ref: option.Option(String),
+  join_reference: option.Option(String),
+  reference: option.Option(String),
   topic: String,
   kind: InboundKind,
   payload: dynamic.Dynamic
@@ -462,20 +480,20 @@ pub fn inbound(
 
 Construct a normalized inbound message.
 
- - `join_ref`: optional client-side reference assigned at join time
+ - `join_reference`: optional client-side reference assigned at join time
    (used by some Phoenix replies; codecs without this concept should
    pass `None`)
- - `ref`: optional per-message reference for reply correlation
+ - `reference`: optional per-message reference for reply correlation
  - `topic`: subscription topic (e.g. `"room:lobby"`, `"doc:abc"`)
  - `kind`: structural protocol event or user event
  - `payload`: message body as a `Dynamic` for the app to decode
 
-<div class="api-entry-anchor" id="api-function-inbound_join_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-inbound_join_reference" aria-hidden="true"></div>
 
-### `inbound_join_ref`
+### `inbound_join_reference`
 
 ```gleam
-pub fn inbound_join_ref(Inbound) -> option.Option(String)
+pub fn inbound_join_reference(Inbound) -> option.Option(String)
 ```
 
 Return the inbound message's join-time client reference, if any.
@@ -488,7 +506,7 @@ Return the inbound message's join-time client reference, if any.
 pub fn inbound_kind(Inbound) -> InboundKind
 ```
 
-Return the inbound message's structural kind.
+Returns the `InboundKind` classification of `inbound`.
 
 <div class="api-entry-anchor" id="api-function-inbound_payload" aria-hidden="true"></div>
 
@@ -500,15 +518,15 @@ pub fn inbound_payload(Inbound) -> dynamic.Dynamic
 
 Return the inbound message body for the app to decode.
 
-<div class="api-entry-anchor" id="api-function-inbound_ref" aria-hidden="true"></div>
+<div class="api-entry-anchor" id="api-function-inbound_reference" aria-hidden="true"></div>
 
-### `inbound_ref`
+### `inbound_reference`
 
 ```gleam
-pub fn inbound_ref(Inbound) -> option.Option(String)
+pub fn inbound_reference(Inbound) -> option.Option(String)
 ```
 
-Return the inbound message's per-message reply reference, if any.
+Returns the client's optional per-message reply reference for `inbound`.
 
 <div class="api-entry-anchor" id="api-function-inbound_topic" aria-hidden="true"></div>
 
@@ -518,7 +536,7 @@ Return the inbound message's per-message reply reference, if any.
 pub fn inbound_topic(Inbound) -> String
 ```
 
-Return the inbound message's subscription topic.
+Returns the topic string decoded for `inbound`.
 
 <div class="api-entry-anchor" id="api-function-new" aria-hidden="true"></div>
 
@@ -548,6 +566,36 @@ Build a codec without an inbound binary decoder.
  Every outbound callback returns `Ok(frame)` or a structured `EncodeError`.
  Callbacks should only encode values, not send frames or perform other side
  effects. The runtime owns frame delivery and handles encoding failures.
+
+ #### Examples
+
+ ```gleam
+ import beryl/wire/codec
+ import gleam/dynamic
+ import gleam/json
+ import gleam/option.{None}
+
+ let _custom_codec =
+   codec.new(
+     decode_text: fn(text) {
+       Ok(codec.inbound(
+         join_reference: None,
+         reference: None,
+         topic: "",
+         kind: codec.Event("message"),
+         payload: dynamic.string(text),
+       ))
+     },
+     encode_reply: fn(_join_ref, _ref, _topic, _status, response) {
+       Ok(codec.TextFrame(json.to_string(response)))
+     },
+     encode_push: fn(_topic, _event, payload) {
+       Ok(codec.TextFrame(json.to_string(payload)))
+     },
+     encode_heartbeat_reply: fn(_ref) { Ok(codec.TextFrame("pong")) },
+   )
+   |> codec.with_topicless_events()
+ ```
 
 <div class="api-entry-anchor" id="api-function-uses_topicless_events" aria-hidden="true"></div>
 

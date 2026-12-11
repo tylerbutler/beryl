@@ -3,6 +3,7 @@ import beryl/pubsub
 import gleam/erlang/process
 import gleam/json
 import gleam/list
+import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
 import gleeunit/should
@@ -14,7 +15,7 @@ fn start() -> presence.Presence {
 }
 
 fn start_distributed(
-  pubsub_instance: pubsub.PubSub(presence.SyncPayload),
+  pubsub_instance: pubsub.PubsubConfig,
   replica: String,
 ) -> presence.Presence {
   let assert Ok(handle) =
@@ -108,7 +109,7 @@ pub fn subscription_updates_are_one_change_and_credit_is_single_use_test() -> Ni
   let assert presence.Delivery(1, presence.Changed([joined], [left])) =
     receive_event(events)
   joined.key |> should.equal(left.key)
-  { json.to_string(joined.meta) == json.to_string(left.meta) }
+  { json.to_string(joined.metadata) == json.to_string(left.metadata) }
   |> should.be_false
   presence.acknowledge(subscription, 0)
   process.receive(events, 50) |> should.be_error
@@ -180,8 +181,7 @@ pub fn subscriber_death_removes_the_actor_monitor_test() -> Nil {
 }
 
 pub fn remote_replacement_events_follow_committed_state_test() -> Nil {
-  let assert Ok(pubsub) =
-    pubsub.start(pubsub.config_with_scope("observer_remote_prune"))
+  let pubsub = pubsub.config_with_scope("observer_remote_prune")
   let handle = start_distributed(pubsub, "observer")
   let old = start_distributed(pubsub, "peer")
   let assert Ok(_) = presence.track(old, "room:a", "alice", "old", json.null())
@@ -217,8 +217,7 @@ pub fn remote_replacement_events_follow_committed_state_test() -> Nil {
 }
 
 pub fn callback_failure_does_not_hide_committed_remote_change_test() -> Nil {
-  let assert Ok(pubsub) =
-    pubsub.start(pubsub.config_with_scope("observer_failed_remote"))
+  let pubsub = pubsub.config_with_scope("observer_failed_remote")
   let assert Ok(handle) =
     presence.start(
       presence.default_config("observer")
@@ -280,4 +279,57 @@ pub fn source_exit_during_subscription_is_safe_to_clean_up_test() -> Nil {
     process.new_subject(),
   )
   |> should.be_error
+}
+
+pub fn old_subscription_cannot_credit_or_unsubscribe_replacement_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let #(handle, specification) =
+    presence.supervised(presence.default_config("observer-restart"))
+  let assert Ok(root) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(specification)
+    |> static_supervisor.start()
+  let assert Ok(owner) = process.subject_owner(presence.subject(handle))
+  let #(old, old_events, _) = subscribe(handle)
+  let assert presence.Delivery(0, presence.Snapshot([])) =
+    receive_event(old_events)
+  let monitor = presence.subscription_monitor(old)
+  process.kill(owner)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(_) { Nil })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(Nil))
+  test_helper.wait_until(
+    fn() {
+      case process.subject_owner(presence.subject(handle)) {
+        Ok(current) ->
+          current != owner && result.is_ok(presence.queue_snapshot(handle))
+        Error(Nil) -> False
+      }
+    },
+    1000,
+    5,
+  )
+  let #(current, events, failures) = subscribe(handle)
+  let assert presence.Delivery(0, presence.Snapshot([])) = receive_event(events)
+  let assert Ok(_) =
+    presence.track(handle, "room:a", "alice", "new", json.null())
+  presence.acknowledge(old, 0)
+  presence.unsubscribe(old)
+  process.receive(events, 50) |> should.equal(Error(Nil))
+  presence.acknowledge(current, 0)
+  let assert presence.Delivery(1, presence.Changed([entry], [])) =
+    receive_event(events)
+  entry.session_id |> should.equal("new")
+  process.receive(old_events, 0) |> should.equal(Error(Nil))
+  process.receive(failures, 0) |> should.equal(Error(Nil))
+  presence.unsubscribe(current)
+  let stopped = process.monitor(root.pid)
+  process.unlink(root.pid)
+  process.kill(root.pid)
+  process.new_selector()
+  |> process.select_specific_monitor(stopped, fn(_) { Nil })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(Nil))
+  process.demonitor_process(stopped)
 }

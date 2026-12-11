@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Shared ETS tables retain concurrency options.
+
+You can enable read and write concurrency through the beryl_heirloom builders
+for shared tables. Private tables keep their existing behavior, and only the
+creator can write to a shared table during setup.
+'''

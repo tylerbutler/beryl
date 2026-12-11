@@ -1,5 +1,31 @@
 # beryl_mist changelog
 
+## v0.4.3 - 2026-11-23
+
+### Dependencies
+
+#### The beryl dependency updates.
+
+Updated beryl to 0.6.2.
+
+## v0.4.2 - 2026-11-20
+
+### Dependencies
+
+#### The beryl dependency updates.
+
+Updated beryl to 0.6.1.
+
+## v0.4.1 - 2026-11-18
+
+### Fixed
+
+- Preserve Mist socket-write error reasons for outbound text and binary frames.
+
+### Dependencies
+
+- Updated beryl to 0.6.0
+
 ## v0.4.0 - 2026-09-24
 
 ### Changed

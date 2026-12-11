@@ -83,8 +83,27 @@ pub fn at_capacity_returns_descriptive_error_test() -> Nil {
 
   session_presence.track_if_below(tracker, topic, "first", json.object([]), 1)
   |> should.equal(Ok(Nil))
+  session_presence.track_if_below(
+    tracker,
+    topic,
+    "first",
+    json.string("updated"),
+    1,
+  )
+  |> should.equal(Ok(Nil))
+  session_presence.track_if_below(
+    tracker,
+    topic,
+    "first",
+    json.string("updated"),
+    0,
+  )
+  |> should.equal(Ok(Nil))
   session_presence.track_if_below(tracker, topic, "second", json.object([]), 1)
   |> should.equal(Error(session_presence.AtCapacity))
+  session_presence.track_if_below(tracker, topic, "second", json.object([]), 0)
+  |> should.equal(Error(session_presence.AtCapacity))
+  session_presence.count(tracker, topic) |> should.equal(1)
 
   session_presence.stop(tracker)
   |> should.equal(Ok(Nil))
@@ -195,6 +214,14 @@ pub fn retracking_and_untracking_release_live_owner_monitors_test() -> Nil {
       "session",
       json.object([]),
     )
+    session_presence.track_if_below(
+      tracker,
+      topic,
+      "session",
+      json.object([]),
+      1,
+    )
+    |> should.equal(Ok(Nil))
   })
   monitor_count(pid) |> should.equal(baseline + 1)
 
@@ -217,9 +244,9 @@ pub fn retracking_and_untracking_release_live_owner_monitors_test() -> Nil {
   session_presence.stop(tracker) |> should.equal(Ok(Nil))
 }
 
-pub fn previous_owner_exit_does_not_remove_replacement_test() -> Nil {
+pub fn dead_queued_replacement_preserves_the_previous_owner_test() -> Nil {
   let assert Ok(tracker) = session_presence.start()
-  let topic = "room:replacement"
+  let topic = "room:dead-replacement"
   let tracked = process.new_subject()
   let previous_owner =
     process.spawn_unlinked(fn() {
@@ -227,7 +254,7 @@ pub fn previous_owner_exit_does_not_remove_replacement_test() -> Nil {
         tracker,
         topic,
         "session",
-        json.object([]),
+        json.string("original"),
       )
       process.send(tracked, Nil)
       process.receive_forever(process.new_subject())
@@ -235,12 +262,59 @@ pub fn previous_owner_exit_does_not_remove_replacement_test() -> Nil {
   let monitor = process.monitor(previous_owner)
   process.receive(tracked, 1000) |> should.equal(Ok(Nil))
 
-  session_presence.track_without_publish(
-    tracker,
-    topic,
-    "session",
-    json.object([]),
-  )
+  with_suspended(session_presence.process_id(tracker), fn() {
+    let replacement =
+      process.spawn_unlinked(fn() {
+        let _ =
+          session_presence.track_if_below(
+            tracker,
+            topic,
+            "session",
+            json.string("replacement"),
+            1,
+          )
+        Nil
+      })
+    let replacement_monitor = process.monitor(replacement)
+    wait_until(
+      fn() { mailbox_length(session_presence.process_id(tracker)) > 0 },
+      1000,
+    )
+    process.kill(replacement)
+    await_down(replacement_monitor)
+  })
+
+  session_presence.untrack(tracker, topic, "barrier")
+  session_presence.count(tracker, topic) |> should.equal(1)
+  monitor_count(session_presence.process_id(tracker)) |> should.equal(2)
+  process.kill(previous_owner)
+  await_down(monitor)
+  wait_until(fn() { session_presence.count(tracker, topic) == 0 }, 1000)
+  session_presence.stop(tracker) |> should.equal(Ok(Nil))
+}
+
+pub fn previous_owner_exit_does_not_remove_replacement_test() -> Nil {
+  let assert Ok(tracker) = session_presence.start()
+  let topic = "room:replacement"
+  let tracked = process.new_subject()
+  let previous_owner =
+    process.spawn_unlinked(fn() {
+      session_presence.track_if_below(
+        tracker,
+        topic,
+        "session",
+        json.object([]),
+        1,
+      )
+      |> should.equal(Ok(Nil))
+      process.send(tracked, Nil)
+      process.receive_forever(process.new_subject())
+    })
+  let monitor = process.monitor(previous_owner)
+  process.receive(tracked, 1000) |> should.equal(Ok(Nil))
+
+  session_presence.track_if_below(tracker, topic, "session", json.object([]), 1)
+  |> should.equal(Ok(Nil))
   monitor_count(session_presence.process_id(tracker)) |> should.equal(2)
   process.kill(previous_owner)
   await_down(monitor)
@@ -248,6 +322,61 @@ pub fn previous_owner_exit_does_not_remove_replacement_test() -> Nil {
   session_presence.count(tracker, topic) |> should.equal(1)
 
   session_presence.untrack(tracker, topic, "session")
+  session_presence.stop(tracker) |> should.equal(Ok(Nil))
+}
+
+pub fn queued_previous_owner_down_does_not_remove_replacement_test() -> Nil {
+  let assert Ok(tracker) = session_presence.start()
+  let topic = "room:queued-replacement"
+  let tracked = process.new_subject()
+  let previous_owner =
+    process.spawn_unlinked(fn() {
+      let result =
+        session_presence.track_if_below(
+          tracker,
+          topic,
+          "session",
+          json.object([]),
+          1,
+        )
+      process.send(tracked, result)
+      process.receive_forever(process.new_subject())
+    })
+  let previous_monitor = process.monitor(previous_owner)
+  process.receive(tracked, 1000) |> should.equal(Ok(Ok(Nil)))
+
+  let replacement =
+    with_suspended(session_presence.process_id(tracker), fn() {
+      let replacement =
+        process.spawn_unlinked(fn() {
+          let result =
+            session_presence.track_if_below(
+              tracker,
+              topic,
+              "session",
+              json.object([]),
+              1,
+            )
+          process.send(tracked, result)
+          process.receive_forever(process.new_subject())
+        })
+      wait_until(
+        fn() { mailbox_length(session_presence.process_id(tracker)) > 0 },
+        1000,
+      )
+      process.kill(previous_owner)
+      await_down(previous_monitor)
+      replacement
+    })
+  let replacement_monitor = process.monitor(replacement)
+  process.receive(tracked, 1000) |> should.equal(Ok(Ok(Nil)))
+  session_presence.untrack(tracker, topic, "barrier")
+  session_presence.count(tracker, topic) |> should.equal(1)
+  monitor_count(session_presence.process_id(tracker)) |> should.equal(2)
+  process.kill(replacement)
+  await_down(replacement_monitor)
+  wait_until(fn() { session_presence.count(tracker, topic) == 0 }, 1000)
+  monitor_count(session_presence.process_id(tracker)) |> should.equal(1)
   session_presence.stop(tracker) |> should.equal(Ok(Nil))
 }
 
@@ -323,6 +452,12 @@ pub fn starter_failure_releases_the_store_test() -> Nil {
   let starter =
     process.spawn_unlinked(fn() {
       let assert Ok(tracker) = session_presence.start()
+      session_presence.track_without_publish(
+        tracker,
+        "room:starter",
+        "session",
+        json.object([]),
+      )
       process.send(started, tracker)
       process.receive_forever(process.new_subject())
     })
@@ -335,6 +470,31 @@ pub fn starter_failure_releases_the_store_test() -> Nil {
   await_down(starter_monitor)
   await_down(tracker_monitor)
 
+  session_presence.store_is_alive(tracker) |> should.be_false
+}
+
+pub fn starter_exit_before_readiness_releases_the_store_test() -> Nil {
+  let prepared = process.new_subject()
+  let resume = process.new_subject()
+  let starter =
+    process.spawn_unlinked(fn() {
+      let _ =
+        session_presence.start_with_initialiser(1000, fn(tracker) {
+          let ready = process.new_subject()
+          process.send(prepared, #(tracker, ready))
+          process.receive_forever(ready)
+          process.send(resume, Nil)
+        })
+      Nil
+    })
+  let assert Ok(#(tracker, ready)) = process.receive(prepared, 1000)
+  let starter_monitor = process.monitor(starter)
+  let tracker_monitor = process.monitor(session_presence.process_id(tracker))
+  process.kill(starter)
+  await_down(starter_monitor)
+  process.send(ready, Nil)
+  process.receive(resume, 1000) |> should.equal(Ok(Nil))
+  await_down(tracker_monitor)
   session_presence.store_is_alive(tracker) |> should.be_false
 }
 
@@ -391,3 +551,26 @@ pub fn shutdown_unavailable_worker_returns_error_to_live_caller_test() -> Nil {
     session_presence.stop(tracker)
   session_presence.store_is_alive(tracker) |> should.be_false
 }
+
+/// ETS must return only the two target payload rows at either fixture size.
+pub fn snapshot_copy_work_is_independent_of_unrelated_payloads_test() -> Nil {
+  list.each([#(32, 4), #(32, 64), #(128, 4), #(128, 64)], fn(fixture) {
+    let #(rows, copied_rows) = snapshot_copy_work(fixture.0, fixture.1)
+    rows |> should.equal([#("a", [1, 2]), #("b", [3, 4])])
+    copied_rows |> should.equal(2)
+  })
+}
+
+/// Keep topic isolation, replacement, cleanup, and missing-table failures.
+pub fn snapshot_native_contract_test() -> Nil {
+  snapshot_contract() |> should.equal(Nil)
+}
+
+@external(erlang, "example_session_presence_test_ffi", "snapshot_copy_work")
+fn snapshot_copy_work(
+  unrelated_rows: Int,
+  payload_size: Int,
+) -> #(List(#(String, List(Int))), Int)
+
+@external(erlang, "example_session_presence_test_ffi", "snapshot_contract")
+fn snapshot_contract() -> Nil

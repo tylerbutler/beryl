@@ -3,6 +3,7 @@
 
 import beryl/channel
 import beryl/socket
+import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/json
 import gleam/list
@@ -23,6 +24,7 @@ pub type Model {
   Model(
     sender: socket.Sender(Message),
     topics: Set(String),
+    memberships: Dict(String, store.Membership),
     guide_deliveries: Int,
     guide_generation: Int,
   )
@@ -40,7 +42,7 @@ pub type GuideInfo {
 pub fn init(
   info: socket.ConnectInfo(Message),
 ) -> #(Model, List(socket.Effect)) {
-  #(Model(info.self, set.new(), 0, 0), [])
+  #(Model(info.self, set.new(), dict.new(), 0, 0), [])
 }
 
 /// Route poll and guide events in the application-owned socket model.
@@ -67,10 +69,17 @@ pub fn update(
     socket.Join(topic, _, reference) ->
       case room_name(topic) {
         Ok(room) -> {
-          store.join(polls, room)
-          socket.Next(Model(..model, topics: set.insert(model.topics, topic)), [
-            socket.AcceptJoin(reference, None),
-          ])
+          let membership = store.join(polls, room)
+          socket.Next(
+            Model(
+              ..model,
+              topics: set.insert(model.topics, topic),
+              memberships: dict.insert(model.memberships, topic, membership),
+            ),
+            [
+              socket.AcceptJoin(reference, None),
+            ],
+          )
         }
         Error(_) ->
           socket.Next(model, [
@@ -122,11 +131,18 @@ pub fn update(
         [],
       )
     socket.Closed(topic, _) -> {
-      case room_name(topic) {
-        Ok(room) -> store.leave(polls, room)
+      case dict.get(model.memberships, topic) {
+        Ok(membership) -> store.leave(membership)
         Error(_) -> Nil
       }
-      socket.Next(Model(..model, topics: set.delete(model.topics, topic)), [])
+      socket.Next(
+        Model(
+          ..model,
+          topics: set.delete(model.topics, topic),
+          memberships: dict.delete(model.memberships, topic),
+        ),
+        [],
+      )
     }
     socket.Binary(_, _) -> socket.Next(model, [])
   }
@@ -172,7 +188,7 @@ pub fn handlers(
       case room_name(context.topic) {
         Error(_) -> channel.reject(json.string("unknown topic"))
         Ok(room) -> {
-          store.join(polls, room)
+          let membership = store.join(polls, room)
           channel.accept(room)
           |> channel.on_message(fn(room, message) {
             channel.next(room, channel_command(polls, room, message))
@@ -187,8 +203,8 @@ pub fn handlers(
               store.AlreadyClosed(_) | store.RoomNotFound -> channel.stay(room)
             }
           })
-          |> channel.on_terminate(fn(room, _) {
-            store.leave(polls, room)
+          |> channel.on_terminate(fn(_room, _) {
+            store.leave(membership)
             []
           })
         }

@@ -1,3 +1,9 @@
 package = "beryl_ewe"
 kind = "Security"
-body = "Decline WebSocket compression by default on HTTP/1 and HTTP/2; add explicit opt-in and constrain Ewe to the verified compatibility release."
+body = '''
+#### The Ewe adapter declines WebSocket compression by default.
+
+Clients can still connect without compression over HTTP/1 and HTTP/2.
+Use `server.with_compression` to accept offers. This adapter requires
+Ewe 9.0.0 to apply the policy to HTTP/1 upgrades.
+'''

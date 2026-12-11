@@ -1,49 +1,45 @@
 -module(beryl_pubsub_ffi).
--export([start_pg_scope/1, start_memberships/1,
+-export([start_pg_scope/1, start_memberships/2,
          registered_scope/1, is_local_pid/1,
          try_pg_join/3, try_pg_leave/3, try_pg_local_members/2,
          new_readiness/0, publish_readiness/2, clear_readiness/1,
          query_members/4, query_local_members/4,
-         scoped_to_message/1, membership_actor_call/3,
-         new_membership_intent/0, set_membership_intent/3, take_membership_intent/1]).
+         scoped_to_message/1,
+         acknowledge_membership_intent/4]).
 
-new_membership_intent() ->
-    {ets:new(?MODULE, [set, protected]), self(), atomics:new(1, [])}.
-
-set_membership_intent({Table, Owner, Notify}, Topic, Joined) when Owner =:= self() ->
-    case Joined of
-        true -> ets:insert(Table, {Topic});
-        false -> ets:delete(Table, Topic)
-    end,
-    atomics:compare_exchange(Notify, 1, 0, 1) =:= ok.
-
-take_membership_intent({Table, _Owner, Notify}) ->
-    %% Clear before reading: an update during reconciliation queues one more wake.
-    atomics:put(Notify, 1, 0),
-    try {ok, [Topic || {Topic} <- ets:tab2list(Table)]}
+%% The locked rasa Table constructor wraps its ETS id. Desired rows stay
+%% {Topic, nil}; only delta rows contain {Version, Joined}. No unsafe cast.
+acknowledge_membership_intent({table, Delta}, Topic, Version, Joined)
+        when is_binary(Topic), is_reference(Version), is_boolean(Joined) ->
+    %% Bind the key AND exact version: never delete a newer same-topic update.
+    %% rasa 2.1's delete/2 and delete_first/1 cannot express this operation.
+    try
+        ets:select_delete(Delta, [{{Topic, {'$1', '$2'}},
+            [{'=:=', '$1', {const, Version}}, {'=:=', '$2', {const, Joined}}],
+            [true]}]),
+        {ok, nil}
     catch error:badarg -> {error, nil}
     end.
 
 start_pg_scope(Scope) ->
     try beryl_pubsub_supervisor:start_scope(Scope) of
-        {ok, RegistryPid} ->
-            'beryl@pubsub_membership':from_pid(RegistryPid);
+        {ok, Registry} -> {ok, Registry};
         {error, Reason} -> {error, Reason}
     catch
         %% Only OTP call exits are operational failures. Defects still raise.
         exit:{_, {gen_server, call, _}} = Reason -> {error, Reason}
     end.
 
-start_memberships(Scope) ->
+start_memberships(Scope, Endpoints) ->
     case 'beryl@pubsub_membership':start(Scope) of
-        {ok, {started, Pid, _Registry}} -> {ok, Pid};
+        {ok, {started, Pid, Registry}} ->
+            %% This child-start callback runs in the scope supervisor, the sole
+            %% writer. Publish the exact actor-created handle before returning
+            %% the pid to OTP. A single slot replaces the previous incarnation.
+            true = ets:insert(Endpoints, {endpoint, Pid, Registry}),
+            {ok, Pid};
         {error, Reason} -> {error, Reason}
     end.
-
-%% A process alias drops late responses. The after block always removes the
-%% callee monitor, including timeout and process-down paths.
-membership_actor_call(Subject, Timeout, Request) ->
-    beryl_ffi:actor_call(Subject, Timeout, Request).
 
 registered_scope(Scope) ->
     case whereis(Scope) of
@@ -75,7 +71,7 @@ try_pg_local_members(Scope, Group) ->
 %% actual table id across pg restarts. Registry death deletes it automatically.
 %% pg itself uses the scope atom as a named ETS table, so do not reuse that name.
 new_readiness() ->
-    ets:new(?MODULE, [set, protected]).
+    ets:new(?MODULE, [set, protected, {read_concurrency, true}]).
 
 publish_readiness(Table, PgPid) ->
     true = ets:insert(Table, {ready, PgPid}),
@@ -120,6 +116,8 @@ checked_members(Scope, Table, Registry, PgPid, Members) ->
         {error, Reason} -> {error, Reason}
     end.
 
+ready_generation(_Table, Registry) when node(Registry) =/= node() ->
+    {error, registry_unavailable};
 ready_generation(Table, Registry) ->
     case is_process_alive(Registry) of
         false -> {error, registry_unavailable};

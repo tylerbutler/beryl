@@ -1,0 +1,147 @@
+---
+title: 4. Timers and multiple channels
+description: Close polls with an external timer actor and typed channel.on_info messages, then mount a second channel on the same WebSocket.
+---
+
+import TopicCompositionDemo from '../../../components/TopicCompositionDemo.astro';
+
+Up to now, polls stay open forever and every connection subscribes to a single
+topic family (`poll:*`). Real applications almost always need two more
+capabilities: server-initiated events arriving from external processes like
+timers or background jobs, and multiple independent channels sharing one
+WebSocket connection.
+
+In this chapter, you will add 60-second automatic poll expiration plus a manual
+**Close poll now** button, then mount a second `guide` channel that delivers a
+welcome tip on the same socket using its own private state and message types.
+
+## Keep timers outside channel workers
+
+Each joined channel runs inside a dedicated worker process that handles its
+mailbox sequentially. If a callback slept for 60 seconds or blocked on slow
+I/O, every later vote and presence update for that topic would queue behind it.
+Instead, keep delayed or long-running work in processes your application owns
+and deliver a small typed message back when the work finishes.
+
+The live poll uses a lightweight `timer.Timer` actor that schedules a callback
+with `process.send_after` against its current process incarnation and returns a
+cancellable `timer.TimerRef` handle:
+
+```gleam file="examples/live_poll/src/live_poll/timer.gleam#timer-type,message,after"
+```
+
+Just like `store.Store` hides its in-memory `Dict` behind domain functions (so
+you could swap in [Stóráil](https://hexdocs.pm/storail/) or a database later
+without changing channel code), keeping timer scheduling in `timer.Timer` keeps
+your channel callbacks fast and non-blocking, while `timer.cancel` frees
+pending timers as soon as a channel closes or a poll ends early.
+
+## Send typed server events with `channel.Sender` and `on_info`
+
+In `channel_handler.gleam`, each channel defines its own server-side info type,
+and a shared `ServerEvent` type centralizes wire event names and JSON encoding
+so event strings are never scattered across callbacks:
+
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#poll-info,guide-info,server-events"
+```
+
+When a client joins `poll:<room>`, `store.join(polls, room)` returns a
+`store.Membership` whose `store.expiry_token(membership)` uniquely identifies
+*this* creation of the room. The join callback schedules a 60-second callback
+in `timer.Timer` that calls `channel.notify(context.self, ClosePoll)` and
+stores the returned `timer.TimerRef` in `PollState` so `poll.Close` and
+`on_terminate` can cancel it early.
+
+Here is how `poll.close` decides whether a poll actually transitioned from open
+to closed, and how `poll_channel` handles both timer expiration (`on_info`) and
+a manual `close_poll` command:
+
+```gleam file="examples/live_poll/src/live_poll/poll.gleam#close-result,close"
+```
+
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#on-info,close"
+```
+
+Several subtle design details work together here:
+
+- **`expiry_token` prevents stale timers from closing new rooms.** Cancelling
+  the timer on leave or manual close avoids unnecessary work, yet on the BEAM a
+  timer can still fire into the mailbox an instant before `timer.cancel` runs.
+  Because `store.Store` deletes a room when its last member leaves, a later
+  join to `poll:demo` creates a brand-new room with a new
+  `expiry_token: Reference` (a separate concept from `Poll.generation: Int`,
+  which versions wire snapshots). If an old 60-second timer slips through after
+  the room was recreated, `store.expire` sees the mismatched `expiry_token`,
+  returns `Error(Nil)`, and `on_info` returns `channel.stay(next_state)`
+  without closing the new poll.
+- **`ClosePoll` needs no topic field.** Because `context.self` is a
+  `channel.Sender(PollInfo)` scoped exclusively to this accepted channel, beryl
+  already knows which topic and join instance it targets. If the tab closed
+  just as the timer fired, `channel.notify` returns `Error(overload.Closed)` or
+  `Error(overload.Unavailable)` instead of delivering to a dead or rejoined
+  channel, which the callback safely ignores while still logging unexpected
+  overload errors.
+- **`ClosedNow` broadcasts once with `channel.broadcast`.** Unlike voting
+  (which uses `broadcast_from` because the voter receives `reply_ok`), closing
+  either via timer or manual click sends `poll_closed` to *every* subscriber on
+  the room. Returning `AlreadyClosed` from a second click replies cleanly
+  without sending a duplicate broadcast.
+
+## Mount a second channel on the same connection
+
+Now add a completely independent `guide` channel alongside `poll:*`. Look at
+how `channel_handler.handlers` combines both into a single
+`List(channel.Handler)`:
+
+```gleam file="examples/live_poll/src/live_poll/channel_handler.gleam#handlers,guide-channel"
+```
+
+Even though `poll_channel` keeps `PollState` and receives `PollInfo` while
+`guide_channel` keeps its own `GuideState` and receives `GuideInfo`, both
+produce the same `channel.Handler` type. Each handler encapsulates its own
+state and info types inside its closure, so adding a new feature never forces
+you to bloat a shared socket-wide `Model` or `Message` union.
+
+When a browser joins `"guide"`, `guide_channel` schedules `send_welcome_tip`
+after 50 milliseconds via `timer.after`, which delivers `Ready(...)` to
+`guide_channel`'s `on_info` callback and pushes a `"tip"` frame rendered in the
+page's `<p id="tip">` element. (If you want a push sent synchronously right
+after join without waiting on an external process, use `channel.with_actions`
+instead; here `timer.after` demonstrates asynchronous delivery through
+`channel.notify`.)
+
+beryl matches the handler list in order **once at join time**. Once accepted,
+every message, info event, presence diff, and termination callback routes
+directly to that topic's worker without re-scanning the handler table—and
+leaving `poll:demo` tears down only the poll worker while `guide` and the
+underlying WebSocket stay open.
+
+Try the interactive simulation below to watch both channels share one
+connection. Leave the poll, send another guide tip while unsubscribed from the
+poll, and switch between the **Channels** and **Raw dispatch** views to compare
+what beryl's channel layer handles for you:
+
+<TopicCompositionDemo />
+
+## Try checkpoint 4
+
+Stop Step 3 with Ctrl-C, then start Step 4:
+
+```sh
+cd examples/live_poll && gleam run -m live_poll/step_04
+```
+
+Open `http://localhost:8104` in two tabs and join `demo` in both. Right below
+the status line, each tab displays the welcome tip pushed by the `guide`
+channel (`Tip: a second channel handler owns this private message type.`). Vote
+in either tab, confirm **Viewers online: 2**, and then click **Close poll now**
+(or wait 60 seconds for the timer to expire). Both tabs transition immediately
+to `Poll closed` and disable the vote buttons, while **Viewers online** keeps
+tracking open tabs.
+
+Step 4 implements every feature of the live poll, yet it still leaves the poll
+unprotected against abusive traffic and starts `store` and `timer` outside the
+OTP supervisor. In the final chapter, you will add runtime limits, `/healthz`,
+and a complete five-child `RestForOne` supervision tree.
+
+Next: [5. Limits and supervision](/tutorial/limits-and-supervision/).

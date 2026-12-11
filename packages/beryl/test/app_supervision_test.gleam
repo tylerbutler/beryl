@@ -7,14 +7,20 @@
 //// handle while the limiter survives, and connection owners that monitor the
 //// accepting runtime close when it dies.
 
+import app_heartbeat_test
 import app_test_helper
 import beryl
-import beryl/connection_limit
+import beryl/app_supervisor
 import beryl/internal
+import beryl/pubsub
+import beryl/runtime
 import beryl/snapshot
 import beryl/socket.{AcceptJoin, Broadcast, Join, Next}
 import beryl/transport
 import beryl/wire
+import beryl/work_queue
+import beryl_heirloom as heirloom
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/json
 import gleam/list
@@ -25,7 +31,6 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import gleeunit/should
-import heirloom
 import test_helper
 import unitest
 
@@ -48,11 +53,31 @@ fn connection_limit_checkpoint_heir(
   limiter: process.Pid,
 ) -> Result(process.Pid, Nil)
 
+type CheckpointValue
+
+type CheckpointTable =
+  heirloom.Table(String, CheckpointValue)
+
+@external(erlang, "beryl_supervisor_test_ffi", "connection_limit_checkpoint_table")
+fn checkpoint_table(limiter: process.Pid) -> Result(CheckpointTable, Nil)
+
 @external(erlang, "beryl_supervisor_test_ffi", "with_suspended_subtree")
 fn with_suspended_subtree(
   factory: process.Pid,
   action: fn(process.Pid, process.Pid) -> value,
 ) -> value
+
+@external(erlang, "beryl_test_process_ffi", "with_suspended")
+fn with_suspended(pid: process.Pid, action: fn() -> value) -> value
+
+@external(erlang, "beryl_runtime_cleanup_test_ffi", "router_queue")
+fn router_queue(router: process.Pid) -> work_queue.Queue(runtime.Message(Nil))
+
+type StopDispatch {
+  TeardownBroadcast(topic: String, event: String, payload: String)
+  StopReply(app_supervisor.StopCompletion)
+  PublicStopReply(Result(Nil, beryl.StopError))
+}
 
 // ── A trivial named sibling worker used to prove parent/sibling survival ────
 
@@ -93,7 +118,7 @@ fn admit(
 pub fn stop_shuts_down_only_beryl_subtree_test() -> Nil {
   let sibling_name = process.new_name("sibling_worker")
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -147,12 +172,16 @@ pub fn stop_waits_for_subtree_teardown_test() -> Nil {
 
   let limiter = limiter_pid(sockets)
   let runtime = app_test_helper.runtime_pid(sockets)
+  let assert Ok(manager) = connection_limit_checkpoint_heir(limiter)
+  let assert Ok(table) = checkpoint_table(limiter)
 
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 
   // stop returned only once both subtree workers were down.
   process.is_alive(runtime) |> should.be_false
   process.is_alive(limiter) |> should.be_false
+  process.is_alive(manager) |> should.be_false
+  heirloom.exists(table) |> should.be_false
 }
 
 pub fn stop_waits_for_socket_factory_and_lifecycle_owner_test() -> Nil {
@@ -193,6 +222,7 @@ pub fn stop_waits_for_socket_factory_and_lifecycle_owner_test() -> Nil {
 
 pub fn timed_out_stop_drops_late_completion_and_monitors_test() -> Nil {
   use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(15_000)
   list.each([False, True], fn(with_limiter) {
     let config = beryl.config(wire.phoenix_codec())
     let config = case with_limiter {
@@ -200,7 +230,7 @@ pub fn timed_out_stop_drops_late_completion_and_monitors_test() -> Nil {
       False -> config
     }
     let assert Ok(#(sockets, specification)) =
-      beryl.child_spec(
+      beryl.supervised(
         config,
         init: app_test_helper.accepting_init,
         update: app_test_helper.accepting_update,
@@ -247,6 +277,7 @@ pub fn timed_out_stop_drops_late_completion_and_monitors_test() -> Nil {
 
 pub fn stop_acceptance_timeout_cleans_up_and_allows_later_stop_test() -> Nil {
   use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
   let assert Ok(sockets) =
     app_test_helper.start_app(
       beryl.config(wire.phoenix_codec()),
@@ -269,6 +300,19 @@ pub fn stop_acceptance_timeout_cleans_up_and_allows_later_stop_test() -> Nil {
     outcome |> should.equal(Ok(Nil))
   })
   beryl.stop(sockets) |> should.equal(Ok(Nil))
+  test_helper.monitor_count(caller) |> should.equal(monitors)
+  test_helper.mailbox_length(caller) |> should.equal(messages)
+}
+
+pub fn heartbeat_then_stop_acceptance_preserves_caller_mailbox_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let caller = process.self()
+  let monitors = test_helper.monitor_count(caller)
+  let messages = test_helper.mailbox_length(caller)
+  // Preserve the fixture order from serial seed 1904618459.
+  app_heartbeat_test.active_socket_survives_while_stale_peer_is_evicted_test()
+  stop_acceptance_timeout_cleans_up_and_allows_later_stop_test()
   test_helper.monitor_count(caller) |> should.equal(monitors)
   test_helper.mailbox_length(caller) |> should.equal(messages)
 }
@@ -318,10 +362,13 @@ pub fn limiter_survives_runtime_restart_test() -> Nil {
 }
 
 pub fn limiter_restart_preserves_connection_state_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
   let assert Ok(sockets) =
     app_test_helper.start_app(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(1)
+        |> beryl.with_max_connections(2)
         |> beryl.with_connection_rate_per_ip(per_second: 1, burst: 2),
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
@@ -335,35 +382,84 @@ pub fn limiter_restart_preserves_connection_state_test() -> Nil {
 
   let count_ip = "192.0.2.21"
   let assert Ok(counted) = transport.acquire_connection_slot(sockets, count_ip)
-  let assert Ok(Nil) = transport.bind_connection_slot(counted)
+  let bound = process.new_subject()
+  let caller = process.self()
+  let holder =
+    process.spawn(fn() {
+      let caller_monitor = process.monitor(caller)
+      let finish = process.new_subject()
+      transport.bind_connection_slot(counted) |> should.equal(Ok(Nil))
+      process.send(bound, finish)
+      process.new_selector()
+      |> process.select(finish)
+      |> process.select_specific_monitor(caller_monitor, fn(_) { Nil })
+      |> process.selector_receive(10_000)
+      |> should.equal(Ok(Nil))
+      process.demonitor_process(caller_monitor)
+    })
+  let holder_monitor = process.monitor(holder)
+  let assert Ok(finish) = process.receive(bound, 1000)
 
   let old_limiter = limiter_pid(sockets)
+  let assert Ok(table) = checkpoint_table(old_limiter)
+  let assert Ok(manager) = connection_limit_checkpoint_heir(old_limiter)
+  heirloom.lookup(table, "state") |> should.equal(Error(heirloom.AccessDenied))
   process.kill(old_limiter)
   test_helper.wait_until(
     fn() {
       case beryl.app_limiter_pid(sockets) {
-        Ok(pid) -> pid != old_limiter
+        Ok(pid) -> pid != old_limiter && checkpoint_table(pid) == Ok(table)
         Error(Nil) -> False
       }
     },
     2000,
     10,
   )
+  checkpoint_table(limiter_pid(sockets)) |> should.equal(Ok(table))
+  heirloom.owner(table) |> should.equal(Ok(limiter_pid(sockets)))
+  connection_limit_checkpoint_heir(limiter_pid(sockets))
+  |> should.equal(Ok(manager))
+  heirloom.lookup(table, "state") |> should.equal(Error(heirloom.AccessDenied))
 
   // The exhausted bucket and bound live count both survive worker replacement.
   transport.acquire_connection_slot(sockets, rate_ip) |> should.be_error
   transport.acquire_connection_slot(sockets, count_ip) |> should.be_error
+  let assert Ok(other) =
+    transport.acquire_connection_slot(sockets, "192.0.2.23")
+  transport.acquire_connection_slot(sockets, "192.0.2.24") |> should.be_error
 
-  // The replacement remonitors holders and still handles explicit release.
-  transport.release_connection_slot(counted)
-  transport.acquire_connection_slot(sockets, count_ip) |> should.be_ok
+  // Explicit release and remonitoring both work after replacement.
+  transport.release_connection_slot(other)
+  process.send(finish, Nil)
+  process.new_selector()
+  |> process.select_specific_monitor(holder_monitor, fn(_) { Nil })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(Nil))
+  let reclaimed = process.new_subject()
+  test_helper.wait_until(
+    fn() {
+      case transport.acquire_connection_slot(sockets, count_ip) {
+        Ok(permit) -> {
+          process.send(reclaimed, permit)
+          True
+        }
+        Error(Nil) -> False
+      }
+    },
+    1000,
+    1,
+  )
+  let assert Ok(reclaimed_permit) = process.receive(reclaimed, 0)
+  transport.release_connection_slot(reclaimed_permit)
 
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
 pub fn replacement_subtree_owns_a_fresh_checkpoint_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(1),
       init: app_test_helper.accepting_init,
@@ -383,8 +479,7 @@ pub fn replacement_subtree_owns_a_fresh_checkpoint_test() -> Nil {
   let assert Ok(_old_permit) =
     transport.acquire_connection_slot(sockets, "192.0.2.22")
   let assert Ok(old_heir) = connection_limit_checkpoint_heir(old_limiter)
-  // Gate old cleanup until its replacement has opened and written a checkpoint.
-  test_helper.suspend_process(old_heir)
+  let assert Ok(old_table) = checkpoint_table(old_limiter)
 
   let runtime1 = app_test_helper.runtime_pid(sockets)
   process.kill(runtime1)
@@ -397,7 +492,7 @@ pub fn replacement_subtree_owns_a_fresh_checkpoint_test() -> Nil {
   test_helper.wait_until(
     fn() {
       case beryl.app_limiter_pid(sockets) {
-        Ok(pid) -> pid != old_limiter
+        Ok(pid) -> pid != old_limiter && result.is_ok(checkpoint_table(pid))
         Error(Nil) -> False
       }
     },
@@ -406,74 +501,115 @@ pub fn replacement_subtree_owns_a_fresh_checkpoint_test() -> Nil {
   )
 
   let replacement_limiter = limiter_pid(sockets)
+  let assert Ok(replacement_table) = checkpoint_table(replacement_limiter)
+  replacement_table |> should.not_equal(old_table)
+  heirloom.exists(old_table) |> should.be_false
+  process.is_alive(old_heir) |> should.be_false
   // The replacement generation does not inherit the old live connection.
   let assert Ok(replacement_permit) =
     transport.acquire_connection_slot(sockets, "192.0.2.22")
   transport.release_connection_slot(replacement_permit)
 
-  test_helper.resume_process(old_heir)
-  test_helper.wait_until(fn() { !process.is_alive(old_heir) }, 2000, 10)
-
-  // Old cleanup cannot remove the replacement's checkpoint or crash its worker.
   let assert Ok(next) = transport.acquire_connection_slot(sockets, "192.0.2.22")
   limiter_pid(sockets) |> should.equal(replacement_limiter)
   transport.release_connection_slot(next)
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
-pub fn checkpoint_heir_stops_before_table_creation_test() -> Nil {
-  let supervisor = process.spawn_unlinked(fn() { process.sleep(30_000) })
-  let store_key = process.new_name("checkpoint_before_table")
-  let assert Ok(heir) =
-    connection_limit.start_checkpoint_heir_for_test(supervisor, store_key)
-  let heir_pid = connection_limit.checkpoint_heir_pid(heir)
-  let monitor = process.monitor(heir_pid)
-
-  process.kill(supervisor)
-  let assert Ok(_) =
-    process.new_selector()
-    |> process.select_specific_monitor(monitor, fn(down) { down })
-    |> process.selector_receive(1000)
-  process.is_alive(heir_pid) |> should.be_false
+pub fn checkpoint_manager_crash_restarts_limiter_with_empty_state_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec())
+        |> beryl.with_max_connections_per_ip(1)
+        |> beryl.with_max_connections(1)
+        |> beryl.with_connection_rate_per_ip(per_second: 1, burst: 1),
+      init: app_test_helper.accepting_init,
+      update: app_test_helper.accepting_update,
+    )
+  let runtime = app_test_helper.runtime_pid(sockets)
+  let factory = socket_factory_pid(sockets)
+  let limiter = limiter_pid(sockets)
+  let assert Ok(manager) = connection_limit_checkpoint_heir(limiter)
+  let assert Ok(table) = checkpoint_table(limiter)
+  let assert Ok(old_permit) =
+    transport.acquire_connection_slot(sockets, "192.0.2.30")
+  process.kill(manager)
+  test_helper.wait_until(
+    fn() {
+      case beryl.app_limiter_pid(sockets) {
+        Ok(replacement) ->
+          replacement != limiter && checkpoint_table(replacement) != Error(Nil)
+        Error(Nil) -> False
+      }
+    },
+    2000,
+    1,
+  )
+  let replacement = limiter_pid(sockets)
+  let assert Ok(new_manager) = connection_limit_checkpoint_heir(replacement)
+  let assert Ok(new_table) = checkpoint_table(replacement)
+  new_manager |> should.not_equal(manager)
+  new_table |> should.not_equal(table)
+  heirloom.exists(table) |> should.be_false
+  process.is_alive(limiter) |> should.be_false
+  beryl.app_runtime_pid(sockets) |> should.equal(Ok(runtime))
+  socket_factory_pid(sockets) |> should.equal(factory)
+  let assert Ok(new_permit) =
+    transport.acquire_connection_slot(sockets, "192.0.2.30")
+  transport.release_connection_slot(old_permit)
+  transport.acquire_connection_slot(sockets, "192.0.2.31")
+  |> should.equal(Error(Nil))
+  transport.release_connection_slot(new_permit)
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+  process.is_alive(new_manager) |> should.be_false
+  heirloom.exists(new_table) |> should.be_false
 }
 
-pub fn checkpoint_heir_stops_before_table_announcement_test() -> Nil {
-  let supervisor = process.spawn_unlinked(fn() { process.sleep(30_000) })
-  let store_key = process.new_name("checkpoint_before_announcement")
-  let assert Ok(heir) =
-    connection_limit.start_checkpoint_heir_for_test(supervisor, store_key)
-  let heir_pid = connection_limit.checkpoint_heir_pid(heir)
-  let table_ready = process.new_subject()
-  let owner =
-    process.spawn_unlinked(fn() {
-      let specification =
-        heirloom.spec("checkpoint_before_announcement", heirloom.Set)
-        |> heirloom.with_access(heirloom.Public)
-        |> heirloom.with_heir(heir_pid, "test")
-      let assert Ok(table): Result(heirloom.Table(String, String), _) =
-        heirloom.create(specification)
-      let assert Ok(Nil) = heirloom.insert(table, "state", "test")
-      connection_limit.checkpoint_registry_put_for_test(heir, table)
-      process.send(table_ready, table)
-      process.sleep(30_000)
+pub fn checkpoint_subtree_restart_exhaustion_restores_admission_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(10_000)
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec())
+        |> beryl.with_max_connections_per_ip(1),
+      init: app_test_helper.accepting_init,
+      update: app_test_helper.accepting_update,
+    )
+  let runtime = app_test_helper.runtime_pid(sockets)
+  let factory = socket_factory_pid(sockets)
+  let limiter = limiter_pid(sockets)
+  let assert Ok(manager) = connection_limit_checkpoint_heir(limiter)
+  let assert Ok(table) = checkpoint_table(limiter)
+  let assert Ok(old_permit) =
+    transport.acquire_connection_slot(sockets, "192.0.2.40")
+  let replacement =
+    list.fold(list.repeat(Nil, 4), limiter, fn(previous, _) {
+      process.kill(previous)
+      test_helper.wait_until(
+        fn() {
+          case beryl.app_limiter_pid(sockets) {
+            Ok(pid) -> pid != previous && result.is_ok(checkpoint_table(pid))
+            Error(Nil) -> False
+          }
+        },
+        2000,
+        1,
+      )
+      limiter_pid(sockets)
     })
-  let assert Ok(table) = process.receive(table_ready, 1000)
-  let heir_monitor = process.monitor(heir_pid)
-  let owner_monitor = process.monitor(owner)
-
-  process.kill(supervisor)
-  let assert Ok(_) =
-    process.new_selector()
-    |> process.select_specific_monitor(heir_monitor, fn(down) { down })
-    |> process.selector_receive(1000)
-  connection_limit.checkpoint_registry_exists_for_test(heir)
-  |> should.be_false
-  process.kill(owner)
-  let assert Ok(_) =
-    process.new_selector()
-    |> process.select_specific_monitor(owner_monitor, fn(down) { down })
-    |> process.selector_receive(1000)
+  process.is_alive(manager) |> should.be_false
   heirloom.exists(table) |> should.be_false
+  beryl.app_runtime_pid(sockets) |> should.equal(Ok(runtime))
+  socket_factory_pid(sockets) |> should.equal(factory)
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(sockets, "192.0.2.40")
+  transport.release_connection_slot(old_permit)
+  transport.acquire_connection_slot(sockets, "192.0.2.40") |> should.be_error
+  transport.release_connection_slot(permit)
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+  process.is_alive(replacement) |> should.be_false
 }
 
 // ── a runtime crash while stopping does not poison later lifecycle events ──
@@ -530,7 +666,7 @@ pub fn unresponsive_socket_stop_returns_timeout_test() -> Nil {
 pub fn runtime_crash_during_stop_does_not_hide_later_exhaustion_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -614,7 +750,7 @@ fn crash_runtime_during_stop(sockets: beryl.Sockets) -> process.Pid {
 pub fn restart_intensity_exhaustion_restarts_outer_subtree_test() -> Nil {
   use <- unitest.tag("serial")
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -947,7 +1083,7 @@ pub fn runtime_pid_reports_alive_when_running_test() -> Nil {
 
 pub fn runtime_pid_unavailable_before_start_test() -> Nil {
   let assert Ok(#(sockets, _spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec()),
       init: app_test_helper.accepting_init,
       update: app_test_helper.accepting_update,
@@ -962,7 +1098,7 @@ pub fn runtime_pid_unavailable_before_start_test() -> Nil {
 
 pub fn application_root_shutdown_tears_down_beryl_subtree_test() -> Nil {
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -979,6 +1115,8 @@ pub fn application_root_shutdown_tears_down_beryl_subtree_test() -> Nil {
   )
   let runtime = app_test_helper.runtime_pid(sockets)
   let limiter = limiter_pid(sockets)
+  let assert Ok(manager) = connection_limit_checkpoint_heir(limiter)
+  let assert Ok(table) = checkpoint_table(limiter)
 
   // The application root goes down; the embedded beryl subtree, linked under
   // it, is torn down with it (unlink first so the test process survives).
@@ -988,14 +1126,93 @@ pub fn application_root_shutdown_tears_down_beryl_subtree_test() -> Nil {
   test_helper.wait_until(fn() { !process.is_alive(runtime) }, 2000, 10)
   process.is_alive(runtime) |> should.be_false
   process.is_alive(limiter) |> should.be_false
+  test_helper.wait_until(fn() { !process.is_alive(manager) }, 2000, 1)
+  heirloom.exists(table) |> should.be_false
   beryl.app_runtime_pid(sockets) |> should.be_error
+}
+
+// ── parent exit stops the nested supervisor through the lifecycle owner ────
+
+type ShutdownTarget {
+  Responsive
+  AlreadyDead
+  Unresponsive
+}
+
+pub fn lifecycle_owner_parent_shutdown_stops_supervisor_test() -> Nil {
+  check_lifecycle_owner_parent_shutdown(Responsive)
+}
+
+pub fn lifecycle_owner_parent_shutdown_accepts_dead_supervisor_test() -> Nil {
+  check_lifecycle_owner_parent_shutdown(AlreadyDead)
+}
+
+pub fn lifecycle_owner_parent_shutdown_forces_unresponsive_supervisor_test() -> Nil {
+  use <- unitest.tag("serial")
+  check_lifecycle_owner_parent_shutdown(Unresponsive)
+}
+
+fn check_lifecycle_owner_parent_shutdown(target: ShutdownTarget) -> Nil {
+  use <- test_helper.with_isolated_caller(10_000)
+  let nested = process.new_subject()
+  let assert Ok(owner) =
+    app_supervisor.start(
+      process.new_name("shutdown_owner"),
+      fn(_) { Error(Nil) },
+      fn() {
+        let assert Ok(started) =
+          static_supervisor.new(static_supervisor.OneForOne)
+          |> static_supervisor.start()
+        case target {
+          Responsive -> Nil
+          AlreadyDead -> kill_connection(started.pid)
+          Unresponsive -> test_helper.suspend_process(started.pid)
+        }
+        process.send(nested, started.pid)
+        Ok(started)
+      },
+    )
+  let assert Ok(supervisor) = process.receive(nested, 1000)
+  let caller = process.self()
+  let monitors = test_helper.monitor_count(caller)
+  let messages = test_helper.mailbox_length(caller)
+  let owner_monitor = process.monitor(owner.pid)
+  let supervisor_monitor = process.monitor(supervisor)
+
+  process.send_abnormal_exit(owner.pid, atom.create("shutdown"))
+  let supervisor_reason = case target {
+    Responsive -> process.Abnormal(atom.to_dynamic(atom.create("shutdown")))
+    AlreadyDead -> process.Abnormal(atom.to_dynamic(atom.create("noproc")))
+    Unresponsive -> process.Killed
+  }
+  list.each(
+    [
+      #(owner_monitor, owner.pid, process.Normal),
+      #(supervisor_monitor, supervisor, supervisor_reason),
+    ],
+    fn(expected) {
+      process.new_selector()
+      |> process.select_specific_monitor(expected.0, fn(down) { down })
+      |> process.selector_receive(7000)
+      |> should.equal(
+        Ok(process.ProcessDown(expected.0, expected.1, expected.2)),
+      )
+      process.demonitor_process(expected.0)
+    },
+  )
+
+  process.is_alive(owner.pid) |> should.be_false
+  process.is_alive(supervisor) |> should.be_false
+  test_helper.monitor_count(caller) |> should.equal(monitors)
+  test_helper.mailbox_length(caller) |> should.equal(messages)
 }
 
 // ── a partial startup failure leaks no beryl processes ──────────────────────
 
 pub fn partial_startup_failure_tears_down_beryl_subtree_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
   let assert Ok(#(sockets, beryl_spec)) =
-    beryl.child_spec(
+    beryl.supervised(
       beryl.config(wire.phoenix_codec())
         |> beryl.with_max_connections_per_ip(5),
       init: app_test_helper.accepting_init,
@@ -1005,14 +1222,18 @@ pub fn partial_startup_failure_tears_down_beryl_subtree_test() -> Nil {
   // A sibling that always fails to start. The supervisor tears down the
   // already-started beryl subtree and exits, so the doomed startup is run in
   // an unlinked child process to keep its failure signal off the test.
+  let checkpoint = process.new_subject()
   let failing =
     supervision.worker(fn() -> Result(
       actor.Started(process.Subject(Nil)),
       actor.StartError,
     ) {
+      let limiter = limiter_pid(sockets)
+      let assert Ok(manager) = connection_limit_checkpoint_heir(limiter)
+      let assert Ok(table) = checkpoint_table(limiter)
+      process.send(checkpoint, #(manager, table))
       Error(actor.InitFailed("intentional"))
     })
-
   process.spawn_unlinked(fn() {
     let _ =
       static_supervisor.new(static_supervisor.OneForOne)
@@ -1021,6 +1242,7 @@ pub fn partial_startup_failure_tears_down_beryl_subtree_test() -> Nil {
       |> static_supervisor.start()
     Nil
   })
+  let assert Ok(#(manager, table)) = process.receive(checkpoint, 2000)
 
   // Whether or not the doomed supervisor reported an error, no beryl runtime
   // or limiter is left running.
@@ -1031,6 +1253,8 @@ pub fn partial_startup_failure_tears_down_beryl_subtree_test() -> Nil {
   )
   beryl.app_runtime_pid(sockets) |> should.be_error
   beryl.app_limiter_pid(sockets) |> should.be_error
+  test_helper.wait_until(fn() { !process.is_alive(manager) }, 2000, 1)
+  heirloom.exists(table) |> should.be_false
 }
 
 // ── stop waits for the runtime even with no limiter ─────────────────────────
@@ -1089,6 +1313,265 @@ fn connected_sockets(sockets: beryl.Sockets) -> Int {
     Ok(current_snapshot) -> snapshot.connected_sockets(current_snapshot)
     Error(_) -> -1
   }
+}
+
+fn connect_owned_socket(
+  sockets: beryl.Sockets,
+  socket_id: String,
+  frames: process.Subject(String),
+  closed: process.Subject(Nil),
+) -> process.Pid {
+  let admitted = process.new_subject()
+  let connection =
+    process.spawn(fn() {
+      let assert Ok(permit) =
+        transport.acquire_connection_slot(sockets, "127.0.0.1")
+      transport.bind_connection_slot(permit) |> should.equal(Ok(Nil))
+      let assert Ok(owner) = transport.runtime_pid(sockets)
+      let result =
+        transport.admit_socket(
+          sockets: sockets,
+          owner: owner,
+          socket_id: socket_id,
+          send: fn(frame) {
+            process.send(frames, frame)
+            Ok(Nil)
+          },
+          send_binary: fn(_) { Ok(Nil) },
+          codec: None,
+          seed: socket.empty_seed(),
+          close: fn() { process.send(closed, Nil) },
+        )
+      process.send(admitted, result)
+      process.sleep_forever()
+    })
+  process.receive(admitted, 1000) |> should.equal(Ok(Ok(Nil)))
+  connection
+}
+
+fn kill_connection(connection: process.Pid) -> Nil {
+  let monitor = process.monitor(connection)
+  process.unlink(connection)
+  process.kill(connection)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(_) { Nil })
+  |> process.selector_receive(1000)
+  |> should.equal(Ok(Nil))
+  process.demonitor_process(monitor)
+}
+
+pub fn admitted_transport_owner_exit_closes_joined_socket_test() -> Nil {
+  use <- unitest.tag("serial")
+  check_admitted_owner_exit(False)
+}
+
+pub fn normal_disconnect_and_owner_exit_close_join_once_test() -> Nil {
+  use <- unitest.tag("serial")
+  check_admitted_owner_exit(True)
+}
+
+fn check_admitted_owner_exit(disconnect_first: Bool) -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let closed = process.new_subject()
+  let close_gate = new_gate()
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec())
+        |> beryl.with_max_connections_per_ip(2)
+        |> beryl.with_heartbeat(60_000),
+      init: fn(info: socket.ConnectInfo(Nil)) { #(info.socket_id, []) },
+      update: fn(model, input) {
+        case input {
+          Join(_, _, ref) -> Next(model, [AcceptJoin(ref, None)])
+          socket.Closed(topic, reason) -> {
+            process.send(closed, #(model, topic, reason))
+            case model {
+              "owned" -> wait_for_gate(close_gate)
+              _ -> Nil
+            }
+            Next(model, [])
+          }
+          socket.Message(..) | socket.Binary(..) | socket.Info(..) ->
+            Next(model, [])
+        }
+      },
+    )
+  let assert Ok(healthy_permit) =
+    transport.acquire_connection_slot(sockets, "127.0.0.1")
+  transport.bind_connection_slot(healthy_permit) |> should.equal(Ok(Nil))
+  let healthy_frames = app_test_helper.connect(sockets, "healthy")
+  app_test_helper.join_ok(
+    sockets,
+    healthy_frames,
+    "healthy",
+    "room:a",
+    "healthy-join",
+    "healthy-ref",
+  )
+
+  let frames = process.new_subject()
+  let transport_closed = process.new_subject()
+  let connection =
+    connect_owned_socket(sockets, "owned", frames, transport_closed)
+  app_test_helper.join_ok(sockets, frames, "owned", "room:a", "jr-1", "r-1")
+  connected_sockets(sockets) |> should.equal(2)
+  transport.acquire_connection_slot(sockets, "127.0.0.1") |> should.be_error
+
+  case disconnect_first {
+    True -> {
+      transport.socket_disconnected(sockets, "owned")
+      process.receive(closed, 1000)
+      |> should.equal(Ok(#("owned", "room:a", socket.Normal)))
+    }
+    False -> Nil
+  }
+  kill_connection(connection)
+  case disconnect_first {
+    False ->
+      process.receive(closed, 1000)
+      |> should.equal(Ok(#("owned", "room:a", socket.Normal)))
+    True -> Nil
+  }
+  release_gate(close_gate)
+  process.receive(transport_closed, 1000) |> should.equal(Ok(Nil))
+  let factory = socket_factory_pid(sockets)
+  test_helper.wait_until(
+    fn() { connected_sockets(sockets) == 1 && active_child_count(factory) == 1 },
+    1000,
+    10,
+  )
+  let assert Ok(current) = snapshot.get(sockets)
+  snapshot.joined_socket_topic_pairs(current) |> should.equal(1)
+  active_child_count(factory) |> should.equal(1)
+  process.receive(closed, 100) |> should.be_error
+  process.receive(transport_closed, 0) |> should.be_error
+
+  let assert Ok(replacement_permit) =
+    transport.acquire_connection_slot(sockets, "127.0.0.1")
+  transport.bind_connection_slot(replacement_permit) |> should.equal(Ok(Nil))
+  let replacement_frames = app_test_helper.connect(sockets, "replacement")
+  app_test_helper.route(
+    sockets,
+    "replacement",
+    "[null,\"replacement-ref\",\"phoenix\",\"heartbeat\",{}]",
+  )
+  app_test_helper.recv(replacement_frames)
+  |> string.contains("replacement-ref")
+  |> should.be_true
+  beryl.broadcast(sockets, "room:a", "still-connected", json.null())
+  |> should.equal(Ok(Nil))
+  app_test_helper.recv(healthy_frames)
+  |> string.contains("still-connected")
+  |> should.be_true
+
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+  process.receive(closed, 1000)
+  |> should.equal(Ok(#("healthy", "room:a", socket.Shutdown)))
+  transport.release_connection_slot(healthy_permit)
+  transport.release_connection_slot(replacement_permit)
+}
+
+pub fn pending_admission_owner_exit_removes_booting_socket_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let gate = new_gate()
+  let entered = process.new_subject()
+  let closed = process.new_subject()
+  let transport_closed = process.new_subject()
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec()),
+      init: fn(_info: socket.ConnectInfo(Nil)) {
+        process.send(entered, Nil)
+        wait_for_gate(gate)
+        #(Nil, [])
+      },
+      update: fn(model, input) {
+        case input {
+          socket.Closed(topic, reason) -> {
+            process.send(closed, #(topic, reason))
+            Next(model, [])
+          }
+          Join(_, _, _)
+          | socket.Message(..)
+          | socket.Binary(..)
+          | socket.Info(..) -> Next(model, [])
+        }
+      },
+    )
+  let connection =
+    process.spawn(fn() {
+      admit(sockets, app_test_helper.runtime_pid(sockets), "booting", fn() {
+        process.send(transport_closed, Nil)
+      })
+    })
+  process.receive(entered, 1000) |> should.equal(Ok(Nil))
+  let factory = socket_factory_pid(sockets)
+  active_child_count(factory) |> should.equal(1)
+
+  kill_connection(connection)
+  test_helper.wait_until(fn() { active_child_count(factory) == 0 }, 1000, 10)
+  test_helper.wait_until(fn() { connected_sockets(sockets) == 0 }, 1000, 10)
+  release_gate(gate)
+  process.receive(transport_closed, 1000) |> should.equal(Ok(Nil))
+  process.receive(closed, 100) |> should.be_error
+  process.receive(transport_closed, 0) |> should.be_error
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+}
+
+pub fn owner_exit_drains_accepted_router_and_socket_work_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let gate = new_gate()
+  let messages = process.new_subject()
+  let closed = process.new_subject()
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec()),
+      init: app_test_helper.accepting_init,
+      update: fn(model, input) {
+        case input {
+          Join(_, _, ref) -> Next(model, [AcceptJoin(ref, None)])
+          socket.Message(_, event, _, _) -> {
+            process.send(messages, event)
+            case event {
+              "first" -> wait_for_gate(gate)
+              _ -> Nil
+            }
+            Next(model, [])
+          }
+          socket.Closed(topic, reason) -> {
+            process.send(closed, #(topic, reason))
+            Next(model, [])
+          }
+          socket.Binary(..) | socket.Info(..) -> Next(model, [])
+        }
+      },
+    )
+  let frames = process.new_subject()
+  let transport_closed = process.new_subject()
+  let connection =
+    connect_owned_socket(sockets, "owned", frames, transport_closed)
+  app_test_helper.join_ok(sockets, frames, "owned", "room:a", "jr-1", "r-1")
+  app_test_helper.push(sockets, "owned", "room:a", "first", "r-2")
+  process.receive(messages, 1000) |> should.equal(Ok("first"))
+
+  // The second accepted event is still in the router when owner loss arrives.
+  let runtime = app_test_helper.runtime_pid(sockets)
+  test_helper.suspend_process(runtime)
+  app_test_helper.push(sockets, "owned", "room:a", "second", "r-3")
+  kill_connection(connection)
+  test_helper.resume_process(runtime)
+  process.receive(closed, 0) |> should.be_error
+  release_gate(gate)
+
+  process.receive(messages, 1000) |> should.equal(Ok("second"))
+  process.receive(closed, 1000) |> should.equal(Ok(#("room:a", socket.Normal)))
+  process.receive(transport_closed, 1000) |> should.equal(Ok(Nil))
+  test_helper.wait_until(fn() { connected_sockets(sockets) == 0 }, 1000, 10)
+  process.receive(messages, 0) |> should.be_error
+  process.receive(closed, 100) |> should.be_error
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
 pub fn socket_factory_crash_closes_sockets_and_recovers_test() -> Nil {
@@ -1248,6 +1731,143 @@ pub fn stop_drains_socket_actors_before_stopping_the_factory_test() -> Nil {
   test_helper.wait_until(fn() { !process.is_alive(factory) }, 2000, 10)
   process.is_alive(factory) |> should.be_false
   beryl.app_socket_factory_pid(sockets) |> should.be_error
+}
+
+/// Regression #759: the last actor's terminal signal must not overtake its
+/// accepted teardown outputs, even when all three wait in the router queue.
+pub fn stop_drains_last_socket_broadcasts_before_completion_test() -> Nil {
+  use <- unitest.tag("serial")
+  list.each([False, True], check_last_socket_broadcast_drain)
+}
+
+fn check_last_socket_broadcast_drain(public_stop: Bool) -> Nil {
+  use <- test_helper.with_isolated_caller(10_000)
+  let gate = new_gate()
+  let entered = process.new_subject()
+  let actor_started = process.new_subject()
+  let transport_closed = process.new_subject()
+  let topic = "room:last-socket-teardown"
+  let assert Ok(instance) =
+    pubsub.start(pubsub.config_with_scope("last_socket_teardown_regression_759"))
+  let subscriber = pubsub.subscriber(instance)
+  pubsub.join(subscriber, topic) |> should.equal(Ok(Nil))
+  let assert Ok(#(sockets, specification)) =
+    beryl.supervised(
+      beryl.config(wire.phoenix_codec()) |> beryl.with_pubsub(instance),
+      init: fn(_info: socket.ConnectInfo(Nil)) {
+        process.send(actor_started, process.self())
+        #(Nil, [])
+      },
+      update: fn(model, input) {
+        case input {
+          Join(_, _, ref) -> Next(model, [AcceptJoin(ref, None)])
+          socket.Closed(closed_topic, reason) -> {
+            process.send(entered, #(closed_topic, reason))
+            wait_for_gate(gate)
+            Next(model, [
+              Broadcast(topic, "first", json.string("one")),
+              Broadcast(topic, "second", json.string("two")),
+              Broadcast(topic, "third", json.string("three")),
+            ])
+          }
+          socket.Message(..) | socket.Binary(..) | socket.Info(..) ->
+            Next(model, [])
+        }
+      },
+    )
+  // Direct Stop bypasses the lifecycle owner's intentional-stop bookkeeping.
+  // Do not restart this fixture when that owner observes subtree shutdown.
+  let assert Ok(root) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(supervision.restart(
+      specification,
+      supervision.Temporary,
+    ))
+    |> static_supervisor.start()
+  let frames =
+    app_test_helper.connect_with_close(sockets, "last", fn() {
+      process.send(transport_closed, Nil)
+    })
+  let assert Ok(socket_actor) = process.receive(actor_started, 1000)
+  let actor_monitor = process.monitor(socket_actor)
+  app_test_helper.join_ok(sockets, frames, "last", topic, "jr-last", "r-last")
+  let router = app_test_helper.runtime_pid(sockets)
+  let router_monitor = process.monitor(router)
+  let factory = socket_factory_pid(sockets)
+  let factory_monitor = process.monitor(factory)
+  let queue = router_queue(router)
+  let reply = process.new_subject()
+  let public_reply = process.new_subject()
+  let selector =
+    process.new_selector()
+    |> pubsub.selecting(subscriber, fn(message) {
+      TeardownBroadcast(
+        message.topic,
+        message.event,
+        json.to_string(message.payload),
+      )
+    })
+    |> process.select_map(reply, StopReply)
+    |> process.select_map(public_reply, PublicStopReply)
+
+  case public_stop {
+    True -> {
+      let _stopper =
+        process.spawn(fn() { process.send(public_reply, beryl.stop(sockets)) })
+      Nil
+    }
+    False ->
+      work_queue.send(queue, runtime.Stop(reply)) |> should.equal(Ok(Nil))
+  }
+  process.receive(entered, 1000)
+  |> should.equal(Ok(#(topic, socket.Shutdown)))
+  with_suspended(router, fn() {
+    let assert Ok(baseline) = work_queue.snapshot(queue)
+    // The already-dequeued Stop may still hold its credit until the next turn.
+    list.contains([0, 1], baseline.items) |> should.be_true
+    release_gate(gate)
+    let assert Ok(process.ProcessDown(monitor, pid, _)) =
+      process.new_selector()
+      |> process.select_specific_monitor(actor_monitor, fn(down) { down })
+      |> process.selector_receive(1000)
+    monitor |> should.equal(actor_monitor)
+    pid |> should.equal(socket_actor)
+    process.demonitor_process(actor_monitor)
+    let assert Ok(queued) = work_queue.snapshot(queue)
+    queued.items |> should.equal(baseline.items + 3)
+    queued.rejected |> should.equal(baseline.rejected)
+    process.selector_receive(selector, 0) |> should.be_error
+  })
+
+  // One selector preserves the router's send order across raw PubSub messages
+  // and the completion subject; separate receives could skip an early reply.
+  list.each(
+    [#("first", "\"one\""), #("second", "\"two\""), #("third", "\"three\"")],
+    fn(expected) {
+      process.selector_receive(selector, 1000)
+      |> should.equal(Ok(TeardownBroadcast(topic, expected.0, expected.1)))
+    },
+  )
+  let expected_completion = case public_stop {
+    True -> PublicStopReply(Ok(Nil))
+    False -> StopReply(app_supervisor.StopCompleted)
+  }
+  process.selector_receive(selector, 1000)
+  |> should.equal(Ok(expected_completion))
+  process.selector_receive(selector, 0) |> should.be_error
+  process.receive(transport_closed, 1000) |> should.equal(Ok(Nil))
+  list.each([router_monitor, factory_monitor], fn(monitor) {
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(1000)
+    |> should.be_ok
+    process.demonitor_process(monitor)
+  })
+  // Public completion cannot be requested after this direct internal stop:
+  // its runtime is gone. Explicitly clean up the non-restarting fixture root.
+  beryl.stop(sockets) |> should.equal(Error(beryl.NotRunning))
+  pubsub.leave(subscriber, topic) |> should.equal(Ok(Nil))
+  kill_connection(root.pid)
 }
 
 // ── transport close during `Booting` discards init effects (ADR 0005) ──────

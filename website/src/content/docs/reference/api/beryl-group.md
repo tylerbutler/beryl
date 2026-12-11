@@ -1,6 +1,6 @@
 ---
 title: "beryl/group"
-description: "Topic groups"
+description: "Named channel groups for fanning out broadcasts across sets of topics."
 tableOfContents:
   minHeadingLevel: 2
   maxHeadingLevel: 2
@@ -14,26 +14,47 @@ tableOfContents:
 
 <div class="api-reference-marker" aria-hidden="true"></div>
 
-Topic groups
+Named channel groups for fanning out broadcasts across sets of topics.
 
- Groups organize topics for broadcasts to several topics at once, such as
- every channel in a team or a system-wide notification.
+ Start a group registry under an OTP supervisor with `supervised` or
+ `supervised_with_config`, manage memberships with `create`, `delete`,
+ `add`, `remove`, `topics`, and `list_groups`, and broadcast to all topics
+ in a group with `broadcast`.
 
  Groups are independent of the beryl runtime and run under your
  application's supervision tree.
 
+ `Groups` handles are bound to the BEAM node where they were created; calls
+ made from another node return `Error(GroupCallFailed(CallUnavailable))`.
+
  ## Example
 
  ```gleam
- let #(groups, groups_specification) = group.child_spec()
- let assert Ok(_root) =
-   static_supervisor.new(static_supervisor.OneForOne)
-   |> static_supervisor.add(groups_specification)
-   |> static_supervisor.start()
- let assert Ok(Nil) = group.create(groups, "team:engineering")
- let assert Ok(Nil) = group.add(groups, "team:engineering", "room:frontend")
- let assert Ok(Nil) = group.add(groups, "team:engineering", "room:backend")
- group.broadcast(groups, channels, "team:engineering", "announce", payload)
+ import beryl
+ import beryl/group
+ import gleam/json
+ import gleam/otp/static_supervisor
+
+ pub fn announce(sockets: beryl.Sockets) -> Nil {
+   let #(groups, groups_spec) = group.supervised()
+   let assert Ok(_sup) =
+     static_supervisor.new(static_supervisor.OneForOne)
+     |> static_supervisor.add(groups_spec)
+     |> static_supervisor.start()
+
+   let assert Ok(Nil) = group.create(groups, "public")
+   let assert Ok(Nil) = group.add(groups, "public", "room:general")
+   let assert Ok(Nil) = group.add(groups, "public", "room:random")
+   let assert Ok(Nil) =
+     group.broadcast(
+       groups,
+       sockets,
+       "public",
+       "announcement",
+       json.object([#("text", json.string("Welcome"))]),
+     )
+   Nil
+ }
  ```
 
 <nav class="api-symbol-index" aria-label="Module contents">
@@ -52,13 +73,13 @@ Topic groups
   <ul>
 <li><a href="#api-function-add"><code>add</code></a></li>
 <li><a href="#api-function-broadcast"><code>broadcast</code></a></li>
-<li><a href="#api-function-child_spec"><code>child_spec</code></a></li>
-<li><a href="#api-function-child_spec_with_config"><code>child_spec_with_config</code></a></li>
 <li><a href="#api-function-create"><code>create</code></a></li>
 <li><a href="#api-function-default_config"><code>default_config</code></a></li>
 <li><a href="#api-function-delete"><code>delete</code></a></li>
 <li><a href="#api-function-list_groups"><code>list_groups</code></a></li>
 <li><a href="#api-function-remove"><code>remove</code></a></li>
+<li><a href="#api-function-supervised"><code>supervised</code></a></li>
+<li><a href="#api-function-supervised_with_config"><code>supervised_with_config</code></a></li>
 <li><a href="#api-function-topics"><code>topics</code></a></li>
 <li><a href="#api-function-with_call_timeout"><code>with_call_timeout</code></a></li>
   </ul>
@@ -76,6 +97,8 @@ pub type BroadcastError {
   GroupLookupFailed(GroupError)
   BroadcastRejected(
     admitted_topics: Int,
+    rejected_topic: String,
+    remaining_topics: List(String),
     reason: overload.AdmissionError
   )
 }
@@ -85,16 +108,28 @@ A group lookup or one topic's local broadcast admission failed.
 
 #### Constructors
 
+##### `GroupLookupFailed`
+
+```gleam
+GroupLookupFailed(GroupError)
+```
+
+Fetching the group's topics failed before broadcasting began.
+
 ##### `BroadcastRejected`
 
 ```gleam
 BroadcastRejected(
   admitted_topics: Int,
+  rejected_topic: String,
+  remaining_topics: List(String),
   reason: overload.AdmissionError
 )
 ```
 
-Earlier topics were admitted; the failing topic and later topics were not.
+Earlier topics were admitted to the router, not necessarily received by clients.
+ The rejected topic and remaining topics were not admitted. `remaining_topics`
+ preserves the original traversal order and excludes `rejected_topic`.
 
 <div class="api-entry-anchor" id="api-type-config" aria-hidden="true"></div>
 
@@ -104,9 +139,9 @@ Earlier topics were admitted; the failing topic and later topics were not.
 pub type Config
 ```
 
-Configuration for starting a groups actor.
+Opaque configuration for a `Groups` registry handle.
 
- Build configs with `default_config` and the `with_*` functions.
+ Construct with `default_config` and adjust with `with_call_timeout`.
 
 <div class="api-entry-anchor" id="api-type-grouperror" aria-hidden="true"></div>
 
@@ -120,7 +155,7 @@ pub type GroupError {
 }
 ```
 
-Errors from group operations.
+Errors returned by group registry management operations.
 
 #### Constructors
 
@@ -130,7 +165,7 @@ Errors from group operations.
 GroupAlreadyExists(name: String)
 ```
 
-The group already exists.
+A group with `name` already exists.
 
 ##### `GroupNotFound`
 
@@ -138,7 +173,7 @@ The group already exists.
 GroupNotFound(name: String)
 ```
 
-The group was not found.
+No group with `name` exists.
 
 ##### `GroupCallFailed`
 
@@ -146,7 +181,7 @@ The group was not found.
 GroupCallFailed(error.CallError)
 ```
 
-The actor was unavailable, exited, or did not reply in time.
+The timeout was invalid, or the actor was unavailable, exited, or did not reply in time.
 
 <div class="api-entry-anchor" id="api-type-groups" aria-hidden="true"></div>
 
@@ -163,7 +198,7 @@ A running groups instance.
 
  #### Node affinity
 
- The stable registered subject is resolved on the caller's node. Keep a
+ The handle's origin is checked before resolving its registered subject. Keep a
  `Groups` handle on the node where its child specification runs. Calls from
  another BEAM node cannot reach the owning actor. All public operations,
  including `broadcast`, return a typed call failure if the actor is
@@ -177,7 +212,7 @@ A running groups instance.
 pub type Message
 ```
 
-Messages that the groups actor handles.
+Opaque message type handled by the supervised `Groups` actor.
 
 ## Functions
 
@@ -217,35 +252,34 @@ Broadcast a message to all topics in a group.
  This function sends the message to each topic through `beryl.broadcast`.
  The groups actor performs the topic lookup. The caller performs the
  fan-out. A missing group returns `GroupLookupFailed`. On admission failure,
- `BroadcastRejected` reports the number of earlier topics admitted. Those
- admissions remain valid; fan-out is not transactional.
+ `BroadcastRejected` reports the number of earlier topics admitted, the rejected
+ topic, and the not-yet-attempted topics from the original traversal. Those
+ earlier admissions remain valid; fan-out is not transactional. To retry only
+ the remainder, call `beryl.broadcast` for `[rejected_topic, ..remaining_topics]`
+ with the same event and payload. Do not look up the group again: its membership
+ may have changed, and retrying the full group can duplicate earlier admissions.
+
+ Success means router admission, not receipt by clients. An empty group succeeds.
 
  Actor-call failures are returned inside `GroupLookupFailed`.
 
-<div class="api-entry-anchor" id="api-function-child_spec" aria-hidden="true"></div>
+ #### Examples
 
-### `child_spec`
+ ```gleam
+ import beryl/group
+ import gleam/json
 
-```gleam
-pub fn child_spec() -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
-```
-
-Build the supervised groups actor with the default configuration.
-
- Add the returned child specification to your application's supervisor.
- The returned handle is name-backed, so it reaches the replacement actor
- after a supervised restart. Group definitions are in-memory state and are
- reset by a restart.
-
-<div class="api-entry-anchor" id="api-function-child_spec_with_config" aria-hidden="true"></div>
-
-### `child_spec_with_config`
-
-```gleam
-pub fn child_spec_with_config(Config) -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
-```
-
-Build the supervised groups actor with a custom configuration.
+ let assert Ok(Nil) = group.create(groups, "alerts")
+ let assert Ok(Nil) = group.add(groups, "alerts", "room:ops")
+ let assert Ok(Nil) =
+   group.broadcast(
+     groups,
+     sockets,
+     "alerts",
+     "notice",
+     json.object([#("severity", json.string("high"))]),
+   )
+ ```
 
 <div class="api-entry-anchor" id="api-function-create" aria-hidden="true"></div>
 
@@ -271,7 +305,7 @@ Create a named group.
 pub fn default_config() -> Config
 ```
 
-Build a groups configuration with a 5-second actor call timeout.
+Returns the default `Groups` configuration with a `5000` ms call timeout.
 
 <div class="api-entry-anchor" id="api-function-delete" aria-hidden="true"></div>
 
@@ -319,6 +353,47 @@ Remove a topic from a group.
  Returns `GroupCallFailed` if the actor is unavailable or does not reply within the
  configured call timeout (5 seconds by default).
 
+<div class="api-entry-anchor" id="api-function-supervised" aria-hidden="true"></div>
+
+### `supervised`
+
+```gleam
+pub fn supervised() -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
+```
+
+Build the supervised groups actor with the default configuration.
+
+ Add the returned child specification to your application's supervisor.
+ The returned handle is name-backed, so it reaches the replacement actor
+ after a supervised restart. Group definitions are in-memory state and are
+ reset by a restart.
+
+ #### Examples
+
+ ```gleam
+ import beryl/group
+ import gleam/otp/static_supervisor
+
+ let #(groups, groups_spec) = group.supervised()
+ let assert Ok(_supervisor) =
+   static_supervisor.new(static_supervisor.OneForOne)
+   |> static_supervisor.add(groups_spec)
+   |> static_supervisor.start()
+ ```
+
+<div class="api-entry-anchor" id="api-function-supervised_with_config" aria-hidden="true"></div>
+
+### `supervised_with_config`
+
+```gleam
+pub fn supervised_with_config(Config) -> #(Groups, supervision.ChildSpecification(process.Subject(Message)))
+```
+
+Builds a `Groups` handle and OTP worker child specification using `config`.
+
+ The handle resolves the actor by a freshly generated process name, so it
+ remains valid across supervisor restarts on the same node.
+
 <div class="api-entry-anchor" id="api-function-topics" aria-hidden="true"></div>
 
 ### `topics`
@@ -352,3 +427,7 @@ Set the timeout for synchronous group operations, in milliseconds.
  `list_groups`. These functions return `GroupCallFailed` if no reply arrives
  in time. The caller retains no monitor and receives no late reply.
  A timed-out mutation may still be applied.
+
+ The supported range is 1..4_294_967_295 ms. Other values are retained in
+ the configuration. Operations return `GroupCallFailed(CallInvalidTimeout(value))`
+ before constructing or sending a request.

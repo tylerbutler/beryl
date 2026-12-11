@@ -1,14 +1,13 @@
 //// Shared helpers for the showcase channel tests.
 ////
 //// Every test runs the **deployed** handler table — `showcase.handlers`,
-//// the same list `showcase.main` registers — on a real socket system, and
+//// the same list the server registers — on a real socket system, and
 //// drives it through beryl's public transport SPI (`beryl/transport`):
 //// connect, decode a Phoenix frame in the caller, route it, disconnect.
 //// So these assertions are made on the frames a browser would receive.
 
 import beryl
 import beryl/channel
-import beryl/group
 import beryl/socket
 import beryl/transport
 import beryl/wire
@@ -52,7 +51,7 @@ pub fn start(_replica: String) -> System {
 /// Start the deployed handlers with test-specific runtime limits.
 pub fn start_with_config(config: beryl.Config) -> System {
   let assert Ok(presence_tracker) = session_presence.start()
-  let #(groups, groups_specification) = group.child_spec()
+  let #(groups, groups_specification) = showcase.public_rooms()
   let assert Ok(store) = document_store.start()
   let assert Ok(broadcast_hub) = hub.start()
   let secret = auth.new_secret()
@@ -66,7 +65,7 @@ pub fn start_with_config(config: beryl.Config) -> System {
     ))
 
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       config,
       handlers: showcase.handlers(showcase.Dependencies(
         presence: presence_tracker,
@@ -84,9 +83,6 @@ pub fn start_with_config(config: beryl.Config) -> System {
     |> static_supervisor.add(groups_specification)
     |> static_supervisor.add(specification)
     |> static_supervisor.start()
-  let assert Ok(_) = group.create(groups, "public")
-  let assert Ok(_) = group.add(groups, "public", "room:general")
-  let assert Ok(_) = group.add(groups, "public", "room:random")
 
   System(sockets: sockets, secret: secret, presence: presence_tracker)
 }
@@ -162,10 +158,10 @@ pub fn leave(
   system: System,
   socket_id: String,
   topic: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
 ) -> Nil {
-  frame(system, socket_id, join_ref, ref, topic, "phx_leave", "{}")
+  frame(system, socket_id, join_reference, ref, topic, "phx_leave", "{}")
 }
 
 /// Send a client event that asks for a reply.
@@ -198,7 +194,7 @@ pub fn push_refless(
 fn frame(
   system: System,
   socket_id: String,
-  join_ref: String,
+  join_reference: String,
   ref: String,
   topic: String,
   event: String,
@@ -208,7 +204,7 @@ fn frame(
     system,
     socket_id,
     "[\""
-      <> join_ref
+      <> join_reference
       <> "\",\""
       <> ref
       <> "\",\""
@@ -222,20 +218,20 @@ fn frame(
 }
 
 /// Receive the next frame, failing after 500ms.
-pub fn recv(frames: Frames) -> String {
+pub fn receive(frames: Frames) -> String {
   let assert Ok(sent) = process.receive(frames, 500) as "a frame was sent"
   sent
 }
 
 /// Receive frames until one contains every fragment, returning the frames
 /// consumed on the way (the match last).
-pub fn recv_until(frames: Frames, fragments: List(String)) -> List(String) {
+pub fn receive_until(frames: Frames, fragments: List(String)) -> List(String) {
   drain(frames, fragments, [])
 }
 
 /// Receive frames until one contains every fragment, returning that frame.
 pub fn expect(frames: Frames, fragments: List(String)) -> String {
-  let assert Ok(matched) = list.last(recv_until(frames, fragments))
+  let assert Ok(matched) = list.last(receive_until(frames, fragments))
     as "a matching frame was sent"
   matched
 }
@@ -269,7 +265,7 @@ fn drain(
   fragments: List(String),
   seen: List(String),
 ) -> List(String) {
-  let next = recv(frames)
+  let next = receive(frames)
   let seen = list.append(seen, [next])
   case contains(next, fragments) {
     True -> seen

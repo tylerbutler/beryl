@@ -16,11 +16,11 @@ import gleeunit/should
 
 fn start() -> #(beryl.Sockets, session_presence.Tracker) {
   let assert Ok(presence) = session_presence.start()
-  let #(groups, groups_specification) = group.child_spec()
+  let #(groups, groups_specification) = group.supervised()
   let assert Ok(hub) = broadcast_hub.start()
   let context = app.Context(presence: presence, groups: groups, hub: hub)
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: app.handlers(context),
     )
@@ -65,7 +65,7 @@ fn route(sockets: beryl.Sockets, socket_id: String, frame: String) -> Nil {
   |> should.equal(Ok(Nil))
 }
 
-fn recv(frames: process.Subject(String)) -> String {
+fn receive(frames: process.Subject(String)) -> String {
   let assert Ok(frame) = process.receive(frames, 500)
   frame
 }
@@ -75,7 +75,7 @@ pub fn lobby_join_is_accepted_test() -> Nil {
   let frames = connect(sockets, "lobby-socket")
   route(sockets, "lobby-socket", "[\"jr-1\",\"r-1\",\"lobby\",\"phx_join\",{}]")
 
-  recv(frames) |> string.contains("\"status\":\"ok\"") |> should.be_true
+  receive(frames) |> string.contains("\"status\":\"ok\"") |> should.be_true
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
@@ -88,7 +88,7 @@ pub fn unrelated_topic_is_rejected_test() -> Nil {
     "[\"jr-1\",\"r-1\",\"notifications:alice\",\"phx_join\",{}]",
   )
 
-  recv(frames)
+  receive(frames)
   |> string.contains("\"reason\":\"unmatched topic\"")
   |> should.be_true
   beryl.stop(sockets) |> should.equal(Ok(Nil))
@@ -98,7 +98,7 @@ pub fn accepted_room_join_tracks_presence_and_updates_lobby_test() -> Nil {
   let #(sockets, presence) = start()
   let lobby = connect(sockets, "lobby-socket")
   route(sockets, "lobby-socket", "[\"jr-l\",\"r-l\",\"lobby\",\"phx_join\",{}]")
-  let _lobby_join = recv(lobby)
+  let _lobby_join = receive(lobby)
 
   let room = connect(sockets, "room-socket")
   route(
@@ -107,9 +107,9 @@ pub fn accepted_room_join_tracks_presence_and_updates_lobby_test() -> Nil {
     "[\"jr-r\",\"r-r\",\"room:general\",\"phx_join\",{\"username\":\"Alice\"}]",
   )
 
-  recv(room) |> string.contains("\"status\":\"ok\"") |> should.be_true
-  recv(room) |> string.contains("\"new_msg\"") |> should.be_true
-  recv(lobby) |> string.contains("\"rooms_changed\"") |> should.be_true
+  receive(room) |> string.contains("\"status\":\"ok\"") |> should.be_true
+  receive(room) |> string.contains("\"new_msg\"") |> should.be_true
+  receive(lobby) |> string.contains("\"rooms_changed\"") |> should.be_true
   session_presence.count(presence, "room:general") |> should.equal(1)
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
@@ -123,18 +123,32 @@ pub fn missing_room_is_rejected_test() -> Nil {
     "[\"jr-r\",\"r-r\",\"room:missing\",\"phx_join\",{}]",
   )
 
-  recv(frames) |> string.contains("Room not found") |> should.be_true
+  receive(frames) |> string.contains("Room not found") |> should.be_true
   session_presence.count(presence, "room:missing") |> should.equal(0)
+  route(
+    sockets,
+    "room-socket",
+    "[\"jr-2\",\"r-2\",\"room:a:b\",\"phx_join\",{}]",
+  )
+  receive(frames) |> string.contains("Room not found: a:b") |> should.be_true
+  route(
+    sockets,
+    "room-socket",
+    "[\"jr-3\",\"r-3\",\"room:\u{0301}x\",\"phx_join\",{}]",
+  )
+  receive(frames)
+  |> string.contains("Room not found: \u{0301}x")
+  |> should.be_true
   beryl.stop(sockets) |> should.equal(Ok(Nil))
 }
 
 pub fn unavailable_groups_reject_join_as_service_failure_test() -> Nil {
-  let #(groups, _unstarted_specification) = group.child_spec()
+  let #(groups, _unstarted_specification) = group.supervised()
   let assert Ok(presence) = session_presence.start()
   let assert Ok(hub) = broadcast_hub.start()
   let context = app.Context(presence: presence, groups: groups, hub: hub)
   let assert Ok(#(sockets, specification)) =
-    channel.child_spec(
+    channel.supervised(
       beryl.config(wire.phoenix_codec()),
       handlers: app.handlers(context),
     )
@@ -149,7 +163,7 @@ pub fn unavailable_groups_reject_join_as_service_failure_test() -> Nil {
     "[\"jr-r\",\"r-r\",\"room:general\",\"phx_join\",{}]",
   )
 
-  let reply = recv(frames)
+  let reply = receive(frames)
   reply |> string.contains("\"status\":\"error\"") |> should.be_true
   reply |> string.contains("\"code\":503") |> should.be_true
   reply |> string.contains("Room lookup unavailable") |> should.be_true

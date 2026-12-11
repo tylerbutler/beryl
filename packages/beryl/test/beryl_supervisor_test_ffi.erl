@@ -3,7 +3,9 @@
          only_active_child/1,
          gate_new/0, gate_wait/1, gate_release/1,
          with_suspended_subtree/2,
-         connection_limit_checkpoint_heir/1]).
+         connection_limit_checkpoint_table/1,
+         connection_limit_checkpoint_heir/1,
+         checkpoint_manager_sync/1]).
 
 %% Extract the process that will receive messages for a subject.
 %% For named subjects, the name is registered with the process.
@@ -52,15 +54,46 @@ only_active_child(Pid) ->
         _ -> {error, nil}
     end.
 
-connection_limit_checkpoint_heir(Limiter) ->
-    Heirs = [ets:info(Table, heir)
-             || Table <- ets:all(),
-                ets:info(Table, name) =:= beryl_connection_limit_state,
-                ets:info(Table, owner) =:= Limiter],
-    case [Heir || Heir <- Heirs, is_pid(Heir)] of
-        [Heir] -> {ok, Heir};
+%% Resolve the native ETS identity owned by this limiter with a live heir.
+%% Neither the table's label nor its contents participate in discovery.
+connection_limit_checkpoint_table(Limiter) ->
+    case [Table || Table <- ets:all(),
+                   checkpoint_table_matches(Table, Limiter)] of
+        [Table] -> {ok, Table};
         _ -> {error, nil}
     end.
+
+checkpoint_table_matches(Table, Limiter) ->
+    try ets:info(Table) of
+        undefined -> false;
+        Metadata ->
+            case {proplists:get_value(owner, Metadata),
+                  proplists:get_value(heir, Metadata)} of
+                {Limiter, Heir} when is_pid(Heir) ->
+                    erlang:is_process_alive(Heir);
+                _ -> false
+            end
+    catch
+        error:badarg -> false
+    end.
+
+connection_limit_checkpoint_heir(Limiter) ->
+    case connection_limit_checkpoint_table(Limiter) of
+        {ok, Table} ->
+            try ets:info(Table, heir) of
+                Heir when is_pid(Heir) -> {ok, Heir};
+                _ -> {error, nil}
+            catch
+                error:badarg -> {error, nil}
+            end;
+        {error, nil} -> {error, nil}
+    end.
+
+%% Process earlier messages from this caller before returning. Keep the
+%% manager state private, and let OTP call failures fail the test.
+checkpoint_manager_sync(Manager) ->
+    _ = sys:get_state(Manager),
+    nil.
 
 gate_new() ->
     Gate = atomics:new(1, [{signed, false}]),
