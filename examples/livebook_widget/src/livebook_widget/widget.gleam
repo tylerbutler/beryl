@@ -236,11 +236,24 @@ fn handle_info(state: State, info: Info) -> channel.Next(State) {
         }
       }
     }
-    Watching(pending: pending, ..), ActorDown, _ ->
+    Watching(pending:, ready:, ..), ActorDown, _ -> {
+      let failed =
+        list.map(pending, fn(id) { init_action(state, id, False, json.null()) })
+      let actions = case ready {
+        True -> [
+          channel.push(
+            "event:" <> widget_ref,
+            widget_wire.unavailable(state.join_ref),
+          ),
+          ..failed
+        ]
+        False -> failed
+      }
       channel.next(
         State(..state, registration: Unavailable, downloading: False),
-        list.map(pending, fn(id) { init_action(state, id, False, json.null()) }),
+        actions,
       )
+    }
     _, _, _ -> channel.stay(state)
   }
 }

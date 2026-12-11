@@ -53,3 +53,27 @@ test("the pinned Livebook client initializes and downloads a scoped binary push"
     joinRef, leave[1], "js_view", "phx_reply", { status: "ok", response: {} },
   ]);
 });
+
+test("the fixture page disables downloads when the actor is unavailable", async ({ page }) => {
+  let peer;
+  let joinRef;
+  await page.routeWebSocket("**/socket/websocket?*", (route) => {
+    peer = route;
+    const server = route.connectToServer();
+    route.onMessage((frame) => {
+      if (typeof frame === "string") {
+        const [scope, , topic, event] = JSON.parse(frame);
+        if (topic === "js_view" && event === "phx_join") joinRef = scope;
+      }
+      server.send(frame);
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Download" })).toBeEnabled();
+  peer.send(JSON.stringify([
+    joinRef, null, "js_view", "event:fixture-ref", { root: [["unavailable"], null] },
+  ]));
+  await expect(page.getByRole("status")).toHaveText("Widget unavailable");
+  await expect(page.getByRole("button", { name: "Download" })).toBeDisabled();
+});

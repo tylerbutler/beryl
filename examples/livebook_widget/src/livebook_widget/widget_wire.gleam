@@ -63,12 +63,21 @@ fn decode_text(raw: String) -> Result(codec.Inbound, codec.DecodeError) {
 
 /// Wrap a Livebook init payload for the fixture codec, not for the browser.
 pub fn init(join_ref: String, ok: Bool, data: json.Json) -> json.Json {
+  text(join_ref, json.array([ok], json.bool), data)
+}
+
+/// Signal that this example's fixture can no longer serve downloads.
+pub fn unavailable(join_ref: String) -> json.Json {
+  text(join_ref, json.array(["unavailable"], json.string), json.null())
+}
+
+fn text(join_ref: String, metadata: json.Json, data: json.Json) -> json.Json {
   json.object([
     #("join_ref", json.string(join_ref)),
     #(
       "text",
       json.object([
-        #("root", json.preprocessed_array([json.array([ok], json.bool), data])),
+        #("root", json.preprocessed_array([metadata, data])),
       ]),
     ),
   ])

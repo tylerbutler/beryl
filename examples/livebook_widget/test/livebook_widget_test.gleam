@@ -192,7 +192,7 @@ pub fn rejected_actor_down_retires_the_join_test() -> Nil {
   Nil
 }
 
-pub fn only_one_download_can_wait_for_the_fixture_test() -> Nil {
+pub fn actor_down_ends_the_pending_download_and_ignores_late_bytes_test() -> Nil {
   use <- isolated
   let session = start()
   join(session, "1")
@@ -211,6 +211,18 @@ pub fn only_one_download_can_wait_for_the_fixture_test() -> Nil {
     "[\"1\",\"4\",\"js_view\",\"phx_reply\",{\"status\":\"error\",\"response\":{\"reason\":\"widget download already pending\"}}]",
   )
   process.receive(session.requests, 0) |> should.equal(Error(Nil))
+
+  process.kill(session.actor)
+  expect_text(
+    session,
+    "[\"1\",null,\"js_view\",\"event:fixture-ref\",{\"root\":[[\"unavailable\"],null]}]",
+  )
+  widget.deliver(recipient, widget.DownloadReady(<<0, 255>>))
+  download(session, "5")
+  expect_text(
+    session,
+    "[\"1\",\"5\",\"js_view\",\"phx_reply\",{\"status\":\"error\",\"response\":{\"reason\":\"invalid widget event\"}}]",
+  )
   stop(session)
 }
 

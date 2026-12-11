@@ -21,8 +21,9 @@ and leave followed by a fresh join. The Playwright test checks the actual
 WebSocket frame and the bytes saved by Chromium. Run `gleam test` and
 `pnpm test` in this directory after installing Playwright's Chromium.
 
-If the fixture actor stops, the server stays up and the channel reports
-failed initialization. Restart the example to get a new fixture actor.
+If the fixture actor stops, the server stays up. The channel reports
+failed initialization or sends an example-specific `unavailable` event
+that disables downloads. Restart the example to get a new fixture actor.
 
 ## What beryl can send
 

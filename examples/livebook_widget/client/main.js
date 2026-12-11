@@ -21,7 +21,13 @@ channel.on(`init:${ref}:${id}`, (raw) => {
 });
 
 channel.on(`event:${ref}`, (raw) => {
-  const [[event], [info, bytes]] = transportDecode(raw);
+  const [[event], data] = transportDecode(raw);
+  if (event === "unavailable") {
+    download.disabled = true;
+    status.textContent = "Widget unavailable";
+    return;
+  }
+  const [info, bytes] = data;
   if (event !== "download_content" || !(bytes instanceof ArrayBuffer) || Object.keys(info).length !== 0) {
     throw new Error("Expected an annotated binary download");
   }
