@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "demo": "node demo.js",
     "test": "playwright test"
   },
-  "devDependencies": {
+  "dependencies": {
     "phoenix": "1.8.16"
   }
 }

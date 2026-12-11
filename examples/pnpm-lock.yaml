@@ -188,7 +188,7 @@ importers:
         version: 1.64.1
 
   firmware_stream:
-    devDependencies:
+    dependencies:
       phoenix:
         specifier: 1.8.16
         version: 1.8.16

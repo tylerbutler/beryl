@@ -4,13 +4,35 @@ This loopback fixture exercises device access revocation on a Phoenix Channels
 socket. The fixture user starts with access to `device:alpha` and `device:beta`.
 It uses synthetic events, not real devices or firmware.
 
-Run `gleam run` from this directory. Point the official `phoenix` JavaScript
-client at `ws://127.0.0.1:8106/events-socket` with the socket parameter
-`token: "firmware-fixture"`. Use one `Socket` to join both device topics. The
-client appends `/websocket` to the endpoint. Listen for `firmware_update` and
-register `onClose` on each channel.
+## Run the demo
 
-Use a separate shell to publish fixture progress and revoke access:
+Use Node.js 22 or later. From the repository root, install the JavaScript
+dependencies and start the server:
+
+```sh
+pnpm -C examples install
+cd examples/firmware_stream
+gleam run
+```
+
+From the repository root in another terminal, run the included Phoenix client:
+
+```sh
+pnpm -C examples/firmware_stream demo
+```
+
+It joins both devices, prints progress for each, revokes alpha, and shows beta
+still receiving progress over the same connection. It then tries to rejoin alpha
+and prints `unauthorized`. Restart the server before running the demo again to
+restore both grants.
+
+## Drive the stream manually
+
+Point an official `phoenix` JavaScript client at
+`ws://127.0.0.1:8106/events-socket` with the socket parameter
+`token: "firmware-fixture"`. The client appends `/websocket` to the endpoint.
+Join both device topics on one `Socket`, listen for `firmware_update`, and
+register `onClose` on each channel. Publish fixture progress and revoke access:
 
 ```sh
 curl -fsS -X POST -H 'Authorization: Bearer firmware-fixture' \
@@ -34,7 +56,7 @@ but the channel may not have closed. A frame already authorized or handed to
 the transport can still arrive. The registry removes subscriptions on graceful
 termination or monitored worker exit.
 
-Run `gleam test` for the queue-admission tests and
+Run `gleam test` from this directory for the queue-admission tests and
 `pnpm -C examples/firmware_stream test` from the repository root for the
 WebSocket test. The WebSocket test runs the stock npm client on Node 22 or
 later and starts the fixture itself.
