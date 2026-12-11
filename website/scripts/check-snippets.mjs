@@ -4,7 +4,7 @@
 // the hand-written pages under website/src/content/docs (the
 // generated reference/api pages are skipped — they hold signature fragments,
 // not code), the ```gleam fences in each packages/*/README.md, and the
-// ```gleam blocks inside `///` doc comments in packages/*/src.
+// ```gleam blocks inside `///` and `////` doc comments in packages/*/src.
 //
 // Complete quick starts compile verbatim before the partial examples below.
 // Every partial snippet on one page shares that page's scope, the way a reader reads
@@ -150,12 +150,12 @@ export function quickStartSource(file, text, moduleComment = false) {
 	return { file, blocks, strict: true };
 }
 
-// Pulls the fenced blocks out of `///` doc comments, mapping each back to its
-// line in the .gleam file.
+// Pulls the fenced blocks out of `///` and `////` doc comments, mapping each
+// back to its line in the .gleam file.
 export function docCommentBlocks(text) {
 	const lines = text.split("\n");
 	const stripped = lines.map((line) => {
-		const match = /^\s*\/\/\/(?!\/) ?(.*)$/.exec(line);
+		const match = /^\s*\/\/\/\/? ?(.*)$/.exec(line);
 		return match === null ? null : match[1];
 	});
 	const blocks = [];

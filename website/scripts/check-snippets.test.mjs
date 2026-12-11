@@ -57,11 +57,15 @@ test("missing, skipped, duplicate, or unclosed quick starts fail", () => {
 	}
 });
 
-test("function doc extraction excludes module comments and retains line numbers", () => {
+test("doc extraction includes module and function comments with line numbers", () => {
 	assert.deepEqual(docCommentBlocks([
 		"//// ```gleam", "//// module_example()", "//// ```",
 		"/// ```gleam", "/// function_example()", "/// ```",
-	].join("\n")), [{ line: 4, code: "function_example()" }]);
+		"// ```gleam", "// plain_comment()", "// ```",
+	].join("\n")), [
+		{ line: 1, code: "module_example()" },
+		{ line: 4, code: "function_example()" },
+	]);
 });
 
 test("gleam fences with a title are still checked", () => {
