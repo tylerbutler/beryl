@@ -1,9 +1,0 @@
-package = "beryl"
-kind = "Performance"
-body = '''
-#### Portable channel lookups and recovery avoid repeated scans.
-
-beryl uses private indices for channel and reply lookups and a counter for
-pending joins. Snapshot recovery validates memberships and replies without
-nested scans. Public APIs, snapshot data, and protocol behavior are unchanged.
-'''

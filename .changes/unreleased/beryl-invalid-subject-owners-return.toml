@@ -1,7 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = """
-#### Invalid subject owners return an unavailable result.
-
-Actor calls and internal sends reject remote PIDs and non-PID owners without
-raising an exception. Local and named subjects keep their existing behavior."""
