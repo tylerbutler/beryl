@@ -1,0 +1,12 @@
+{
+  "name": "firmware_stream",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "node demo.js",
+    "test": "playwright test"
+  },
+  "dependencies": {
+    "phoenix": "1.8.16"
+  }
+}
