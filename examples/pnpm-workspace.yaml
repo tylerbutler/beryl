@@ -4,6 +4,7 @@ packages:
   - collab_docs
   - lustre_presence
   - showcase
+  - livebook_widget
   - portable_channels
 allowBuilds:
   esbuild: true
