@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Added"
+body = '''
+#### WebSocket compression requires explicit opt-in.
+
+Mist and Ewe decline compression offers by default. Use
+`server.with_compression` on the transport configuration if your application
+needs to negotiate compression.
+'''

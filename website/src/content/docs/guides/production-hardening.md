@@ -37,14 +37,17 @@ Even without custom limits, beryl enforces:
   messages with a stale `join_ref` are dropped.
 - **Heartbeat eviction**: sockets that stop sending heartbeats are evicted and
   their connections closed (60 s window by default, `with_heartbeat`).
+- **Compression declined**: Mist and Ewe decline `permessage-deflate` offers
+  unless you add `server.with_compression` to the transport configuration.
+  Clients can complete the handshake without compression.
 
 ## Limit frame size at an edge proxy
 
-beryl's frame-size check caps decoding and routing work, not transport memory.
-Because the WebSocket transport buffers and assembles each frame before beryl
-measures it, a hostile client can exhaust node memory either by declaring a
-large payload length and trickling the body in slowly, or by sending many
-fragmented continuation frames that collect in one buffer.
+beryl checks size after the transport assembles and, if enabled, decompresses
+the message. This check caps decoding and routing work, not transport memory.
+Mist has no pre-buffer size cap: even without compression, a large payload
+sent slowly or accumulated fragments can exhaust node memory before beryl
+receives the message.
 
 Rate limits cannot stop this because `with_frame_rate` and `with_message_rate`
 run only after frame assembly, and per-IP connection limits do not cap memory
@@ -58,6 +61,33 @@ configure both:
 
 That way the proxy rejects oversized payloads before the BEAM node buffers
 them, leaving beryl's check as a second safeguard on message processing cost.
+
+### Accept compression risk only when needed
+
+Keep the default compression policy unless your application needs compression.
+To allow negotiation when a client offers `permessage-deflate`, use:
+
+```gleam
+let websocket_config =
+  server.default_config("/socket/websocket")
+  |> server.with_compression
+```
+
+:::caution[Opt-in accepts inflation risk]
+Mist 6.0.3 / gramps 6.0.1 inflate payloads without an output cap. A client can
+force large allocations before beryl's post-assembly inbound size check runs.
+That check limits decoding and routing work, not decompressed transport memory.
+
+Ewe 9.0.0 / websocks 4.0.1 have dependency-level defaults of 16 MiB per frame
+and 64 MiB per message, with limited inflation. These limits are separate from
+beryl's configured inbound limit and are not a total-memory guarantee.
+:::
+
+Check whether your proxy enforces limits on decompressed messages as well as
+wire bytes. A wire-byte cap alone does not bound inflation. Keep limits for
+uncompressed streamed and fragmented messages even when compression is off.
+See [WebSocket compression](/guides/websocket/#websocket-compression) for
+adapter behavior and the Ewe compatibility constraint.
 
 ## Choose initial limits
 

@@ -22,6 +22,11 @@ WebSocket transport adapter connecting Mist servers to beryl.
  underlying Glisten socket on runtime-initiated force close and extracts
  peer IP addresses from `mist.get_connection_info`.
 
+ Compression is declined by default. `server.with_compression` explicitly
+ allows negotiation, accepting unbounded inflation in Mist 6.0.3 /
+ gramps 6.0.1 before beryl's inbound size check. Neither that check nor
+ disabling compression bounds streamed or fragmented transport buffering.
+
  The default origin policy, `beryl/transport/origin.SameAuthority`,
  compares host and explicit port, ignores scheme, and admits requests
  without `Origin`. It does not normalize default ports or trust

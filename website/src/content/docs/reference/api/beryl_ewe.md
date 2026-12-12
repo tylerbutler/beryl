@@ -32,6 +32,17 @@ WebSocket transport adapter connecting Ewe servers to beryl.
  handler API, so an integrator can run beryl sockets on either web server
  by choosing the matching transport package.
 
+ WebSocket compression is declined by default without rejecting the
+ handshake. Opt in with `server.with_compression(config)` only after
+ considering the memory and CPU cost of inflating untrusted messages.
+ beryl's inbound limit applies after message assembly and inflation, not
+ to transport buffering. Ewe's websocks dependency has separate frame,
+ message, and inflation limits; these are not a total memory guarantee.
+
+ Ewe is pinned to 9.0.0 because declining HTTP/1 compression requires a
+ narrow compatibility shim for its private cached upgrade layout.
+ Unknown layouts fail closed with HTTP 500 and admission rollback.
+
  The default origin policy, `beryl/transport/origin.SameAuthority`,
  compares host and explicit port, ignores scheme, and admits requests
  without `Origin`. It does not normalize default ports or trust
@@ -154,6 +165,9 @@ Attempts to upgrade `request` into a beryl WebSocket connection on
  For HTTP/2 `CONNECT` requests that omit the `host` header, populates `host`
  from `request.host` (and `request.port` when present) before delegating to
  `beryl/transport/server.upgrade`.
+
+ Compression is declined unless `server.with_compression` is enabled.
+ Authentication and connect metadata retain the original extension offers.
 
  Each admitted HTTP/2 WebSocket monitors its captured beryl runtime outside
  the frame handler. Failed admission uses the normal close path without

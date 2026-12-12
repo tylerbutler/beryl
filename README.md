@@ -238,6 +238,20 @@ For rate limits, connection limits, and origin checks against client abuse,
 see the
 [production hardening guide](https://beryl.tylerbutler.com/guides/production-hardening/).
 
+### Compression requires explicit opt-in
+
+Mist and Ewe decline `permessage-deflate` by default without rejecting the
+handshake. Use `server.with_compression` on the transport config to opt in.
+With Mist 6.0.3 / gramps 6.0.1, this accepts unbounded inflation before beryl's
+size check. Ewe 9.0.0 / websocks 4.0.1 use limited inflation under their
+separate dependency limits. Neither gives a beryl transport-memory guarantee.
+When compression is enabled, verify that your proxy also limits decompressed
+messages, not only wire bytes.
+
+Disabling compression does not establish a beryl bound for uncompressed
+streamed or fragmented messages. See the
+[compression policy and risks](https://beryl.tylerbutler.com/guides/websocket/#websocket-compression).
+
 ## Contributing
 
 [DEV.md](DEV.md) covers setup, commands, testing, and releases. Install Node.js

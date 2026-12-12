@@ -1,0 +1,9 @@
+package = "beryl_mist"
+kind = "Security"
+body = '''
+#### The Mist adapter declines WebSocket compression by default.
+
+Clients can still connect without compression. Use `server.with_compression`
+only if you accept that Mist can inflate messages without an output cap
+before beryl checks their size.
+'''
