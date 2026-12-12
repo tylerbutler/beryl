@@ -1,6 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = """
-#### Actor timers cannot interrupt a replacement.
-
-A restarted runtime receives its own full shutdown drain deadline. Presence and admission recovery timers stay with the actor that started them, so a restart does not create duplicate periodic schedules. Named handles still resolve the current actor."""
