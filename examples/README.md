@@ -18,6 +18,8 @@ the tree from release.
   reactions, and browser presence.
 - [Shared helpers](./example_helpers/README.md): example-local ETS tracking,
   publishing, payload, color, and HTTP utilities.
+- [LiveDebugger browser channel](./live_debugger_browser/README.md): an official
+  Phoenix client and app-owned PubSub routes for debugger receipts and pushes.
 - [Live poll](./live_poll/README.md): five tutorial checkpoints on ports 8101–8105.
 - [Load target](./load_test/README.md): matching Mist/Ewe benchmark behavior and stats.
 - [Lustre presence](./lustre_presence/README.md): signed browser sessions and a
@@ -38,8 +40,9 @@ document and Lustre clients are separate JavaScript-targeted Gleam packages.
 ## Invariants
 
 - The root `gleam.toml:tools.trellis.exclude` excludes examples from release.
-  Workspace tests also exclude `chatrooms`, `cursors`, and
-  `lustre_presence/client`; a successful workspace test run does not cover them.
+  Workspace tests also exclude `chatrooms`, `cursors`, `live_debugger_browser`,
+  and `lustre_presence/client`; a successful workspace test run does not
+  cover them.
 - Follow each package's runtime boundary: BEAM examples own listeners and
   processes; `portable_channels/worker.mjs:Match` owns Durable Object state.
 - `collab_docs/scripts/bundle-client.mjs` and
