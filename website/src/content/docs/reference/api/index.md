@@ -13,7 +13,7 @@ description: Look up public types, functions, and constants in beryl packages.
 
 Find public types, functions, and constants by package and module.
 
-## `beryl` `0.6.2`
+## `beryl` `0.7.0`
 
 <ul class="api-module-list">
 <li class="api-module-list__item">
@@ -82,7 +82,7 @@ Find public types, functions, and constants by package and module.
 </li>
 </ul>
 
-## `beryl_ewe` `0.3.2`
+## `beryl_ewe` `0.3.3`
 
 <ul class="api-module-list">
 <li class="api-module-list__item">
@@ -100,7 +100,7 @@ Find public types, functions, and constants by package and module.
 </li>
 </ul>
 
-## `beryl_mist` `0.4.3`
+## `beryl_mist` `0.4.4`
 
 <ul class="api-module-list">
 <li class="api-module-list__item">

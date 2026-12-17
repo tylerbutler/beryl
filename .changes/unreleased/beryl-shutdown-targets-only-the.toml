@@ -1,8 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = '''
-#### Shutdown targets only the captured runtime.
-
-A runtime restart during shutdown no longer redirects the stop request to the
-replacement runtime or crashes the shutdown owner when the name is unregistered.
-'''

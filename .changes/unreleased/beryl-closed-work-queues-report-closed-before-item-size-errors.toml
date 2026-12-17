@@ -1,9 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = '''
-#### Closed work queues report closure before item size errors.
-
-Publishing an oversized item to a closed work queue now returns `Closed`
-instead of `ItemTooLarge`, consistent with other queue admission paths.
-Open queues still reject oversized items with `ItemTooLarge`.
-'''
