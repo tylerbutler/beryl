@@ -18,6 +18,8 @@ the tree from release.
   reactions, and browser presence.
 - [Shared helpers](./example_helpers/README.md): example-local ETS tracking,
   publishing, payload, color, and HTTP utilities.
+- [Firmware progress stream](./firmware_stream/README.md): a terminal demo of
+  progress events and per-device access revocation on one Phoenix socket.
 - [Live poll](./live_poll/README.md): five tutorial checkpoints on ports 8101–8105.
 - [Load target](./load_test/README.md): matching Mist/Ewe benchmark behavior and stats.
 - [Lustre presence](./lustre_presence/README.md): signed browser sessions and a
