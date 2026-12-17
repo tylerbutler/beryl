@@ -16,6 +16,17 @@
 //// handler API, so an integrator can run beryl sockets on either web server
 //// by choosing the matching transport package.
 ////
+//// WebSocket compression is declined by default without rejecting the
+//// handshake. Opt in with `server.with_compression(config)` only after
+//// considering the memory and CPU cost of inflating untrusted messages.
+//// beryl's inbound limit applies after message assembly and inflation, not
+//// to transport buffering. Ewe's websocks dependency has separate frame,
+//// message, and inflation limits; these are not a total memory guarantee.
+////
+//// Ewe is pinned to 9.0.0 because declining HTTP/1 compression requires a
+//// narrow compatibility shim for its private cached upgrade layout.
+//// Unknown layouts fail closed with HTTP 500 and admission rollback.
+////
 //// The default origin policy, `beryl/transport/origin.SameAuthority`,
 //// compares host and explicit port, ignores scheme, and admits requests
 //// without `Origin`. It does not normalize default ports or trust
@@ -79,6 +90,9 @@ import gleam/result
 /// For HTTP/2 `CONNECT` requests that omit the `host` header, populates `host`
 /// from `request.host` (and `request.port` when present) before delegating to
 /// `beryl/transport/server.upgrade`.
+///
+/// Compression is declined unless `server.with_compression` is enabled.
+/// Authentication and connect metadata retain the original extension offers.
 ///
 /// Each admitted HTTP/2 WebSocket monitors its captured beryl runtime outside
 /// the frame handler. Failed admission uses the normal close path without
@@ -221,35 +235,46 @@ fn do_upgrade(
 ) -> Response(Body) {
   let seed = server.connect_seed(request, connect_metadata)
   let method = request.method
-  ewe.websocket(
-    request,
-    on_init: fn(_connection, base_selector: Selector(SendRequest)) {
-      // Extend the selector Ewe provides so the runtime can push outbound
-      // frames to this connection's process as `ewe.UserMessage(SendRequest)`
-      // messages.
-      let owner = process.self()
-      let #(state, selector) =
-        server.init_connection(
-          sockets: sockets,
-          seed: seed,
-          connection_permit: connection_permit,
-          base_selector: base_selector,
-          config: config,
-          force_close: fn() { force_close(owner) },
-          logger_name: "beryl_ewe",
-          telemetry: telemetry,
-          codec: None,
-        )
-      case method, server.admitted_runtime(state) {
-        http.Connect, Some(runtime) -> watch_runtime(runtime, owner)
-        _, _ -> Nil
-      }
-      #(state, selector)
-    },
-    handler: on_message,
-    on_close: server.close_connection,
-  )
+  let negotiation_request = server.prepare_websocket_request(request, config)
+  let connection = case server.compression_enabled(config) {
+    True -> Ok(negotiation_request.body)
+    False -> disable_cached_compression(negotiation_request.body)
+  }
+  let on_init = fn(_connection, base_selector: Selector(SendRequest)) {
+    // Extend Ewe's selector so the runtime can send frames as user messages.
+    let owner = process.self()
+    let #(state, selector) =
+      server.init_connection(
+        sockets: sockets,
+        seed: seed,
+        connection_permit: connection_permit,
+        base_selector: base_selector,
+        config: config,
+        force_close: fn() { force_close(owner) },
+        logger_name: "beryl_ewe",
+        telemetry: telemetry,
+        codec: None,
+      )
+    case method, server.admitted_runtime(state) {
+      http.Connect, Some(runtime) -> watch_runtime(runtime, owner)
+      _, _ -> Nil
+    }
+    #(state, selector)
+  }
+  case connection {
+    Error(Nil) -> reject(500)
+    Ok(connection) ->
+      ewe.websocket(
+        request.set_body(negotiation_request, connection),
+        on_init: on_init,
+        handler: on_message,
+        on_close: server.close_connection,
+      )
+  }
 }
+
+@external(erlang, "beryl_ewe_compression_ffi", "disable_cached_compression")
+fn disable_cached_compression(connection: Connection) -> Result(Connection, Nil)
 
 type LifecycleExit {
   RuntimeExited
