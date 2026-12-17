@@ -199,12 +199,13 @@ examples-list:
 
 # Build all examples
 examples-build: examples-client-build
-    trellis run build chatroom collab_document cursor example_helper showcase load_test live_poll collab_docs_client lustre_presence_client
+    trellis run build chatroom collab_document cursor example_helper showcase load_test live_poll livebook_widget collab_docs_client lustre_presence_client
 
 # Build JavaScript clients used by examples
 examples-client-build:
     pnpm -C examples/collab_docs build:client
     pnpm -C examples/lustre_presence build:client
+    pnpm -C examples/livebook_widget build
 
 # Install example test dependencies (Playwright)
 examples-deps:
@@ -217,6 +218,7 @@ examples-test: examples-build
     pnpm -C examples/collab_docs test
     pnpm -C examples/lustre_presence test
     pnpm -C examples/showcase test
+    pnpm -C examples/livebook_widget test
     cd examples/live_poll && LIVE_POLL_STEP=4 node ../node_modules/@playwright/test/cli.js test
     cd examples/live_poll && LIVE_POLL_STEP=5 node ../node_modules/@playwright/test/cli.js test
 
