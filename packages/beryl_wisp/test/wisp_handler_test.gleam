@@ -104,6 +104,21 @@ pub fn per_ip_limits_require_an_explicit_extractor_test() -> Nil {
   simulate.close(client) |> simulate.is_closed |> should.be_true
 }
 
+pub fn recovered_connect_crash_does_not_hold_a_slot_test() -> Nil {
+  use sockets <- test_helper.with_app(test_helper.config())
+  let config = server.default_config("/socket")
+  let broken = server.with_on_connect(config, fn(_) { panic as "auth failed" })
+  let request = handshake("/socket")
+  wisp.rescue_crashes(fn() {
+    beryl_wisp.upgrade(request, sockets, broken, wisp.not_found)
+  }).status
+  |> should.equal(500)
+  let assert Ok(client) =
+    beryl_wisp.upgrade(request, sockets, config, wisp.not_found)
+    |> simulate.websocket
+  simulate.close(client) |> simulate.is_closed |> should.be_true
+}
+
 pub fn handshake_metadata_and_bidirectional_frames_test() -> Nil {
   use sockets <- test_helper.with_app(test_helper.config())
   let assert Ok(config) =

@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### A crash in `on_connect` releases the connection slot.
+
+beryl returns HTTP 500 if the callback crashes. A client can retry without
+waiting for the HTTP connection to close, even when middleware handles
+errors on a persistent connection.
+'''
