@@ -100,19 +100,19 @@ doctor:
     trellis doctor
 
 # Report locked dependency licences (defaults to the library packages)
-audit-licences *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
+audit-licences *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe beryl_wisp":
     mise exec -- trellis run audit-licences --serial {{ PACKAGES }}
 
 # Report known vulnerabilities; findings do not fail this task
-audit-vulns *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
+audit-vulns *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe beryl_wisp":
     mise exec -- trellis run audit-vulns --serial {{ PACKAGES }}
 
 # Enforce each package's licence policy and vulnerability threshold
-audit-check *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
+audit-check *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe beryl_wisp":
     mise exec -- trellis run audit-check --serial --keep-going {{ PACKAGES }}
 
 # Generate reproducible CycloneDX SBOMs in each package's build directory
-sbom *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe":
+sbom *PACKAGES="beryl_heirloom beryl_protocol beryl beryl_mist beryl_ewe beryl_wisp":
     mise exec -- trellis run sbom --serial {{ PACKAGES }}
 
 # === DOCUMENTATION ===

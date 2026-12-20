@@ -1,0 +1,58 @@
+name = "beryl_wisp"
+version = "0.1.0"
+description = "Experimental Wisp WebSocket transport for beryl real-time sockets"
+licences = ["MIT"]
+repository = { type = "github", user = "tylerbutler", repo = "beryl", path = "packages/beryl_wisp" }
+gleam = ">= 1.19.2"
+target = "erlang"
+
+[dependencies]
+beryl = { path = "../beryl" }
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleam_erlang = ">= 1.3.0 and < 2.0.0"
+gleam_http = ">= 4.3.0 and < 5.0.0"
+# gleam-wisp/wisp#144: keep the framework and both test hosts on the same revision.
+wisp = { git = "https://github.com/renatillas/wisp.git", ref = "b9cfea0e3c76594cf1c57df1606c061889eaee07" }
+
+[dev-dependencies]
+ewe = ">= 9.0.0 and < 10.0.0"
+mist = ">= 6.0.0 and < 7.0.0"
+wisp_ewe = { git = "https://github.com/renatillas/wisp.git", ref = "b9cfea0e3c76594cf1c57df1606c061889eaee07", path = "wisp_ewe" }
+wisp_mist = { git = "https://github.com/renatillas/wisp.git", ref = "b9cfea0e3c76594cf1c57df1606c061889eaee07", path = "wisp_mist" }
+gleeunit = ">= 1.0.0 and < 2.0.0"
+unitest = ">= 1.6.1 and < 2.0.0"
+gleam_json = ">= 3.1.0 and < 4.0.0"
+gleam_otp = ">= 1.2.0 and < 2.0.0"
+gluegun = ">= 1.0.0 and < 2.0.0"
+glinter = ">= 2.19.0 and < 3.0.0"
+
+[tools.licence_audit]
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT"]
+deny = []
+
+[tools.glinter]
+warnings_as_errors = true
+
+[tools.glinter.rules]
+thrown_away_error = "error"
+discarded_result = "error"
+unused_exports = "error"
+deep_nesting = "error"
+prefer_guard_clause = "error"
+error_context_lost = "error"
+unqualified_import = "error"
+stringly_typed_error = "error"
+short_variable_name = "error"
+string_inspect = "error"
+assert_ok_pattern = "off"
+echo = "off"
+panic_without_message = "off"
+todo_without_message = "off"
+unnecessary_variable = "off"
+redundant_case = "off"
+trailing_underscore = "off"
+unnecessary_string_concatenation = "off"
+missing_type_annotation = "off"
+label_possible = "off"
+missing_labels = "off"
+duplicate_import = "off"
