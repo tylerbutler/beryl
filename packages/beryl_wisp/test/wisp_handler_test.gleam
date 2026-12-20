@@ -48,13 +48,15 @@ pub fn incomplete_handshakes_release_the_pending_slot_test() -> Nil {
   let valid = handshake("/socket")
   handler(request.set_header(valid, "connection", "keep-alive")).status
   |> should.equal(400)
+  handler(request.set_header(valid, "connection", "\u{a0}Upgrade")).status
+  |> should.equal(400)
   handler(request.set_header(valid, "sec-websocket-version", "12")).status
   |> should.equal(400)
   handler(request.prepend_header(valid, "sec-websocket-key", "duplicate")).status
   |> should.equal(400)
   let assert Ok(client) =
     valid
-    |> request.set_header("connection", "keep-alive, Upgrade")
+    |> request.set_header("connection", "keep-alive, \tUpgrade")
     |> handler
     |> simulate.websocket
   simulate.close(client) |> simulate.is_closed |> should.be_true

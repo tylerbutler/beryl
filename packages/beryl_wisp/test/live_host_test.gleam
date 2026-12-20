@@ -124,14 +124,21 @@ fn check_host(sockets: beryl.Sockets, port: Int) -> Nil {
   await_disconnect(sockets, 100)
 
   let replacement = connect(port, "/socket")
-  let assert Ok(Nil) = websocket.send_text(replacement, test_helper.heartbeat)
-  let assert codec.TextFrame(pong) = wire.heartbeat_reply(Some("1"))
-  websocket.receive_app_frame(replacement)
-  |> should.equal(Ok(message.Text(pong)))
+  check_heartbeat(replacement)
   let assert Ok(runtime) = transport.runtime_pid(sockets)
   process.kill(runtime)
   expect_close(replacement)
   await_disconnect(sockets, 100)
+  let reconnected = connect(port, "/socket")
+  check_heartbeat(reconnected)
+  let assert Ok(Nil) = websocket.close(reconnected)
+  await_disconnect(sockets, 100)
+}
+
+fn check_heartbeat(socket: websocket.Socket) -> Nil {
+  let assert Ok(Nil) = websocket.send_text(socket, test_helper.heartbeat)
+  let assert codec.TextFrame(pong) = wire.heartbeat_reply(Some("1"))
+  websocket.receive_app_frame(socket) |> should.equal(Ok(message.Text(pong)))
 }
 
 fn expect_close(socket: websocket.Socket) -> Nil {

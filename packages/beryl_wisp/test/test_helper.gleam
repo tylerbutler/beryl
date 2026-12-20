@@ -39,8 +39,12 @@ pub fn config() -> beryl.Config {
 /// Run the fixture in a private owner. Wisp's simulator runs `on_init`
 /// in its caller, which can be killed by beryl's force-close callback.
 pub fn with_app(config: beryl.Config, run: fn(beryl.Sockets) -> Nil) -> Nil {
+  let ready = process.new_subject()
   let owner =
     process.spawn_unlinked(fn() {
+      let start = process.new_subject()
+      process.send(ready, start)
+      let assert Ok(Nil) = process.receive(start, 1000)
       let assert Ok(#(sockets, specification)) =
         beryl.supervised(
           config,
@@ -61,6 +65,8 @@ pub fn with_app(config: beryl.Config, run: fn(beryl.Sockets) -> Nil) -> Nil {
       beryl.stop(sockets) |> should.equal(Ok(Nil))
     })
   let monitor = process.monitor(owner)
+  let assert Ok(start) = process.receive(ready, 1000)
+  process.send(start, Nil)
   let result =
     process.new_selector()
     |> process.select_specific_monitor(monitor, fn(down) { down })

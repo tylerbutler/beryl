@@ -96,14 +96,25 @@ fn has_handshake_headers(request: wisp.Request) -> Bool {
     values("sec-websocket-key")
   {
     [upgrade], ["13"], [key] if key != "" ->
-      string.lowercase(upgrade) == "websocket"
+      string.code_unit_size(upgrade) == string.code_unit_size("websocket")
+      && string.lowercase(upgrade) == "websocket"
       && list.any(values("connection"), fn(value) {
-        string.split(value, ",")
-        |> list.any(fn(token) {
-          string.lowercase(string.trim(token)) == "upgrade"
-        })
+        string.split(value, ",") |> list.any(is_upgrade_token)
       })
     _, _, _ -> False
+  }
+}
+
+// HTTP optional whitespace is SP or HTAB, not Unicode whitespace.
+fn is_upgrade_token(token: String) -> Bool {
+  case
+    token
+    |> string.replace("\t", " ")
+    |> string.split(" ")
+    |> list.filter(fn(word) { word != "" })
+  {
+    [word] -> string.lowercase(word) == "upgrade"
+    _ -> False
   }
 }
 
