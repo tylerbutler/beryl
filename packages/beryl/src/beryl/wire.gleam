@@ -371,12 +371,11 @@ fn within_json_depth(value: Dynamic, remaining_depth: Int) -> Bool {
   }
 }
 
-// Reuse the checked library decoder without rebuilding the map.
-@external(erlang, "gleam_stdlib", "dict")
-fn dynamic_dict(value: Dynamic) -> Result(dict.Dict(Dynamic, Dynamic), Nil)
-
 fn within_object_depth(value: Dynamic, remaining_depth: Int) -> Bool {
-  case dynamic_dict(value) {
+  case
+    decode.run(value, decode.dict(decode.dynamic, decode.dynamic))
+    |> result.replace_error(Nil)
+  {
     Ok(fields) ->
       fields
       |> dict.values

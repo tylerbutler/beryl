@@ -1,0 +1,9 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### beryl decodes JSON objects with `gleam_stdlib` 1.3.
+
+Text frames with object payloads, including Phoenix heartbeats, no longer
+crash the connection when the application uses `gleam_stdlib` 1.3. The JSON
+nesting limit is unchanged.
+'''
