@@ -4,6 +4,7 @@ import beryl/wire
 import beryl/wire/codec
 import beryl_wisp
 import gleam/http
+import gleam/http/request
 import gleam/json
 import gleam/option.{Some}
 import gleeunit/should
@@ -36,6 +37,27 @@ fn handshake(path: String) -> wisp.Request {
   |> simulate.header("connection", "Upgrade")
   |> simulate.header("sec-websocket-version", "13")
   |> simulate.header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+pub fn incomplete_handshakes_release_the_pending_slot_test() -> Nil {
+  use sockets <- test_helper.with_app(test_helper.config())
+  let handler =
+    beryl_wisp.handler(sockets, server.default_config("/socket"), fn(_) {
+      wisp.not_found()
+    })
+  let valid = handshake("/socket")
+  handler(request.set_header(valid, "connection", "keep-alive")).status
+  |> should.equal(400)
+  handler(request.set_header(valid, "sec-websocket-version", "12")).status
+  |> should.equal(400)
+  handler(request.prepend_header(valid, "sec-websocket-key", "duplicate")).status
+  |> should.equal(400)
+  let assert Ok(client) =
+    valid
+    |> request.set_header("connection", "keep-alive, Upgrade")
+    |> handler
+    |> simulate.websocket
+  simulate.close(client) |> simulate.is_closed |> should.be_true
 }
 
 pub fn both_origin_policies_must_pass_and_refusals_release_capacity_test() -> Nil {

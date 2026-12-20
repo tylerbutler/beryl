@@ -7,8 +7,10 @@ import beryl/transport/server.{type ConnectionState, type SendRequest}
 import gleam/bool
 import gleam/erlang/process
 import gleam/http
+import gleam/list
 import gleam/option.{None}
 import gleam/result
+import gleam/string
 import wisp
 import wisp/websocket
 
@@ -26,7 +28,9 @@ pub fn handler(
 }
 
 /// Upgrade a request inside a Wisp router. Call `next` for a different path
-/// or an unsupported method. Use `handler` to also filter ordinary HTTP.
+/// or a method other than GET. Use `handler` to also filter ordinary HTTP.
+/// For a matching GET, send the original handshake headers. Incomplete
+/// handshakes return HTTP 400 after beryl admission.
 ///
 /// Both beryl and Wisp must allow the origin. Wisp checks it after beryl's
 /// `on_connect` callback. Wisp does not expose the TCP peer address, so
@@ -48,6 +52,10 @@ pub fn upgrade(
     request_ip: fn(_) { Error(Nil) },
     reject: wisp.response,
     accept: fn(metadata, permit) {
+      use <- bool.lazy_guard(
+        when: !has_handshake_headers(request),
+        return: fn() { wisp.response(400) },
+      )
       let seed = server.connect_seed(request, metadata)
       wisp.websocket(
         request,
@@ -76,6 +84,27 @@ pub fn upgrade(
     },
     next:,
   )
+}
+
+// Wisp returns 101 before the host checks the handshake. Reject incomplete
+// upgrades here so server.upgrade releases the permit even on keep-alive.
+fn has_handshake_headers(request: wisp.Request) -> Bool {
+  let values = list.key_filter(request.headers, _)
+  case
+    values("upgrade"),
+    values("sec-websocket-version"),
+    values("sec-websocket-key")
+  {
+    [upgrade], ["13"], [key] if key != "" ->
+      string.lowercase(upgrade) == "websocket"
+      && list.any(values("connection"), fn(value) {
+        string.split(value, ",")
+        |> list.any(fn(token) {
+          string.lowercase(string.trim(token)) == "upgrade"
+        })
+      })
+    _, _, _ -> False
+  }
 }
 
 fn on_message(
