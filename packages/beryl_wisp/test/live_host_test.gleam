@@ -10,6 +10,7 @@ import gleam/erlang/process
 import gleam/http
 import gleam/json
 import gleam/option.{Some}
+import gleam/otp/system
 import gleam/result
 import gleeunit/should
 import gluegun
@@ -54,6 +55,27 @@ pub fn mist_websocket_test() -> Nil {
     |> mist.start
   let assert Ok(port) = process.receive(ready, 1000)
   check_host(sockets, port)
+
+  let refused = connect(port, "/socket?fail_init=true")
+  websocket.receive_app_frame(refused)
+  |> should.equal(Ok(message.CloseWithReason(1000, <<>>)))
+  let _ = websocket.close(refused)
+  await_disconnect(sockets, 100)
+
+  // Hold admission past Mist's 500 ms startup deadline. The worker must
+  // still close the socket on admission timeout and free the only slot.
+  let assert Ok(runtime) = transport.runtime_pid(sockets)
+  system.suspend(runtime)
+  let stalled = connect(port, "/socket")
+  let outcome = websocket.receive_app_frame(stalled)
+  system.resume(runtime)
+  outcome |> should.equal(Ok(message.CloseWithReason(1000, <<>>)))
+  let _ = websocket.close(stalled)
+  await_disconnect(sockets, 100)
+  let replacement = connect(port, "/socket")
+  check_heartbeat(replacement)
+  let assert Ok(Nil) = websocket.close(replacement)
+  await_disconnect(sockets, 100)
 }
 
 fn router(sockets: beryl.Sockets) -> fn(wisp.Request) -> wisp.Response {

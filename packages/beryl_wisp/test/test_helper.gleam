@@ -49,6 +49,10 @@ pub fn with_app(config: beryl.Config, run: fn(beryl.Sockets) -> Nil) -> Nil {
         beryl.supervised(
           config,
           init: fn(info) {
+            case list.key_find(info.seed.query, "fail_init") {
+              Ok("true") -> panic as "App refused initialization"
+              _ -> Nil
+            }
             #(
               list.key_find(info.seed.metadata, "user")
                 |> result.unwrap("guest"),

@@ -5,7 +5,7 @@
 import beryl/transport.{type Sockets}
 import beryl/transport/server.{type ConnectionState, type SendRequest}
 import gleam/bool
-import gleam/erlang/process
+import gleam/erlang/process.{type Selector}
 import gleam/http
 import gleam/list
 import gleam/option.{None}
@@ -13,6 +13,23 @@ import gleam/result
 import gleam/string
 import wisp
 import wisp/websocket
+
+type Event {
+  HandedOff
+  Outbound(SendRequest)
+}
+
+type Init =
+  fn() -> #(ConnectionState, Selector(SendRequest))
+
+type State {
+  Pending(
+    handoff: process.Monitor,
+    permit: transport.ConnectionPermit,
+    init: Result(Init, Nil),
+  )
+  Active(ConnectionState)
+}
 
 /// Route HTTP/1.1 WebSocket upgrades to beryl. Pass other requests and
 /// upgrades for other paths to the existing Wisp handler.
@@ -57,17 +74,17 @@ pub fn upgrade(
         return: fn() { wisp.response(400) },
       )
       let seed = server.connect_seed(request, metadata)
+      let request_owner = process.self()
       wisp.websocket(
         request,
         on_init: fn(_connection, selector) {
-          // Wisp exposes no socket handle. Both hosts run this callback in
-          // the dedicated WebSocket process, not the shared listener.
           let owner = process.self()
+          use <- start_connection(request_owner, permit, selector)
           server.init_connection(
             sockets:,
             seed:,
             connection_permit: permit,
-            base_selector: selector,
+            base_selector: process.new_selector(),
             config:,
             force_close: fn() {
               process.kill(owner)
@@ -79,11 +96,41 @@ pub fn upgrade(
           )
         },
         handler: on_message,
-        on_close: server.close_connection,
+        on_close: on_close,
       )
     },
     next:,
   )
+}
+
+fn start_connection(
+  request_owner: process.Pid,
+  permit: transport.ConnectionPermit,
+  selector: Selector(Event),
+  init: Init,
+) -> #(State, Selector(Event)) {
+  case process.self() == request_owner {
+    True -> {
+      let #(state, outbound) = init()
+      #(Active(state), process.map_selector(outbound, Outbound))
+    }
+    False -> {
+      // Mist transfers the TCP socket after its worker starts, then exits
+      // the HTTP process. Bind before that exit, but run app init after
+      // handoff, outside Mist's 500 ms startup timeout.
+      let handoff = process.monitor(request_owner)
+      let bound = transport.bind_connection_slot(permit)
+      let selector =
+        process.select_specific_monitor(selector, handoff, fn(down) {
+          case down {
+            process.ProcessDown(_, _, process.Normal) -> HandedOff
+            process.ProcessDown(..) | process.PortDown(..) ->
+              Outbound(server.Close)
+          }
+        })
+      #(Pending(handoff, permit, result.replace(bound, init)), selector)
+    }
+  }
 }
 
 // Wisp returns 101 before the host checks the handshake. Reject incomplete
@@ -120,29 +167,86 @@ fn is_upgrade_token(token: String) -> Bool {
 
 fn on_message(
   connection: websocket.Connection,
+  state: State,
+  message: websocket.Message(Event),
+) -> websocket.Next(State, Event) {
+  case state {
+    Pending(handoff, _, init) -> {
+      // A frame on the transferred socket can precede the HTTP owner's DOWN.
+      process.demonitor_process(handoff)
+      case init, message {
+        Error(Nil), _ | _, websocket.Custom(Outbound(server.Close)) ->
+          websocket.stop()
+        Ok(init), _ -> {
+          let #(state, selector) = init()
+          activate(connection, state, selector, message)
+        }
+      }
+    }
+    Active(state) ->
+      case handle_frame(connection, state, message) {
+        server.Continue(state) -> websocket.continue(Active(state))
+        server.Stop -> websocket.stop()
+      }
+  }
+}
+
+fn activate(
+  connection: websocket.Connection,
   state: ConnectionState,
-  message: websocket.Message(SendRequest),
-) -> websocket.Next(ConnectionState, SendRequest) {
-  let outcome = case message {
+  selector: Selector(SendRequest),
+  message: websocket.Message(Event),
+) -> websocket.Next(State, Event) {
+  let outcome = case server.admitted_runtime(state) {
+    None -> server.Stop
+    option.Some(_) -> handle_frame(connection, state, message)
+  }
+  case outcome {
+    server.Continue(state) ->
+      websocket.continue_with_selector(
+        Active(state),
+        process.map_selector(selector, Outbound),
+      )
+    server.Stop -> {
+      // Wisp calls on_close with the previous (pending) state on stop.
+      server.close_connection(state)
+      websocket.stop()
+    }
+  }
+}
+
+fn on_close(state: State) -> Nil {
+  case state {
+    Pending(handoff, permit, _) -> {
+      process.demonitor_process(handoff)
+      transport.release_connection_slot(permit)
+    }
+    Active(state) -> server.close_connection(state)
+  }
+}
+
+fn handle_frame(
+  connection: websocket.Connection,
+  state: ConnectionState,
+  message: websocket.Message(Event),
+) -> server.FrameDisposition {
+  case message {
     websocket.Text(text) -> server.handle_text_frame(state, text)
     websocket.Binary(data) -> server.handle_binary_frame(state, data)
-    websocket.Custom(server.Close) -> server.Stop
-    websocket.Custom(server.SendText(text, bytes)) ->
+    websocket.Custom(HandedOff) -> server.Continue(state)
+    websocket.Custom(Outbound(server.Close)) -> server.Stop
+    websocket.Custom(Outbound(server.SendText(text, bytes))) ->
       server.finish_outbound_write(
         state,
         bytes,
         websocket.send_text(connection, text) |> result.map_error(write_error),
       )
-    websocket.Custom(server.SendBinary(data, bytes)) ->
+    websocket.Custom(Outbound(server.SendBinary(data, bytes))) ->
       server.finish_outbound_write(
         state,
         bytes,
         websocket.send_binary(connection, data) |> result.map_error(write_error),
       )
-  }
-  case outcome {
-    server.Continue(state) -> websocket.continue(state)
-    server.Stop -> websocket.stop()
   }
 }
 
