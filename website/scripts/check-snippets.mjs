@@ -60,6 +60,7 @@ beryl = { path = "../../packages/beryl" }
 beryl_protocol = { path = "../../packages/beryl_protocol" }
 beryl_mist = { path = "../../packages/beryl_mist" }
 beryl_ewe = { path = "../../packages/beryl_ewe" }
+beryl_wisp = { path = "../../packages/beryl_wisp" }
 `;
 
 // ---------------------------------------------------------------- extraction
@@ -709,8 +710,11 @@ function externalName(diagnostic) {
 
 async function main() {
 	await mkdir(workDir, { recursive: true });
-	await writeFile(path.join(workDir, "gleam.toml"), GLEAM_TOML);
-	prepareDependencies(workDir, 3);
+	// Use the same Git revision for Wisp and its hosts as the adapter tests.
+	const adapter = await readFile(path.join(packagesRoot, "beryl_wisp", "gleam.toml"), "utf8");
+	const wisp = adapter.split("\n").filter((line) => /^wisp(_ewe|_mist)? = /.test(line));
+	await writeFile(path.join(workDir, "gleam.toml"), GLEAM_TOML + wisp.join("\n") + "\n");
+	prepareDependencies(workDir, 5);
 	if (process.argv.includes("--deps-only")) return;
 
 	const keep = process.argv.includes("--keep");

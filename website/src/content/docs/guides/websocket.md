@@ -120,9 +120,38 @@ trailing and doubled slashes, so `/socket/websocket/` matches
 `/socket/websocket`.
 :::
 
+### Wisp (experimental)
+
+If your application uses Wisp middleware, mount `beryl_wisp` inside the
+Wisp handler instead of routing upgrades around it. The adapter uses the
+unreleased WebSocket API in [gleam-wisp/wisp#144](https://github.com/gleam-wisp/wisp/pull/144).
+Follow the [package setup](https://github.com/tylerbutler/beryl/tree/main/packages/beryl_wisp)
+to pin Wisp and `wisp_ewe` or `wisp_mist` to the same commit.
+
+```gleam
+import beryl
+import beryl/transport/server
+import beryl_wisp
+import wisp
+
+pub fn route(
+  request: wisp.Request,
+  sockets: beryl.Sockets,
+) -> wisp.Response {
+  let config = server.default_config("/socket/websocket")
+  let handler = beryl_wisp.handler(sockets, config, fn(_) { wisp.not_found() })
+  handler(request)
+}
+```
+
+Use the combined handler for HTTP/1.1. Wisp checks the origin after beryl
+runs `on_connect`, so both policies must allow it. Wisp does not expose the
+TCP peer address. If you enable per-IP limits, supply a trusted address with
+`server.with_client_ip_extractor` or beryl rejects the upgrade with HTTP 403.
+
 ## Upgrade admission order
 
-When a request hits the configured socket path, both transports run the shared
+When a request hits the configured socket path, the transports run the shared
 admission pipeline in `beryl/transport/server` before the handshake finishes:
 
 1. **Origin policy:** applies `SameAuthority` by default, or your configured
@@ -139,7 +168,8 @@ admission pipeline in `beryl/transport/server` before the handshake finishes:
 5. **`on_connect` callback:** runs your authentication hook last so unauthenticated
    floods stop at origin or rate checks first. Returning
    `Error(server.ConnectRejected)` releases the permit and responds with HTTP
-   `403`.
+   `403`. If the callback crashes, beryl releases the permit and returns HTTP
+   `500`.
 
 Attach `server.with_on_connect` to verify tokens or cookies once before the
 WebSocket handshake completes, and configure `server.with_allowed_origins` to
