@@ -26,6 +26,8 @@ the root workspace controls release bundling and test tasks.
 - [beryl_ewe](./beryl_ewe/README.md): Ewe `upgrade` and combined HTTP/socket
   `handler` (`beryl_ewe/src/beryl_ewe.gleam:upgrade`,
   `beryl_ewe/src/beryl_ewe.gleam:handler`).
+- [beryl_wisp](./beryl_wisp/README.md): experimental HTTP/1.1 WebSocket
+  adapter for Wisp on Ewe or Mist. It has no separate release.
 
 ## Invariants
 

@@ -40,6 +40,7 @@ frames, or select a compatible client.
 | `beryl/transport/server` | Shared connection and frame handling for any WebSocket server | Implementing a WebSocket transport |
 | `beryl_ewe` | Ewe WebSocket transport integration (separate `beryl_ewe` package) | Wiring beryl to an Ewe HTTP server |
 | `beryl_mist` | Mist WebSocket upgrade and request handler integration (separate `beryl_mist` package) | Wiring beryl to a Mist HTTP server |
+| `beryl_wisp` | Experimental HTTP/1.1 WebSocket adapter for Wisp | Using Wisp middleware with Ewe or Mist |
 | `beryl_protocol` | Pure channel protocol transitions for Erlang and JavaScript (separate `beryl_protocol` package) | [Hosting the channel protocol yourself](/guides/portable-host/) |
 | `beryl_heirloom` | Typed ETS tables, heirs, and ownership transfers (installed with beryl) | Keeping an ETS table when its owner process exits |
 

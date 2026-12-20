@@ -596,8 +596,8 @@ Run the shared upgrade admission pipeline for a request.
     With either per-IP control enabled, address failure rejects with 403.
  3. Acquires a connection slot for that IP (per-IP and per-system ceilings
     and connection-attempt rate), rejecting with 429 when at a limit.
- 4. Runs any `on_connect` callback; on `Error(ConnectRejected)` the slot is
-    released and the request is rejected with `reject(403)`.
+ 4. Runs any `on_connect` callback. A rejection releases the slot and calls
+    `reject(403)`. A callback crash releases the slot and calls `reject(500)`.
  5. Hands admitted requests to `accept` with the callback's connect
     metadata (empty when no callback is configured) and the held permit.
 

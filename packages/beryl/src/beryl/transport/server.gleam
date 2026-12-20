@@ -392,8 +392,8 @@ pub fn is_websocket_request(request: Request(body)) -> Bool {
 ///    With either per-IP control enabled, address failure rejects with 403.
 /// 3. Acquires a connection slot for that IP (per-IP and per-system ceilings
 ///    and connection-attempt rate), rejecting with 429 when at a limit.
-/// 4. Runs any `on_connect` callback; on `Error(ConnectRejected)` the slot is
-///    released and the request is rejected with `reject(403)`.
+/// 4. Runs any `on_connect` callback. A rejection releases the slot and calls
+///    `reject(403)`. A callback crash releases the slot and calls `reject(500)`.
 /// 5. Hands admitted requests to `accept` with the callback's connect
 ///    metadata (empty when no callback is configured) and the held permit.
 ///
@@ -614,11 +614,13 @@ fn run_on_connect(
 ) -> Response(response_body) {
   case config.on_connect {
     Some(callback) ->
-      case callback(request) {
-        Ok(metadata) ->
+      // HTTP middleware can recover a crash without ending the request
+      // process, so its owner monitor alone cannot reclaim the permit.
+      case internal.rescue(fn() { callback(request) }) {
+        Ok(Ok(metadata)) ->
           accept(metadata, connection_permit)
           |> finish_upgrade(connection_permit, telemetry, started_at)
-        Error(ConnectRejected) -> {
+        Ok(Error(ConnectRejected)) -> {
           transport.release_connection_slot(connection_permit)
           reject_upgrade(
             reject,
@@ -626,6 +628,17 @@ fn run_on_connect(
             started_at,
             transport.AuthenticationRejected,
             403,
+          )
+        }
+        // nolint: thrown_away_error -- report the failure without logging authentication data from the crash
+        Error(_) -> {
+          transport.release_connection_slot(connection_permit)
+          reject_upgrade(
+            reject,
+            telemetry,
+            started_at,
+            transport.HandshakeFailed,
+            500,
           )
         }
       }

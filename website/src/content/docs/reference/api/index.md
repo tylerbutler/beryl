@@ -117,3 +117,12 @@ Find public types, functions, and constants by package and module.
   <p>Pure, dual-target sans-IO channel protocol state machine for beryl.</p>
 </li>
 </ul>
+
+## `beryl_wisp` `0.1.0`
+
+<ul class="api-module-list">
+<li class="api-module-list__item">
+  <a class="api-module-list__name" href="/reference/api/beryl_wisp/"><code>beryl_wisp</code></a>
+  <p>Experimental WebSocket adapter for Wisp applications on Ewe and Mist.</p>
+</li>
+</ul>

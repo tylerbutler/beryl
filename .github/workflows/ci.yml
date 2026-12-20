@@ -178,6 +178,7 @@ jobs:
             packages/beryl/build/sbom.cdx.json
             packages/beryl_mist/build/sbom.cdx.json
             packages/beryl_ewe/build/sbom.cdx.json
+            packages/beryl_wisp/build/sbom.cdx.json
           if-no-files-found: error
 
       - name: Save Gleam dependencies

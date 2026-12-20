@@ -8,7 +8,7 @@
 members = ["packages/*", "examples/**", "benchmarks/*"]
 
 [tools.trellis.exclude]
-"@release" = ["examples/**", "benchmarks/**"]
+"@release" = ["examples/**", "benchmarks/**", "packages/beryl_wisp"]
 build = ["benchmarks/**"]
 check = ["benchmarks/**"]
 deps = ["benchmarks/**"]
