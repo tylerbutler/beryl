@@ -795,7 +795,7 @@ type TrackedPresence {
 }
 
 type PendingSync {
-  PendingSync(request: Reference, round: Int, requested_at: Int)
+  PendingSync(request: Reference, round: Int)
 }
 
 type ReplicaAvailability {
@@ -1246,14 +1246,7 @@ fn request_snapshots(
   Ok(case actor_state.sync {
     None -> actor_state
     Some(sync) -> {
-      let sync =
-        SyncState(
-          ..sync,
-          requests: dict.filter(sync.requests, fn(member, _) {
-            set.contains(members, member)
-          }),
-          round: sync.round + 1,
-        )
+      let sync = SyncState(..sync, round: sync.round + 1)
       let sync =
         set.fold(members, sync, fn(sync, member) {
           request_snapshot(sync, pubsub_instance, member, True)
@@ -1271,9 +1264,7 @@ fn defer_snapshot_round(
     Some(sync) ->
       ActorState(
         ..actor_state,
-        sync: Some(
-          SyncState(..sync, requests: dict.new(), round: sync.round + 1),
-        ),
+        sync: Some(SyncState(..sync, round: sync.round + 1)),
       )
     None -> actor_state
   })
@@ -1285,7 +1276,15 @@ fn reconcile_membership(
 ) -> Result(ActorState, ReadTableWriteError) {
   case actor_state.sync {
     None -> Ok(actor_state)
-    Some(sync) ->
+    Some(sync) -> {
+      // A peer waiting on its first reply has no confirmed owner to hide.
+      let requests =
+        dict.filter(sync.requests, fn(pid, _) { set.contains(members, pid) })
+      let actor_state =
+        ActorState(
+          ..actor_state,
+          sync: Some(SyncState(..sync, requests: requests)),
+        )
       dict.fold(sync.owners, Ok(actor_state), fn(outcome, base, owner) {
         use actor_state <- result.try(outcome)
         case set.contains(members, owner.pid) {
@@ -1293,6 +1292,7 @@ fn reconcile_membership(
           False -> hide_replica(actor_state, base)
         }
       })
+    }
   }
 }
 
@@ -1432,26 +1432,14 @@ fn retire_unavailable(
     reconcile_membership(actor_state, members)
     |> result.map_error(SyncReadPublicationFailed),
   )
-  Ok(retire_replicas(actor_state, members))
+  Ok(retire_replicas(actor_state))
 }
 
-fn retire_replicas(
-  actor_state: ActorState,
-  members: Set(process.Pid),
-) -> ActorState {
+fn retire_replicas(actor_state: ActorState) -> ActorState {
   case actor_state.sync {
     None -> actor_state
     Some(sync) -> {
       let now = monotonic_time_ms()
-      let sync =
-        SyncState(
-          ..sync,
-          requests: dict.filter(sync.requests, fn(pid, pending) {
-            set.contains(members, pid)
-            || now - pending.requested_at < replica_retention_ms
-          }),
-        )
-      let actor_state = ActorState(..actor_state, sync: Some(sync))
       let retired =
         dict.filter(sync.owners, fn(_base, owner) {
           case owner.availability {
@@ -1488,9 +1476,7 @@ fn request_snapshot(
   let round = sync.round + 1
   let pending =
     dict.get(sync.requests, member)
-    |> result.lazy_unwrap(fn() {
-      PendingSync(reference.new(), round, monotonic_time_ms())
-    })
+    |> result.lazy_unwrap(fn() { PendingSync(reference.new(), round) })
   pubsub.send_to(
     pubsub_instance,
     member,
@@ -2150,7 +2136,7 @@ fn handle_message(
       continue_pubsub(retire_unavailable(actor_state), actor_state, fn(state) {
         state
         |> reconcile_membership(set.new())
-        |> result.map(fn(state) { retire_replicas(state, set.new()) })
+        |> result.map(retire_replicas)
       })
     }
   }

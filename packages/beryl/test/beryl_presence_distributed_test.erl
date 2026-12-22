@@ -641,10 +641,31 @@ partition_retains_history_and_rejoins_current_state_test_() ->
         end)
     end}.
 
+unconfirmed_request_retired_on_membership_loss_test_() ->
+    {timeout, 30, fun() ->
+        with_peers(2, fun([A, B]) ->
+            {Unconfirmed, PendingOnly, Gate} = held_request(A, B),
+            UnconfirmedPid = maps:get(pid, Unconfirmed),
+            nil = call(A, ?MODULE, kill_replica, [Unconfirmed]),
+            await_members(B, 1),
+            %% With broadcasts disabled, only retirement reconciliation
+            %% can revoke the request while the reply is still held.
+            await({pending_request_retirement, element(2, B)}, fun() ->
+                not call(B, ?MODULE, pending_request, [PendingOnly, UnconfirmedPid])
+            end),
+            nil = call(B, ?MODULE, release_replies, [Gate]),
+            await_view(B, PendingOnly, []),
+            ?assertEqual(#{joins => [], leaves => []},
+                call(B, ?MODULE, diff_history, [PendingOnly]))
+        end)
+    end}.
+
 old_inflight_reply_cannot_evict_replacement_test_() ->
     {timeout, 30, fun() ->
         with_peers(2, fun([A, B]) ->
             {Old, _New, Receiver, Proxy, _CurrentRef} = held_predecessor(A, B),
+            %% Keep Old in membership so the reply exercises round ordering,
+            %% not cancellation by a retirement tick.
             ?assert(call(B, ?MODULE, pending_request, [Receiver, maps:get(pid, Old)])),
             nil = call(B, ?MODULE, release_replies, [Proxy]),
             ?assertNot(call(B, ?MODULE, pending_request,
@@ -692,6 +713,7 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
         with_peers(2, fun([A, B]) ->
             {Old, Current, Receiver, Proxy, CurrentRef} = held_predecessor(A, B),
             OldPid = maps:get(pid, Old),
+            nil = call(A, ?MODULE, kill_replica, [Old]),
             CurrentPid = maps:get(pid, Current),
             CurrentReplica = call(A, ?MODULE, replica, [Current]),
             StableMeta = 'gleam@json':object([
@@ -706,20 +728,6 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
             nil = call(A, ?MODULE, request_round, [Current]),
             await_details(B, Receiver, [Changed, Stable]),
             await_detailed_diffs(B, Receiver, [Changed, Stable], []),
-            PendingScope = <<"beryl_presence_unconfirmed_retirement_test">>,
-            PendingOnly = call(B, ?MODULE, start_replica,
-                [PendingScope, <<"pending-only">>, 0]),
-            PendingGate = call(B, ?MODULE, start_reply_gate, [PendingOnly]),
-            Unconfirmed = call(A, ?MODULE, start_held_replica,
-                [PendingScope, PendingGate]),
-            UnconfirmedPid = maps:get(pid, Unconfirmed),
-            await_member(B, PendingScope, UnconfirmedPid),
-            nil = call(B, ?MODULE, request_round, [PendingOnly]),
-            await({unconfirmed_reply, element(2, B)}, fun() ->
-                call(B, ?MODULE, held_reply_count, [PendingGate]) > 0
-            end),
-            nil = call(A, ?MODULE, kill_replica, [Unconfirmed]),
-            ?assert(call(B, ?MODULE, pending_request, [PendingOnly, UnconfirmedPid])),
             {ok, _} = track(B, Receiver, <<"local">>),
             Started = call(B, erlang, monotonic_time, [millisecond]),
             disconnect(A, B),
@@ -727,7 +735,6 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
             #{clocks := Retained, entries := 3} =
                 call(B, ?MODULE, retained, [Receiver]),
             ?assert(maps:is_key(CurrentReplica, Retained)),
-            ?assert(call(B, ?MODULE, pending_request, [Receiver, OldPid])),
             {ok, nil} = presence_call(A, untrack, [handle(Current), CurrentRef]),
             {ok, _} = track(A, Current, <<"after-retention">>),
             await_details(A, Current, [Fresh, Stable]),
@@ -744,14 +751,6 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
                 call(B, ?MODULE, retained, [Receiver]),
             ?assert(maps:is_key(CurrentReplica, Watermarks)),
             ?assertNot(call(B, ?MODULE, pending_request, [Receiver, OldPid])),
-            %% PendingOnly retires requests on its own independent tick.
-            await({pending_request_retirement, element(2, B)}, fun() ->
-                not call(B, ?MODULE, pending_request, [PendingOnly, UnconfirmedPid])
-            end),
-            ?assertNot(call(B, ?MODULE, pending_request,
-                [PendingOnly, UnconfirmedPid])),
-            nil = call(B, ?MODULE, release_replies, [PendingGate]),
-            await_view(B, PendingOnly, []),
             nil = call(B, ?MODULE, release_replies, [Proxy]),
             await_details(B, Receiver, [Local]),
             await_detailed_diffs(B, Receiver, [Changed, Stable, Local],
@@ -802,7 +801,7 @@ restart_churn_keeps_one_incarnation_per_base_test_() ->
         end)
     end}.
 
-held_predecessor(A, B) ->
+held_request(A, B) ->
     %% A protocol peer sends its valid reply into an in-flight gate on B.
     %% The old PID can die before that reply reaches the presence mailbox.
     Receiver = start(B, <<"receiver">>, 0),
@@ -818,7 +817,11 @@ held_predecessor(A, B) ->
     await({held_old_reply, element(2, B)}, fun() ->
         call(B, ?MODULE, held_reply_count, [Proxy]) > 0
     end),
-    nil = call(A, ?MODULE, kill_replica, [Old]),
+    ?assert(call(B, ?MODULE, pending_request, [Receiver, maps:get(pid, Old)])),
+    {Old, Receiver, Proxy}.
+
+held_predecessor(A, B) ->
+    {Old, Receiver, Proxy} = held_request(A, B),
     Current = start(A, <<"source">>, 0),
     {ok, CurrentRef} = track(A, Current, <<"current">>),
     await_member(B, maps:get(pid, Current)),
