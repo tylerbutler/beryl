@@ -757,6 +757,8 @@ retirement_revokes_old_replies_and_requires_fresh_rejoin_test_() ->
                 [Changed, Stable]),
             #{clocks := Watermarks} = call(B, ?MODULE, retained, [Receiver]),
             await_details(A, Current, [Fresh, Stable]),
+            ?assertEqual([], call(A, erlang, nodes, [])),
+            ?assertEqual([], call(B, erlang, nodes, [])),
             connect(A, B),
             await_member(A, maps:get(pid, Receiver)),
             await_member(B, CurrentPid),
@@ -1100,7 +1102,11 @@ start_reply_gate(#{pid := Pid}) ->
 reply_proxy(Target, Held) ->
     receive
         {hold_reply, Subject, Reply = {sync_reply, _Request, _Owner, _State}} ->
-            reply_proxy(Target, [{Subject, Reply} | Held]);
+            %% Replaying another peer's reply could reconnect partitioned nodes.
+            case 'gleam@erlang@process':subject_owner(Subject) of
+                {ok, Target} -> reply_proxy(Target, [{Subject, Reply} | Held]);
+                _ -> reply_proxy(Target, Held)
+            end;
         {held_reply_count, Caller, Ref} ->
             Caller ! {Ref, length(Held)},
             reply_proxy(Target, Held);
