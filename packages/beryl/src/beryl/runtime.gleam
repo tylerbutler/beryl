@@ -1366,13 +1366,19 @@ fn handle_message(
         RouterRole(..) -> begin_router_stop(state, reply)
       }
     FinalizeForStop -> {
-      let state = finalize_for_stop(state)
-      case state.role {
-        SocketActorRole(router:, ..) ->
+      let after = finalize_for_stop(state)
+      case state.role, dict.keys(state.sockets), dict.is_empty(after.sockets) {
+        // Cancelling a presence wait can finish a disconnect before phase two.
+        SocketActorRole(router:, ..), [socket_id], True -> {
+          process.send(router, SocketClosed(socket_id, process.self()))
+          actor.stop()
+        }
+        SocketActorRole(router:, ..), _, _ -> {
           process.send(router, StopPhaseDone(process.self()))
-        RouterRole(..) -> Nil
+          actor.continue(after)
+        }
+        RouterRole(..), _, _ -> actor.continue(after)
       }
-      actor.continue(state)
     }
     StopPhaseDone(pid) ->
       case state.role {

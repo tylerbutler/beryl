@@ -1418,7 +1418,9 @@ pub fn shutdown_presence_wait_does_not_replay_replacement_join_test() -> Nil {
 
 pub fn shutdown_presence_wait_settles_every_disconnecting_worker_test() -> Nil {
   use <- unitest.tag("serial")
+  use logs <- test_helper.with_capture()
   shutdown_closing_presence_wait(Disconnect)
+  assert_no_abnormal_socket_sweep(logs)
 }
 
 type ClosingAction {
