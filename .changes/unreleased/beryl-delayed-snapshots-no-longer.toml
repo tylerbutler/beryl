@@ -1,6 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = """
-#### Delayed snapshots no longer bring back departed presence entries.
-
-When beryl sees that a peer has left the replication group, it discards outstanding snapshot requests for that peer. A late first reply can no longer trigger a false join followed by a leave."""

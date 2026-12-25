@@ -1,6 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = """
-#### Shutdown closes a disconnecting transport only once.
-
-If a socket finishes disconnecting while shutdown cancels a pending presence operation, beryl no longer calls the transport close callback a second time."""
