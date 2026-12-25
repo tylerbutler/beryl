@@ -2038,11 +2038,13 @@ fn drain_messages(
     [message, ..rest] -> {
       let state = dispatch_socket_msg(state, socket_id, message)
       case dict.has_key(state.suspended, socket_id) {
-        True ->
-          State(
-            ..state,
-            queued: dict.insert(state.queued, socket_id, list.reverse(rest)),
-          )
+        True -> {
+          // Dispatch can defer WorkerDown behind a committed report. It must
+          // resume before the remaining messages, stored newest first.
+          let deferred = dict.get(state.queued, socket_id) |> result.unwrap([])
+          let queue = list.fold(rest, deferred, list.prepend)
+          State(..state, queued: dict.insert(state.queued, socket_id, queue))
+        }
         False -> drain_messages(state, socket_id, rest)
       }
     }

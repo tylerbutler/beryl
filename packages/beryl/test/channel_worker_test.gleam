@@ -766,6 +766,91 @@ pub fn a_dead_worker_committed_report_runs_before_its_topic_closes_test() -> Nil
   )
 }
 
+pub fn worker_down_survives_a_second_presence_wait_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(8000)
+  let callback_gate = new_gate()
+  let presence_gate = new_gate()
+  let entered = process.new_subject()
+  let tracking = process.new_subject()
+  let assert Ok(handle) =
+    presence.start(
+      presence.default_config("deferred-down")
+      |> presence.with_on_diff(fn(diff) {
+        case presence.diff_joins(diff, "room:a") {
+          [] -> Nil
+          _ -> {
+            process.send(tracking, Nil)
+            wait_for_gate(presence_gate)
+          }
+        }
+      }),
+    )
+  let channels =
+    helper.start(config() |> beryl.with_presence_handle(handle), [
+      channel.handler("room:*", fn(context) {
+        channel.accept(Nil)
+        |> channel.on_message(fn(_, message) {
+          case context.topic {
+            "room:b" -> {
+              process.send(entered, process.self())
+              wait_for_gate(callback_gate)
+            }
+            _ -> Nil
+          }
+          let reply = channel.reply_ok(message.reply, json.null())
+          case message.event {
+            "track" ->
+              channel.next(Nil, [
+                channel.presence_track("user", json.null()),
+                reply,
+              ])
+            _ -> channel.next(Nil, [reply])
+          }
+        })
+      }),
+    ])
+  let frames = helper.connect(channels, "s1")
+  helper.join(channels, "s1", "room:a", "ja", "ra")
+  let _ = helper.recv(frames)
+  helper.join(channels, "s1", "room:b", "jb", "rb")
+  let _ = helper.recv(frames)
+  let assert Ok(router) = transport.runtime_pid(channels)
+  let actor = socket_actor(router, "s1")
+
+  // Both callbacks must start before the first presence wait parks the socket.
+  helper.push(channels, "s1", "room:b", "track", "second")
+  let assert Ok(worker) = process.receive(entered, 1000)
+  helper.push(channels, "s1", "room:a", "track", "first")
+  process.receive(tracking, 1000) |> should.equal(Ok(Nil))
+  release_gate(callback_gate)
+  test_helper.wait_until(
+    fn() { worker_report_pending(router, "s1", worker) },
+    1000,
+    5,
+  )
+  process.kill(worker)
+  test_helper.wait_until(
+    fn() { socket_shutdown_snapshot(actor, "s1") == #(False, 1, False) },
+    1000,
+    5,
+  )
+  release_gate(presence_gate)
+
+  list.each(["presence_diff", "first", "presence_diff", "second"], fn(value) {
+    helper.recv(frames)
+    |> string.contains("\"" <> value <> "\"")
+    |> should.be_true
+  })
+  let close = helper.recv(frames)
+  close |> string.contains("room:b") |> should.be_true
+  close |> string.contains("phx_error") |> should.be_true
+  presence.count(handle, "room:b") |> should.equal(Ok(0))
+  helper.push(channels, "s1", "room:a", "ping", "still-live")
+  helper.recv(frames) |> string.contains("\"still-live\"") |> should.be_true
+  beryl.stop(channels) |> should.equal(Ok(Nil))
+}
+
 pub fn a_close_of_a_dead_worker_does_not_wait_for_the_terminate_timeout_test() -> Nil {
   let reports = process.new_subject()
   let terminating = process.new_subject()
