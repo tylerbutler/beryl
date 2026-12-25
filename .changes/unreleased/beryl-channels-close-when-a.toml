@@ -1,6 +1,0 @@
-package = "beryl"
-kind = "Fixed"
-body = """
-#### Channels close when a worker exits during consecutive presence updates.
-
-If a worker exited while another topic waited for presence, its topic could stay subscribed after its last update. beryl now applies that update once, removes the presence entry, and notifies the client that the channel closed."""

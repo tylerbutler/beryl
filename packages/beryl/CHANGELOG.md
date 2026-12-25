@@ -1,5 +1,21 @@
 # beryl changelog
 
+## v0.7.1 - 2026-12-25
+
+### Fixed
+
+#### Channels close when a worker exits during consecutive presence updates.
+
+If a worker exited while another topic waited for presence, its topic could stay subscribed after its last update. beryl now applies that update once, removes the presence entry, and notifies the client that the channel closed.
+
+#### Delayed snapshots no longer bring back departed presence entries.
+
+When beryl sees that a peer has left the replication group, it discards outstanding snapshot requests for that peer. A late first reply can no longer trigger a false join followed by a leave.
+
+#### Shutdown closes a disconnecting transport only once.
+
+If a socket finishes disconnecting while shutdown cancels a pending presence operation, beryl no longer calls the transport close callback a second time.
+
 ## v0.7.0 - 2026-12-12
 
 ### Added

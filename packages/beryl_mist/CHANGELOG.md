@@ -1,5 +1,13 @@
 # beryl_mist changelog
 
+## v0.4.5 - 2026-12-25
+
+### Dependencies
+
+#### The beryl dependency updates.
+
+Updated beryl to 0.7.1.
+
 ## v0.4.4 - 2026-12-12
 
 ### Dependencies
