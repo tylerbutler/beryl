@@ -208,6 +208,7 @@ PubSub configuration.
 
 ```gleam
 pub type PubsubError {
+  ReservedScope(name: String)
   StartupFailed(error.OperationFailure)
   MembershipCallFailed(error.CallError)
   ScopeRecovering
@@ -222,6 +223,14 @@ A PubSub operation could not complete.
  Retrying join and leave is idempotent; errors do not roll intent back.
 
 #### Constructors
+
+##### `ReservedScope`
+
+```gleam
+ReservedScope(name: String)
+```
+
+The scope name conflicts with process monitor notifications.
 
 ##### `StartupFailed`
 
@@ -407,6 +416,9 @@ pub fn config_with_scope(String) -> PubsubConfig
 
 Create a PubSub configuration with a custom scope name.
 
+ The name `"DOWN"` is reserved for process monitor notifications.
+ `start` rejects it with `ReservedScope("DOWN")`.
+
  The scope name is converted to an Erlang atom via `binary_to_atom`.
  Atoms are never garbage-collected, so the scope name must be a
  **static deployment or configuration value from a fixed set**. Never use raw
@@ -565,6 +577,9 @@ Start a PubSub instance.
  share its membership registry; the first caller does not own its lifetime.
  The registry restores live local subscriptions after a `pg` process restart.
  Each participating node must start the same scope.
+
+ The scope name `"DOWN"` returns `ReservedScope("DOWN")` before startup.
+ It conflicts with process monitor notification selectors.
 
  Startup errors return `StartupFailed` with the native reason. A scope
  already owned by an external `pg` process is a startup conflict; beryl does
