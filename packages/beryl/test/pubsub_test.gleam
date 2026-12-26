@@ -1291,12 +1291,12 @@ pub fn pubsub_selecting_preserves_monitor_handlers_test() -> Nil {
     let selector = case monitor_first {
       True ->
         process.new_selector()
-        |> process.select_specific_monitor(monitor, Error)
+        |> process.select_monitors(Error)
         |> pubsub.selecting(subscriber, Ok)
       False ->
         process.new_selector()
         |> pubsub.selecting(subscriber, Ok)
-        |> process.select_specific_monitor(monitor, Error)
+        |> process.select_monitors(Error)
     }
 
     pubsub.broadcast(instance, topic, "event", "payload") |> should.be_ok
@@ -1306,7 +1306,10 @@ pub fn pubsub_selecting_preserves_monitor_handlers_test() -> Nil {
     )
     process.unlink(worker)
     process.kill(worker)
-    let assert Ok(Error(_)) = process.selector_receive(selector, 1000)
+    let assert Ok(Error(process.ProcessDown(received_monitor, received_pid, _))) =
+      process.selector_receive(selector, 1000)
+    received_monitor |> should.equal(monitor)
+    received_pid |> should.equal(worker)
     process.demonitor_process(monitor)
     process.selector_receive(selector, 0) |> should.equal(Error(Nil))
   })
