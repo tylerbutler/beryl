@@ -727,6 +727,7 @@ pub opaque type ConnectionState {
     socket_id: String,
     sockets: Sockets,
     admitted_runtime: Option(process.Pid),
+    runtime_monitor: Option(process.Monitor),
     connection_permit: ConnectionPermit,
     max_inbound_frame_bytes: Int,
     /// Wire codec for decoding inbound frames here in the connection
@@ -858,7 +859,7 @@ pub fn init_connection(
   // Capture and monitor the exact runtime before registration. Admission is
   // atomic: a restart between capture and registration rejects the socket
   // instead of redirecting it into the successor runtime.
-  let #(selector, admitted_runtime) = case
+  let #(selector, admitted_runtime, runtime_monitor) = case
     bind_result,
     transport.runtime_pid(sockets)
   {
@@ -868,7 +869,7 @@ pub fn init_connection(
       transport.release_connection_slot(connection_permit)
       outbound_budget.close_and_send(budget, send_subject, Close)
       force_close_logged(logger, socket_id, force_close)
-      #(selector, None)
+      #(selector, None, None)
     }
     Ok(Nil), Ok(runtime_pid) -> {
       let monitor = process.monitor(runtime_pid)
@@ -889,11 +890,11 @@ pub fn init_connection(
         )
         |> result.map(fn(_) { runtime_pid })
         |> option.from_result
-      #(selector, admitted_runtime)
+      #(selector, admitted_runtime, Some(monitor))
     }
     Ok(Nil), Error(Nil) -> {
       outbound_budget.close_and_send(budget, send_subject, Close)
-      #(selector, None)
+      #(selector, None, None)
     }
   }
 
@@ -902,6 +903,7 @@ pub fn init_connection(
       socket_id: socket_id,
       sockets: sockets,
       admitted_runtime: admitted_runtime,
+      runtime_monitor: runtime_monitor,
       connection_permit: connection_permit,
       max_inbound_frame_bytes: transport.max_inbound_frame_bytes(sockets),
       codec: option.unwrap(socket_codec, beryl.configured_codec(sockets)),
@@ -915,7 +917,6 @@ pub fn init_connection(
   #(state, selector)
 }
 
-// nolint: unused_exports -- transport SPI, consumed by beryl_ewe
 /// Return the exact runtime that successfully admitted this connection.
 ///
 /// `None` means initialization could not admit the socket; use the normal
@@ -944,8 +945,14 @@ fn force_close_logged(
 /// Releases all transport resources for `state` when the WebSocket closes.
 ///
 /// Cancels remaining outbound budget reservations, releases the connection
-/// permit, and notifies the runtime of the disconnect.
+/// permit, removes the runtime monitor and any queued notification, and
+/// notifies the runtime of the disconnect. Call this in the connection process,
+/// including when initialization could not admit the socket.
 pub fn close_connection(state: ConnectionState) -> Nil {
+  case state.runtime_monitor {
+    Some(monitor) -> process.demonitor_process(monitor)
+    None -> Nil
+  }
   outbound_budget.cancel(state.outbound_budget)
   transport.release_connection_slot(state.connection_permit)
   transport.socket_disconnected(state.sockets, state.socket_id)

@@ -223,12 +223,11 @@ fn with_transport(
       codec: option.None,
     )
   use <- with_cleanup(fn() {
-    // These decoder-only fixtures enqueue no outbound frames. Closing cancels
-    // the budget (so shutdown cannot enqueue a transport Close), then stopping
-    // this fixture's system produces the exact monitored owner's DOWN.
+    // These decoder-only fixtures enqueue no outbound frames. Closing removes
+    // the monitor, so shutdown must not deliver a stale runtime notification.
     server.close_connection(state)
     let _ = beryl.stop(channels)
-    process.selector_receive(selector, 1000) |> should.equal(Ok(server.Close))
+    process.selector_receive(selector, 0) |> should.equal(Error(Nil))
   })
   action(state)
 }
