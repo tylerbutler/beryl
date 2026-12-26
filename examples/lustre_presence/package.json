@@ -6,7 +6,8 @@
   "scripts": {
     "build:client": "cd client && gleam build && node ../scripts/bundle-client.mjs",
     "start": "pnpm build:client && gleam run",
-    "test": "node --test test/*.test.mjs && gleam test"
+    "test": "node --test test/*.test.mjs && gleam test",
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
     "esbuild": "^0.28.1"

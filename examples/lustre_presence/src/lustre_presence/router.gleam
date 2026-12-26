@@ -73,7 +73,8 @@ fn dashboard(user: auth.User) -> Response(Body) {
       <> user.name
       <> " - <a href=\"/logout\">Sign out</a></p></header>"
       <> "<div id=\"app\"></div>"
-      <> "<script type=\"module\" src=\"/static/lustre_presence_client.js\"></script>",
+      <> "<script type=\"module\">import { main } from "
+      <> "'/static/lustre_presence_client.js'; main();</script>",
   )
 }
 

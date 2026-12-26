@@ -1,5 +1,7 @@
 import beryl
 import beryl/channel
+import beryl/presence
+import beryl/pubsub
 import beryl/transport/server
 import beryl/wire
 import beryl_ewe
@@ -15,9 +17,14 @@ import lustre_presence/router
 pub fn main() -> Nil {
   let secret = auth.new_secret()
   let assert Ok(static_directory) = static.priv_static("lustre_presence")
+  let #(presence_handle, presence_specification) =
+    presence.default_config("lustre_presence")
+    |> presence.with_pubsub(pubsub.config_with_scope("lustre_presence_sync"))
+    |> presence.supervised
   let assert Ok(#(channels, channels_specification)) =
     channel.supervised(
       beryl.config(wire.phoenix_codec())
+        |> beryl.with_presence_handle(presence_handle)
         |> beryl.with_frame_rate(per_second: 20, burst: 40)
         |> beryl.with_message_rate(per_second: 10, burst: 20)
         |> beryl.with_join_rate(per_second: 2, burst: 4)
@@ -27,7 +34,8 @@ pub fn main() -> Nil {
       handlers: [dashboard.channel()],
     )
   let assert Ok(_) =
-    static_supervisor.new(static_supervisor.OneForOne)
+    static_supervisor.new(static_supervisor.RestForOne)
+    |> static_supervisor.add(presence_specification)
     |> static_supervisor.add(channels_specification)
     |> static_supervisor.start()
 

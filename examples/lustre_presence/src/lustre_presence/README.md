@@ -10,7 +10,7 @@ authorization, and HTTP routing.
 - `auth.gleam:User`, `new_secret`, `find_user`, `session_cookie`,
   `authenticate_request`, `metadata`, and `from_metadata` form the local
   authentication boundary.
-- `dashboard.gleam:channel` supplies the dashboard channel.
+- `dashboard.gleam:channel` supplies the authenticated presence channel.
 - `router.gleam:Context` and `handle_request` supply HTTP routing.
 
 ## Invariants
@@ -22,6 +22,9 @@ authorization, and HTTP routing.
   credential verification; this is a demonstration, not production login.
 - `dashboard.gleam:channel` admits joins from metadata supplied by the
   authenticated transport.
+- `channel.with_presence` tracks the user's ID with name and avatar metadata,
+  sends an initial snapshot, and removes that session on channel leave.
+- `router.gleam:dashboard` imports the bundled client and calls `main`.
 
 ## Side effects
 
