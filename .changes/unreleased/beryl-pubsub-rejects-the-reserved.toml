@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### PubSub rejects the reserved scope name.
+
+Starting a PubSub scope named `"DOWN"` now returns `ReservedScope("DOWN")`.
+This name conflicts with process monitor notification selectors. Choose
+another fixed scope name so broadcasts and monitor notifications can share
+a selector without replacing each other's handlers.
+'''

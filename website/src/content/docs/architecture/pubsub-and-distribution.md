@@ -15,6 +15,9 @@ separate message bus.
   The default is `beryl_pubsub`. Create others with `config_with_scope/1`.
   Every handle for one scope must use the same payload type. Different scopes
   can safely deliver different payload types to the same process.
+  The scope name `"DOWN"` is reserved for process monitor notifications.
+  `pubsub.start(pubsub.config_with_scope("DOWN"))` returns
+  `Error(pubsub.ReservedScope("DOWN"))`. Choose another fixed scope name.
 - **Topic**: a `pg` group within a scope, such as `"room:lobby"`.
 - **Subscriber**: a typed subscription owned by the process that created it.
 

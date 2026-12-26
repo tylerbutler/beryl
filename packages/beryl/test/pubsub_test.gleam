@@ -1266,6 +1266,55 @@ pub fn pubsub_repeated_leave_preserves_other_memberships_test() -> Nil {
   pubsub.subscriber_count(instance, topic) |> should.equal(Ok(0))
 }
 
+pub fn pubsub_reserved_scope_is_rejected_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let config = pubsub.config_with_scope("DOWN")
+  pubsub.start(config) |> should.equal(Error(pubsub.ReservedScope("DOWN")))
+  pubsub.start(config) |> should.equal(Error(pubsub.ReservedScope("DOWN")))
+  pubsub.describe_error(pubsub.ReservedScope("DOWN"))
+  |> should.equal("PubSub scope is reserved: DOWN")
+  test_helper.mailbox_length(process.self()) |> should.equal(0)
+}
+
+pub fn pubsub_selecting_preserves_monitor_handlers_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let instance =
+    pubsub.start(pubsub.config_with_scope("test_pubsub_monitor_handlers"))
+    |> should.be_ok
+  let subscriber = pubsub.subscriber(instance)
+  let topic = "scope:monitor"
+  pubsub.join(subscriber, topic) |> should.be_ok
+
+  list.each([True, False], fn(monitor_first) {
+    let worker = process.spawn(fn() { process.sleep_forever() })
+    let monitor = process.monitor(worker)
+    let selector = case monitor_first {
+      True ->
+        process.new_selector()
+        |> process.select_specific_monitor(monitor, Error)
+        |> pubsub.selecting(subscriber, Ok)
+      False ->
+        process.new_selector()
+        |> pubsub.selecting(subscriber, Ok)
+        |> process.select_specific_monitor(monitor, Error)
+    }
+
+    pubsub.broadcast(instance, topic, "event", "payload") |> should.be_ok
+    process.selector_receive(selector, 1000)
+    |> should.equal(
+      Ok(Ok(pubsub.Message(topic, "event", "payload", pubsub.System))),
+    )
+    process.unlink(worker)
+    process.kill(worker)
+    let assert Ok(Error(_)) = process.selector_receive(selector, 1000)
+    process.demonitor_process(monitor)
+    process.selector_receive(selector, 0) |> should.equal(Error(Nil))
+  })
+
+  pubsub.leave(subscriber, topic) |> should.be_ok
+  test_helper.mailbox_length(process.self()) |> should.equal(0)
+}
+
 pub fn pubsub_start_test() -> Nil {
   let config = pubsub.config_with_scope("test_pubsub_start")
   let _pubsub_instance: pubsub.Pubsub(String) =

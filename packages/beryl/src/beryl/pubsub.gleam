@@ -85,6 +85,7 @@
 import beryl/error
 import beryl/pubsub_membership
 import beryl/pubsub_native
+import gleam/bool
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Selector}
@@ -96,6 +97,8 @@ import gleam/result
 /// Failed or timed-out mutations may already have recorded their intent.
 /// Retrying join and leave is idempotent; errors do not roll intent back.
 pub type PubsubError {
+  /// The scope name conflicts with process monitor notifications.
+  ReservedScope(name: String)
   /// The node-owned scope could not start or attach; retains the native failure.
   StartupFailed(error.OperationFailure)
   /// A synchronous call to the local membership registry actor failed.
@@ -111,6 +114,7 @@ pub type PubsubError {
 /// Describe an operation failure, preserving length-limited underlying diagnostics.
 pub fn describe_error(failure: PubsubError) -> String {
   case failure {
+    ReservedScope(name) -> "PubSub scope is reserved: " <> name
     StartupFailed(reason) ->
       "PubSub startup failed: " <> error.describe_operation_failure(reason)
     MembershipCallFailed(reason) ->
@@ -234,6 +238,9 @@ pub fn default_config() -> PubsubConfig {
 
 /// Create a PubSub configuration with a custom scope name.
 ///
+/// The name `"DOWN"` is reserved for process monitor notifications.
+/// `start` rejects it with `ReservedScope("DOWN")`.
+///
 /// The scope name is converted to an Erlang atom via `binary_to_atom`.
 /// Atoms are never garbage-collected, so the scope name must be a
 /// **static deployment or configuration value from a fixed set**. Never use raw
@@ -265,6 +272,9 @@ pub fn config_with_scope(name: String) -> PubsubConfig {
 /// The registry restores live local subscriptions after a `pg` process restart.
 /// Each participating node must start the same scope.
 ///
+/// The scope name `"DOWN"` returns `ReservedScope("DOWN")` before startup.
+/// It conflicts with process monitor notification selectors.
+///
 /// Startup errors return `StartupFailed` with the native reason. A scope
 /// already owned by an external `pg` process is a startup conflict; beryl does
 /// not adopt or stop it. Startup waits for supervision and local membership
@@ -293,6 +303,10 @@ pub fn config_with_scope(name: String) -> PubsubConfig {
 /// let assert Ok(_bus) = pubsub.start(pubsub.config_with_scope("app_pubsub"))
 /// ```
 pub fn start(config: PubsubConfig) -> Result(Pubsub(payload), PubsubError) {
+  use <- bool.guard(
+    when: atom.to_string(config.scope) == "DOWN",
+    return: Error(ReservedScope("DOWN")),
+  )
   use registry <- result.try(
     ffi_start_pg_scope(config.scope) |> result.map_error(StartupFailed),
   )
