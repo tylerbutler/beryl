@@ -377,7 +377,9 @@ pub fn close_connection(ConnectionState) -> Nil
 Releases all transport resources for `state` when the WebSocket closes.
 
  Cancels remaining outbound budget reservations, releases the connection
- permit, and notifies the runtime of the disconnect.
+ permit, removes the runtime monitor and any queued notification, and
+ notifies the runtime of the disconnect. Call this in the connection process,
+ including when initialization could not admit the socket.
 
 <div class="api-entry-anchor" id="api-function-connect_seed" aria-hidden="true"></div>
 

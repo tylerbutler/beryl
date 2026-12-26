@@ -303,6 +303,122 @@ fn tagged_codec() -> codec.Codec {
   )
 }
 
+pub fn shared_server_close_releases_runtime_monitors_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec()) |> beryl.with_max_connections(1),
+      init: app_test_helper.accepting_init,
+      update: app_test_helper.accepting_update,
+    )
+  let caller = process.self()
+  let monitors = test_helper.monitor_count(caller)
+  let messages = test_helper.mailbox_length(caller)
+  let owner = app_test_helper.runtime_pid(sockets)
+  let selectors =
+    list.repeat(Nil, 20)
+    |> list.map(fn(_) {
+      let #(state, selector) = init_test_connection(sockets)
+      server.admitted_runtime(state) |> should.equal(Some(owner))
+      test_helper.monitor_count(caller) |> should.equal(monitors + 1)
+      server.close_connection(state)
+      server.close_connection(state)
+      test_helper.monitor_count(caller) |> should.equal(monitors)
+      selector
+    })
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+  list.each(selectors, fn(selector) {
+    process.selector_receive(selector, 0) |> should.equal(Error(Nil))
+  })
+  test_helper.monitor_count(caller) |> should.equal(monitors)
+  test_helper.mailbox_length(caller) |> should.equal(messages)
+}
+
+pub fn shared_server_failed_admission_close_flushes_runtime_monitor_test() -> Nil {
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec()) |> beryl.with_max_connections(1),
+      init: fn(_) { panic as "Refuse socket admission" },
+      update: app_test_helper.accepting_update,
+    )
+  let caller = process.self()
+  let monitors = test_helper.monitor_count(caller)
+  let messages = test_helper.mailbox_length(caller)
+  let owner = app_test_helper.runtime_pid(sockets)
+  let #(state, selector) = init_test_connection(sockets)
+  server.admitted_runtime(state) |> should.equal(None)
+  test_helper.monitor_count(caller) |> should.equal(monitors + 1)
+  process.selector_receive(selector, 500) |> should.equal(Ok(server.Close))
+  server.close_connection(state)
+  test_helper.monitor_count(caller) |> should.equal(monitors)
+
+  let #(state, selector) = init_test_connection(sockets)
+  server.admitted_runtime(state) |> should.equal(None)
+  test_helper.monitor_count(caller) |> should.equal(monitors + 1)
+  process.selector_receive(selector, 500) |> should.equal(Ok(server.Close))
+
+  // Wait for this exact runtime's exit without consuming the state's monitor.
+  let monitor = process.monitor(owner)
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+  let assert Ok(process.ProcessDown(_, down_owner, _)) =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(500)
+  down_owner |> should.equal(owner)
+  process.demonitor_process(monitor)
+  server.close_connection(state)
+  test_helper.monitor_count(caller) |> should.equal(monitors)
+  process.selector_receive(selector, 0) |> should.equal(Error(Nil))
+  test_helper.mailbox_length(caller) |> should.equal(messages)
+}
+
+pub fn shared_server_live_connection_closes_on_runtime_death_test() -> Nil {
+  use <- unitest.tag("serial")
+  use <- test_helper.with_isolated_caller(5000)
+  let assert Ok(sockets) =
+    app_test_helper.start_app(
+      beryl.config(wire.phoenix_codec()),
+      init: app_test_helper.accepting_init,
+      update: app_test_helper.accepting_update,
+    )
+  let owner = app_test_helper.runtime_pid(sockets)
+  let #(state, selector) = init_test_connection(sockets)
+  server.admitted_runtime(state) |> should.equal(Some(owner))
+  process.kill(owner)
+  process.selector_receive(selector, 500) |> should.equal(Ok(server.Close))
+  server.close_connection(state)
+  test_helper.wait_until(
+    fn() {
+      case transport.runtime_pid(sockets) {
+        Ok(current) -> current != owner
+        Error(Nil) -> False
+      }
+    },
+    1000,
+    5,
+  )
+  beryl.stop(sockets) |> should.equal(Ok(Nil))
+}
+
+fn init_test_connection(
+  sockets: beryl.Sockets,
+) -> #(server.ConnectionState, process.Selector(server.SendRequest)) {
+  let assert Ok(permit) =
+    transport.acquire_connection_slot(sockets, "127.0.0.1")
+  server.init_connection(
+    sockets: sockets,
+    seed: socket.empty_seed(),
+    connection_permit: permit,
+    base_selector: process.new_selector(),
+    config: server.default_config("/socket"),
+    force_close: fn() { Ok(Nil) },
+    logger_name: "beryl.transport.server.test",
+    telemetry: transport.telemetry(sockets, transport.Mist),
+    codec: None,
+  )
+}
+
 pub fn shared_server_preserves_negotiated_socket_codec_test() -> Nil {
   let assert Ok(sockets) =
     app_test_helper.start_app(
@@ -640,7 +756,7 @@ fn with_outbound_frame(
   action(state, bytes)
   server.close_connection(state)
   let assert Ok(Nil) = beryl.stop(sockets)
-  process.selector_receive(selector, 500) |> should.equal(Ok(server.Close))
+  process.selector_receive(selector, 0) |> should.equal(Error(Nil))
   Nil
 }
 

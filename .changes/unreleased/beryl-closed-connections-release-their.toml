@@ -1,0 +1,10 @@
+package = "beryl"
+kind = "Fixed"
+body = '''
+#### Closed connections release their runtime monitors.
+
+Transport connection cleanup now removes its runtime monitor and any queued
+notification, including after failed socket admission. Repeated connections
+in a surviving process no longer retain monitors or receive stale runtime-exit
+notifications. Live connections still close when their admitted runtime exits.
+'''
