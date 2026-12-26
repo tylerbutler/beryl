@@ -7,4 +7,6 @@ Starting a PubSub scope named `"DOWN"` now returns `ReservedScope("DOWN")`.
 This name conflicts with process monitor notification selectors. Choose
 another fixed scope name so broadcasts and monitor notifications can share
 a selector without replacing each other's handlers.
+Callers that match `PubsubError` exhaustively must handle the new
+`ReservedScope(name)` constructor.
 '''
