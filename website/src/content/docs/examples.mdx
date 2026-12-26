@@ -33,7 +33,7 @@ example directory instead.
 | Stream live cursors and reactions | [Collaborative cursors](#collaborative-cursors) |
 | Add auth, join validation, or groups | [Chat rooms](#chat-rooms) |
 | Build collaborative documents with CRDT conflicts | [Collaborative documents](#collaborative-documents) |
-| Reuse cookie sessions with Lustre | [Lustre session authentication](#lustre-session-authentication) |
+| Reuse cookie sessions with Lustre | [Lustre authenticated presence](#lustre-authenticated-presence) |
 | Host channels on Cloudflare Durable Objects | [Durable Object channels](#durable-object-channels) |
 | Track live users with `beryl/presence` | [Live-poll presence chapter](/tutorial/track-live-viewers-with-presence/) and [Presence guide](/guides/presence/) |
 | Route everything in one `update` function | [Raw dispatch guide](/guides/dispatch/) |
@@ -188,7 +188,7 @@ gleam run
 
 ---
 
-## Lustre session authentication
+## Lustre authenticated presence
 
 **Source**: [`examples/lustre_presence`](https://github.com/tylerbutler/beryl/tree/main/examples/lustre_presence)
 
@@ -196,8 +196,19 @@ A Lustre page reuses the browser's login session when it connects to beryl. A
 login route sets an HMAC-signed, HTTP-only cookie; the WebSocket handshake
 sends that cookie, `on_connect` validates it once, and the `page:dashboard`
 channel authorizes the join from the connect metadata with no second client
-token. Despite the `lustre_presence` directory name, the server focuses on
-cookie-based session authentication rather than `beryl/presence`.
+token. `channel.with_presence` tracks the authenticated user by ID with name
+and avatar metadata. The Lustre dashboard shows the initial `presence_state`
+and applies `presence_diff` events as users join and leave. Multiple tabs share
+one user entry, with a distinct server `phx_ref` for each session.
+
+```mermaid
+flowchart LR
+  Cookie["Signed session cookie"] --> Ewe["Ewe on_connect"]
+  Ewe --> Dashboard["Authenticated dashboard channel"]
+  Dashboard --> Presence["Supervised presence + PubSub sync"]
+  Presence --> Events["presence_state / presence_diff"]
+  Events --> Lustre["Lustre names and avatars"]
+```
 
 ```bash
 cd examples/lustre_presence
@@ -212,9 +223,16 @@ pnpm start
 | **`on_connect` session check** | `server.with_on_connect` validates the signed cookie and returns the user as connect metadata |
 | **Join authorization from metadata** | The `page:dashboard` handler reads `context.seed.metadata` and rejects the join without a user |
 | **Join reply** | `channel.with_reply` returns the user's ID and name |
+| **Channel presence** | `channel.with_presence` tracks `user.id`, sends the snapshot, and removes presence on channel leave |
+| **Names and avatars** | Presence metadata includes `name`, `avatar_url`, and a server-generated `phx_ref` per tab |
+| **Presence supervision** | `RestForOne` starts presence and its PubSub sync scope before the channel runtime |
 | **Connection limits** | `with_connection_rate_per_ip`, `with_max_connections_per_ip`, and `with_max_connections` |
 | **Origin check** | The default origin policy rejects cross-origin WebSocket handshakes |
 | **Lustre client** | A JavaScript-target Gleam package renders the dashboard |
+
+Open another tab for the same user, or use a private window to sign in as the
+other demo user. Close the tab or select **Disconnect** to see the leave diff
+on the remaining dashboard.
 
 ---
 

@@ -216,6 +216,7 @@ examples-test: examples-build
     pnpm -C examples/chatrooms test
     pnpm -C examples/collab_docs test
     pnpm -C examples/lustre_presence test
+    pnpm -C examples/lustre_presence test:e2e
     pnpm -C examples/showcase test
     cd examples/live_poll && LIVE_POLL_STEP=4 node ../node_modules/@playwright/test/cli.js test
     cd examples/live_poll && LIVE_POLL_STEP=5 node ../node_modules/@playwright/test/cli.js test

@@ -19,6 +19,13 @@ pub fn channel() -> channel.Handler {
             #("name", json.string(user.name)),
           ]),
         )
+        |> channel.with_presence(
+          key: user.id,
+          metadata: json.object([
+            #("name", json.string(user.name)),
+            #("avatar_url", json.string(user.avatar_url)),
+          ]),
+        )
     }
   })
 }

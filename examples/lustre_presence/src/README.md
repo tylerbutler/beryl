@@ -2,8 +2,8 @@
 
 ## Overview
 
-The server wires signed-cookie authentication into the WebSocket transport and
-dashboard channel.
+The server wires signed-cookie authentication into the Ewe WebSocket transport
+and tracks dashboard users with supervised presence.
 
 ## Interface
 
@@ -17,10 +17,12 @@ dashboard channel.
   validation and WebSocket `on_connect`.
 - Rejected handshakes do not receive authenticated channel metadata.
 - The entry point configures frame/message/join/connection rates and caps.
+- Presence starts its PubSub sync scope in its initializer. `RestForOne` starts
+  presence before beryl and restarts beryl when presence exits.
 
 ## Side effects
 
-`lustre_presence.gleam:main` generates the secret, starts supervision and Ewe
+`lustre_presence.gleam:main` generates the secret, starts presence, beryl, and Ewe
 on port 8002, prints startup URLs, and sleeps indefinitely.
 
 ## Verification
